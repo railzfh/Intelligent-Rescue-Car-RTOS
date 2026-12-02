@@ -12,9 +12,11 @@ functions = task[task.index("static void Vision_Uart_RxCallback"):task.index("st
 stub = r'''
 #include "1_Middleware/Protocol/rescue_protocol.h"
 #include "2_Device/Battery/dvc_battery.h"
+#include "2_Device/Remote/dvc_sbus.h"
 #include "2_Device/Servo/dvc_servo.h"
 #include "3_Robot/Drive/chassis_drive.h"
 #include "3_Robot/Drive/straight_drive.h"
+#include "3_Robot/Mission/remote_drive.h"
 #include "3_Robot/Mission/rescue_mission.h"
 #include <algorithm>
 #include <array>
@@ -23,6 +25,9 @@ stub = r'''
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+
+static Struct_Sbus_Input sbus_input{};
+Struct_Sbus_Input SBUS_Get_Input() { return sbus_input; }
 
 constexpr float BASIC_MATH_RPM_TO_RADPS = 3.14159265358979323846f / 30.0f;
 enum Enum_Motor_DJI_ID { Motor_DJI_ID_0x201 = 1, Motor_DJI_ID_0x202 = 2 };
@@ -404,6 +409,73 @@ int main(int argc, char **argv) {
     const bool reverse_abort = argc > 1 && std::strcmp(argv[1], "reverse_abort") == 0;
     const bool uart_unhealthy = argc > 1 && std::strcmp(argv[1], "uart_unhealthy") == 0;
     const bool usb_dual = argc > 1 && std::strcmp(argv[1], "usb_dual") == 0;
+
+    if (argc > 1 && std::strcmp(argv[1], "remote_ctrl") == 0) {
+        uint32_t t = 0U;
+        uint16_t seq = 1U;
+        Feed_Config(RESCUE_TEAM_BLUE, 2U, RESCUE_MODE_BENCH_STRAIGHT);
+        sbus_input.valid = true;
+        sbus_input.left_switch = 200U;
+        sbus_input.right_stick_x = sbus_input.right_stick_y = 1000U;
+        sbus_input.left_stick_y = 1800U;
+        sbus_input.right_switch = 200U;
+        Step(++t, false);
+        assert(!Remote_Drive.Is_Manual());
+        sbus_input.left_switch = 1000U;
+        Step(++t, false);
+        assert(Remote_Drive.Is_Manual());
+        Stopped();
+        assert(Gate_Servo.Get_Target_Us() == 1900U && Pitch_Servo.Get_Target_Us() == 1950U);
+        sbus_input.right_switch = 1000U;
+        sbus_input.left_stick_y = 1000U;
+        sbus_input.right_stick_y = 1400U;
+        Step(++t, false);
+        assert(Gate_Servo.Get_Target_Us() == 1750U && Pitch_Servo.Get_Target_Us() == 1725U);
+        assert(M2006[0].torque < 0 && M2006[1].torque > 0);
+
+        sbus_input.right_stick_y = 1000U;
+        sbus_input.right_stick_x = 1400U;
+        sbus_input.right_switch = 1800U;
+        sbus_input.left_stick_y = 200U;
+        for (unsigned i = 0; i < 10; ++i) { Step(++t, false); }
+        assert(Gate_Servo.Get_Target_Us() == 1600U && Pitch_Servo.Get_Target_Us() == 1500U);
+        assert(M2006[0].torque > 0 && M2006[1].torque > 0);
+
+        sbus_input.valid = false;
+        Step(++t, false);
+        assert(!Remote_Drive.Is_Manual() && Chassis_Drive.Get_Mode() == CHASSIS_MODE_STOPPING);
+        for (unsigned i = 0; i < 100; ++i) { Step(++t, false); }
+        Stopped();
+        sbus_input.valid = true;  // A reconnect in CH5 mid cannot drive even with a nonzero command.
+        Step(++t, false);
+        assert(!Remote_Drive.Is_Manual());
+        Stopped();
+
+        sbus_input.left_switch = 200U;
+        sbus_input.right_stick_x = 1000U;
+        Step(++t, false);
+        sbus_input.left_switch = 1000U;
+        Step(++t, false);
+        assert(Remote_Drive.Is_Manual());
+        sbus_input.right_stick_y = 1400U;
+        Step(++t, false);
+        sbus_input.valid = false;
+        Feed_Config(RESCUE_TEAM_BLUE, 2U, RESCUE_MODE_COMPETITION);
+        Step(++t, false);
+        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_STOPPING);
+        for (unsigned i = 0; i < 200; ++i) {
+            if ((i % 40U) == 0U) { Feed_Vision(seq++); }
+            Step(++t, false);
+        }
+        Stopped();
+        assert(Rescue_Mission.Get_Run_Mode() == RESCUE_MODE_COMPETITION);
+        Step(++t, true);
+        t += 30U;
+        Step(t, true);
+        assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+        std::puts("PASS: hand back stopped remote drive to competition with transmitter off");
+        return 0;
+    }
 
     if (usb_dual) {
         // Dual-transport test: USB CDC operates seamlessly alongside USART1, floating USART1 noise
@@ -1062,9 +1134,8 @@ int main(int argc, char **argv) {
         assert((Telemetry_Snapshot.status_flags & TEL_FLAG_PRE_MATCH_GEN_MASK) == 0U);
         Stopped();
 
-        // Advance until Gate_Servo reaches Gate_Open_Us (450 ms) while still unsettled, and inject all-but-last CRC byte
-        // of a pre-settle FAR frame (R15 P1-2 partial parser frame)!
-        for (int k = 0; k < 460; ++k) {
+        // Inject a partial FAR frame when the gate reaches its open pulse but has yet to settle.
+        for (int k = 0; k < 500 && Gate_Servo.Get_Current_Us() != Gate_Open_Us; ++k) {
             ++bt;
             Step(bt, false);
         }
@@ -1117,7 +1188,7 @@ int main(int argc, char **argv) {
         assert(!Rescue_Mission.Is_Config_Locked());
         Stopped();
 
-        // Release button cleanly, deliver a strictly newer post-settle FAR frame echoing gen=2 -> launches at 1000 us!
+        // Release the button and deliver a newer post-settle FAR frame echoing gen=2.
         Step(bt += 10U, false);
         Step(bt += 30U, false);
         Feed_Vision(++bseq);
@@ -1126,7 +1197,7 @@ int main(int argc, char **argv) {
         assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
         assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
         assert(M2006[0].torque < 0.0f && M2006[1].torque > 0.0f);
-        std::puts("PASS: bench exit fences partial/buffered RX, requires post-settle gen echo, and launches only at 1000 us");
+        std::puts("PASS: bench exit fences partial/buffered RX and launches with gate open after post-settle gen echo");
         return 0;
     }
 
@@ -1488,7 +1559,7 @@ int main(int argc, char **argv) {
 
         // Finding 1 (R11): Re-enter MISSION_CLOSE_GATE_VERIFY, then deliver FAR followed by NEAR
         // in the SAME UART drain while gate is still closing (!Is_Settled) -> MUST abort closure
-        // immediately on that tick and retract gate back to Gate_Open_Us (never advance 1002 -> 1004 us)!
+        // immediately on that tick and retract the gate back to Gate_Open_Us!
         for (int k = 0; k < 1000 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
             ++tm;
             if ((tm % 25U) == 0U) { feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 1U); }
@@ -1919,7 +1990,11 @@ int main(int argc, char **argv) {
     }
 
     if (comp) {
+        sbus_input.valid = true;
+        sbus_input.left_switch = 200U;  // This bench stop selector has no authority in competition.
+        sbus_input.right_stick_y = 1400U;
         Step(0, false, true);
+        sbus_input.left_switch = 1000U;
         Step(30, false, true);
         Step(40, true, true);
         Step(70, true, true);
@@ -2025,9 +2100,10 @@ cmd = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable
        str(repo / "User_File/3_Robot/Drive/straight_drive.cpp"),
        str(repo / "User_File/3_Robot/Drive/chassis_drive.cpp"),
        str(repo / "User_File/3_Robot/Mission/rescue_mission.cpp"),
+       str(repo / "User_File/3_Robot/Mission/remote_drive.cpp"),
        "-o", str(exe)]
 if os.name == "nt":
     cmd.append("-static")
 subprocess.run(cmd, check=True)
-for mode in ([], ["held"], ["comp"], ["can_fault"], ["frozen"], ["cold_boot"], ["servo_fail"], ["reverse_abort"], ["uart_unhealthy"], ["usb_dual"], ["standstill_can"], ["irq_races"], ["uart_atomic"], ["uart_overflow"], ["resync_drain"], ["gate_blind_abort"], ["can_tx_complete"], ["can_standstill_hw"], ["bench_exit_settle"], ["adc_race"], ["can_bus_off"]):
+for mode in ([], ["held"], ["comp"], ["can_fault"], ["frozen"], ["cold_boot"], ["servo_fail"], ["reverse_abort"], ["uart_unhealthy"], ["usb_dual"], ["standstill_can"], ["irq_races"], ["uart_atomic"], ["uart_overflow"], ["resync_drain"], ["gate_blind_abort"], ["can_tx_complete"], ["can_standstill_hw"], ["bench_exit_settle"], ["adc_race"], ["can_bus_off"], ["remote_ctrl"]):
     subprocess.run([str(exe), *mode], check=True)

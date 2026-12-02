@@ -27,9 +27,11 @@
 #include "2_Device/Battery/dvc_battery.h"
 #include "2_Device/IMU/BMI088/dvc_bmi088.h"
 #include "2_Device/Motor/Motor_DJI/dvc_motor_dji.h"
+#include "2_Device/Remote/dvc_sbus.h"
 #include "2_Device/Servo/dvc_servo.h"
 #include "3_Robot/Drive/chassis_drive.h"
 #include "3_Robot/Drive/straight_drive.h"
+#include "3_Robot/Mission/remote_drive.h"
 #include "3_Robot/Mission/rescue_mission.h"
 
 #include <algorithm>
@@ -96,7 +98,7 @@ static Class_Chassis_Drive Chassis_Drive(Chassis_Drive_Config, 40.0f, 40.0f);
 // 两个 50 Hz 三线 PWM 舵机参数（上车前须台架标定 endpoints，禁止顶机械限位）：
 // - Gate_Servo  : PE9 / TIM1_CH1 (右侧可动倒L杆：抬起开框 / 放下闭框)
 // - Pitch_Servo : PA0 / TIM2_CH1 (MaixCAM 单轴俯仰：抬头远视 / 低头近视)
-static constexpr uint16_t Gate_Open_Us = 1000U;
+static constexpr uint16_t Gate_Open_Us = 1600U;  // 实车确认的开杆位置。
 static constexpr uint16_t Gate_Closed_Us = 1900U;
 static constexpr uint16_t Pitch_Far_Us = 1500U;
 static constexpr uint16_t Pitch_Near_Us = 1950U;
@@ -111,6 +113,7 @@ static bool Servos_Fault_Latched = false;
 static constexpr bool Board_Enable_DC5_Rail = false;
 
 static Class_Rescue_Mission Rescue_Mission;
+static Class_Remote_Drive Remote_Drive;
 
 enum Enum_Vision_Transport : uint8_t
 {
@@ -592,6 +595,7 @@ struct Struct_Drive_Commit_Context
     bool can_tx_ok = true;
     bool is_bench_mode = false;
     bool ready = false;
+    bool can_start = false;
     bool can_launch_commit = false;
     bool reset_parser_after_commit = false;
     bool reset_all_parsers_after_commit = false;
@@ -859,11 +863,11 @@ static void Drive_Commit_Revalidate_Locked(Struct_Drive_Commit_Context &ctx)
     ctx.ready = ctx.battery_ready && ctx.snap->feedback_fresh && ctx.snap->attitude_fresh &&
                 ctx.can1_ready && ctx.can2_ready && !ctx.can_bus_off &&
                 (ctx.is_bench_mode || (ctx.servos_ready_commit && !ctx.uart_rx_perm_fault));
-    const bool can_start = ctx.ready && ctx.wheels_still && ctx.snap->imu_quiet;
-    ctx.can_launch_commit = can_start && (ctx.is_bench_mode || ctx.uart_rx_healthy);
+    ctx.can_start = ctx.ready && ctx.wheels_still && ctx.snap->imu_quiet;
+    ctx.can_launch_commit = ctx.can_start && (ctx.is_bench_mode || ctx.uart_rx_healthy);
 }
 
-static void Drive_Compute_Chassis_Torque_Locked(Struct_Drive_Commit_Context &ctx)
+static void Drive_Compute_Chassis_Torque_Locked(Struct_Drive_Commit_Context &ctx, bool remote_selected)
 {
     const Struct_Drive_Sensor_Snapshot &snap = *ctx.snap;
     if (!ctx.ready)
@@ -888,18 +892,19 @@ static void Drive_Compute_Chassis_Torque_Locked(Struct_Drive_Commit_Context &ctx
     else
     {
         Straight_Drive.Stop();
+        bool accepted = true;
         switch (ctx.cmd.drive_action)
         {
         case DRIVE_ACTION_VELOCITY:
-            Chassis_Drive.Set_Velocity(ctx.cmd.linear_mps, ctx.cmd.angular_rad_s, snap.speed, snap.now_ms);
+            accepted = Chassis_Drive.Set_Velocity(ctx.cmd.linear_mps, ctx.cmd.angular_rad_s, snap.speed, snap.now_ms);
             break;
         case DRIVE_ACTION_START_DISTANCE:
-            Chassis_Drive.Start_Distance(ctx.cmd.distance_m, ctx.cmd.speed_mps, snap.angle, snap.speed,
-                                         snap.heading, snap.now_ms, ctx.cmd.motion_timeout_ms);
+            accepted = Chassis_Drive.Start_Distance(ctx.cmd.distance_m, ctx.cmd.speed_mps, snap.angle, snap.speed,
+                                                    snap.heading, snap.now_ms, ctx.cmd.motion_timeout_ms);
             break;
         case DRIVE_ACTION_START_TURN:
-            Chassis_Drive.Start_Turn(ctx.cmd.delta_yaw_rad, ctx.cmd.angular_rad_s, snap.speed, snap.heading,
-                                     snap.now_ms, ctx.cmd.motion_timeout_ms);
+            accepted = Chassis_Drive.Start_Turn(ctx.cmd.delta_yaw_rad, ctx.cmd.angular_rad_s, snap.speed, snap.heading,
+                                                snap.now_ms, ctx.cmd.motion_timeout_ms);
             break;
         case DRIVE_ACTION_SOFT_STOP:
             Chassis_Drive.Request_Stop(snap.now_ms);
@@ -912,6 +917,11 @@ static void Drive_Compute_Chassis_Torque_Locked(Struct_Drive_Commit_Context &ctx
         default:
             break;
         }
+        if (!accepted && (ctx.is_bench_mode || remote_selected))
+        {
+            Remote_Drive.Disarm();
+            Chassis_Drive.Emergency_Stop();
+        }
         ctx.torque = Chassis_Drive.Update(snap.angle, snap.speed, snap.heading, snap.yaw_rate, snap.now_ms);
     }
 
@@ -922,6 +932,23 @@ static void Drive_Compute_Chassis_Torque_Locked(Struct_Drive_Commit_Context &ctx
     }
 }
 
+static uint16_t Remote_Pitch_Pulse_Us(uint16_t value)
+{
+    // CH3 仅调节脉宽，视觉近视和远视位置需独立标定。
+    constexpr uint32_t stick_min = 200U, stick_max = 1800U;
+    constexpr uint32_t pulse_min = 1500U, pulse_max = 1950U;
+    constexpr uint32_t range = stick_max - stick_min;
+    const uint32_t offset = std::clamp<uint32_t>(value, stick_min, stick_max) - stick_min;
+    return static_cast<uint16_t>(pulse_min + ((pulse_max - pulse_min) * offset + range / 2U) / range);
+}
+
+static uint16_t Remote_Gate_Pulse_Us(uint16_t value)
+{
+    if (value < 600U) { return Gate_Closed_Us; }
+    if (value < 1400U) { return (Gate_Open_Us + Gate_Closed_Us) / 2U; }
+    return Gate_Open_Us;
+}
+
 static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context &ctx)
 {
     const Struct_Drive_Sensor_Snapshot &snap = *ctx.snap;
@@ -929,6 +956,18 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
     const uint16_t desired_pitch_us = Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us;
 
     ctx.prev_state = Rescue_Mission.Get_State();
+    Struct_Sbus_Input remote_input{};
+    Struct_Mission_Output remote_cmd{};
+    bool remote_selected = false;
+    if (ctx.prev_state == MISSION_PRE_MATCH)
+    {
+        remote_input = SBUS_Get_Input();
+        const bool can_enable = ctx.can_start && !Chassis_Drive.Is_Active() && !Straight_Drive.Is_Running();
+        const bool drive_healthy = ctx.ready && !Chassis_Drive.Is_Stalled() && !Chassis_Drive.Is_Motion_Aborted();
+        remote_selected = Remote_Drive.Update(remote_input, ctx.is_bench_mode, drive_healthy,
+                                              can_enable, ctx.button_pressed, remote_cmd);
+        ctx.can_launch_commit = ctx.can_launch_commit && !remote_selected;
+    }
     Struct_Mission_Inputs mission_in{};
     mission_in.now_ms = snap.now_ms;
     mission_in.hardware_ready = ctx.ready;
@@ -955,6 +994,12 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
     mission_in.use_motor_feedback_seq = true;
 
     ctx.cmd = Rescue_Mission.Update(mission_in);
+    if (remote_selected)
+    {
+        ctx.cmd.drive_action = remote_cmd.drive_action;
+        ctx.cmd.linear_mps = remote_cmd.linear_mps;
+        ctx.cmd.angular_rad_s = remote_cmd.angular_rad_s;
+    }
     if (Rescue_Mission.Consume_Pre_Match_Rx_Fence())
     {
         // Fence any partial parser state and queued RX bytes from before open/FAR settled on both channels.
@@ -965,15 +1010,18 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
         ctx.reset_all_parsers_after_commit = true;
     }
 
+    Drive_Compute_Chassis_Torque_Locked(ctx, remote_selected);
+
     if (ctx.servos_ready_commit)
     {
-        Gate_Servo.Set_Target_Us(ctx.cmd.gate_closed ? Gate_Closed_Us : Gate_Open_Us);
-        Pitch_Servo.Set_Target_Us(ctx.cmd.camera_near ? Pitch_Near_Us : Pitch_Far_Us);
+        const bool manual = remote_selected && Remote_Drive.Is_Manual();
+        Gate_Servo.Set_Target_Us(manual ? Remote_Gate_Pulse_Us(remote_input.right_switch)
+                                       : (ctx.cmd.gate_closed ? Gate_Closed_Us : Gate_Open_Us));
+        Pitch_Servo.Set_Target_Us(manual ? Remote_Pitch_Pulse_Us(remote_input.left_stick_y)
+                                        : (ctx.cmd.camera_near ? Pitch_Near_Us : Pitch_Far_Us));
         Gate_Servo.Update_1ms();
         Pitch_Servo.Update_1ms();
     }
-
-    Drive_Compute_Chassis_Torque_Locked(ctx);
 }
 
 static void Drive_Handle_Can_Tx_Fault_Locked(Struct_Drive_Commit_Context &ctx,
@@ -981,6 +1029,7 @@ static void Drive_Handle_Can_Tx_Fault_Locked(Struct_Drive_Commit_Context &ctx,
                                              bool can1_submitted, bool can2_submitted)
 {
     // CAN 发送失败或提交窗口内发生 Bus-Off：立即取消在途请求、撤销未提交发车或锁停任务，并在健康总线上补发零扭矩。
+    Remote_Drive.Disarm();
     Standstill_Clear_Armed();
     Can_Tx_Fault_Event_Seq = Can_Tx_Fault_Event_Seq + 1U;
     ctx.ready = false;
@@ -1415,6 +1464,7 @@ void Task_Init()
     UART_Init(&huart1, Vision_Uart_RxCallback);
     UART_Set_Tx_Callback(&huart1, Telemetry_Uart_Tx_Callback);
     USB_Init(Vision_Usb_RxCallback);
+    SBUS_Init();
     USB_Set_Tx_Callback(Telemetry_Usb_Tx_Callback);
 
     // 50 Hz 三线 PWM 舵机初始化（预装 50 Hz 周期与安全脉宽，但保持停波直到电池电压采样校验通过）。
@@ -1510,6 +1560,7 @@ void Task_Status_Run()
 
         // 在非实时 10 ms 状态任务中执行 UART1 RX DMA 阻塞恢复，避免拖慢 1 ms 电机控制周期。
         (void)UART_Service_Rx_Recovery(&huart1);
+        SBUS_Service();
 
         // 每 50 ms (20 Hz) 发送遥测帧至 MaixCAM，仅在 DMA 空闲时发送静态缓冲区并确认瞬态诊断已发出。
         if (++telemetry_div >= 5U)
