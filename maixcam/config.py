@@ -55,6 +55,8 @@ class RescueVisionConfig:
     far_horizon_y: int = 40
     far_dist_k: float = 30000.0
     opponent_near_y: int = 145
+    far_lane_roi: List[int] = field(default_factory=lambda: [88, 145, 144, 79])
+    far_lane_min_pixels: int = 600
     opponent_zone_near_y: int = 150
 
     # Half-zone side convention when facing own safe zone from the arena center:
@@ -145,6 +147,7 @@ class RescueVisionConfig:
                 f"uncalibrated geometry: min reachable far distance {min_reach} mm >= threshold {required} mm"
             )
         for name, roi in (
+            ("far_lane_roi", self.far_lane_roi),
             ("near_corral_roi", self.near_corral_roi),
             ("near_sweep_roi", self.near_sweep_roi),
             ("near_drop_roi", self.near_drop_roi),
@@ -153,6 +156,8 @@ class RescueVisionConfig:
                 raise ValueError(f"{name} must be [x, y, w, h] with positive size")
             if roi[0] < 0 or roi[1] < 0 or roi[0] + roi[2] > self.frame_width or roi[1] + roi[3] > self.frame_height:
                 raise ValueError(f"{name}={roi} exceeds frame {self.frame_width}x{self.frame_height}")
+        if not 0 < self.far_lane_min_pixels <= self.far_lane_roi[2] * self.far_lane_roi[3]:
+            raise ValueError("far_lane_min_pixels must fit inside far_lane_roi")
         if self.serial_mode not in ("auto", "usb", "uart"):
             raise ValueError(f"unsupported serial_mode: {self.serial_mode!r}")
         if self.vision_backend not in ("hybrid", "yolo", "lab"):

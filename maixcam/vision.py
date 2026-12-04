@@ -878,6 +878,7 @@ class RescueVisionProcessor:
         wheels_moving: bool = False,
         pre_match_settle_gen: int = 0,
         gate_settle_gen: int = 0,
+        aligned_img=None,
     ) -> VisionState:
         self._frame_seq = (self._frame_seq + 1) & 0xFFFF
         view = CAMERA_VIEW_TRANSITION
@@ -962,6 +963,9 @@ class RescueVisionProcessor:
             ):
                 flags |= (pre_match_settle_gen & 0x3) << VIS_FLAG_PRE_MATCH_GEN_SHIFT
             best = self._select_best_target(blocks, first_green_unlocked, hazards)
+            if aligned_img is not None and _far_lane_blocked(aligned_img, self.cfg, (best, home, assoc_ramp)):
+                # The existing STM32 interlock stops forward motion regardless of obstacle identity.
+                flags |= VIS_FLAG_OPPONENT_NEAR
             if best is not None:
                 flags |= VIS_FLAG_TARGET_VALID
                 state.target_type = _label_to_target_type(best.label)
@@ -1101,6 +1105,50 @@ def _find_blobs_unit_stride(img, thresholds, **kwargs):
         return img.find_blobs(thresholds, x_stride=1, y_stride=1, **kwargs)
     except TypeError:
         return img.find_blobs(thresholds, **kwargs)
+
+
+def _far_lane_blocked(img, cfg: RescueVisionConfig, allowed: Sequence[Optional[Blob]]) -> bool:
+    """Count unexplained pixels only in the forward lane, independently of trained classes."""
+    x, y, w, h = cfg.far_lane_roi
+    xs, ys = {x, x + w}, {y, y + h}
+    masks = []
+    for blob in allowed:
+        if blob is None or blob.label not in cfg.lab_thresholds:
+            continue
+        box = _rect_intersection(x, y, w, h, blob.x, blob.y, blob.w, blob.h)
+        if box:
+            xs.update((box[0], box[2]))
+            ys.update((box[1], box[3]))
+            masks.append((box, cfg.lab_thresholds[blob.label]))
+
+    # At most three known boxes. Tile at their edges so no pixel is counted twice
+    # and a YOLO box can only explain pixels that actually match its expected colour.
+    xs, ys = sorted(xs), sorted(ys)
+    get_lab = _get_lab_pixel_accessor(img)
+    residual = 0
+    for left, right in zip(xs, xs[1:]):
+        for top, bottom in zip(ys, ys[1:]):
+            roi = (left, top, right - left, bottom - top)
+            bands = [cfg.arena_floor_lab] + [
+                band for (x1, y1, x2, y2), band in masks if x1 <= left < x2 and y1 <= top < y2
+            ]
+            if len(bands) > 1 and get_lab is not None:
+                for py in range(top, bottom):
+                    for px in range(left, right):
+                        lab = get_lab(px, py)
+                        residual += not any(_lab_in_thresh(lab, band) for band in bands)
+            else:
+                if len(bands) > 1 and hasattr(img, "crop") and hasattr(img, "binary"):
+                    mask = img.crop(*roi).binary(bands, invert=False, copy=True)
+                    found = _find_blobs_unit_stride(mask, [(0, 40, -128, 127, -128, 127)],
+                                                    pixels_threshold=1, area_threshold=1, merge=False)
+                else:
+                    found = _find_blobs_unit_stride(img, [tuple(cfg.arena_floor_lab)], roi=roi, invert=True,
+                                                    pixels_threshold=1, area_threshold=1, merge=False)
+                residual += sum(int(item.pixels()) for item in found)
+            if residual >= cfg.far_lane_min_pixels:
+                return True
+    return False
 
 
 def _filter_opponent_excluding_floor(

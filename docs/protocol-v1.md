@@ -148,7 +148,7 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `4` | `VIS_FLAG_CORRAL_SAFE` | 近视围框内无浅蓝危险块且无未知前景障碍 |
 | `5` | `VIS_FLAG_SWEEP_CLEAR` | 右侧倒 L 杆扫掠区（`near_sweep_roi`）清空，无危险块/未知物/压线物块 |
 | `6` | `VIS_FLAG_DROP_CONFIRMED` | 卸货倒车后确认本趟预期货块已完整越过紫坡内沿进入目标半区且未误入错半区 |
-| `7` | `VIS_FLAG_OPPONENT_NEAR` | 远视检测到对手机器人临近（底部超过 `opponent_near_y`） |
+| `7` | `VIS_FLAG_OPPONENT_NEAR` | 对手临近，或远视车道被未解释的前景占用。两者共用原有停止前进联锁，不要求模型具有对手类别。 |
 | `8` | `VIS_FLAG_OPPONENT_ZONE_NEAR` | 检测到对方安全区临近（底部超过 `opponent_zone_near_y`） |
 | `9` | `VIS_FLAG_REAR_CLEAR` | 显式后向传感器清空许可（当前仅前视单摄固定填 `0`，后退改由实测已扫前向走廊授权） |
 | `10` | `VIS_FLAG_MOTION_STALLED` | 16×12 去均值空间运动估计器判定底盘有速度指令但画面停滞打滑 |

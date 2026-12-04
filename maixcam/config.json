@@ -29,6 +29,8 @@
   "far_horizon_y": 40,
   "far_dist_k": 30000.0,
   "opponent_near_y": 145,
+  "far_lane_roi": [88, 145, 144, 79],
+  "far_lane_min_pixels": 600,
   "opponent_zone_near_y": 150,
   "material_half_on_left_red": true,
   "material_half_on_left_blue": true,

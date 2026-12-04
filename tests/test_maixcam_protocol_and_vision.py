@@ -2173,7 +2173,7 @@ class MaixcamVisionAndUITest(unittest.TestCase):
             ("no_clear_attr", None, 4),
         ):
             stale_frames = [SimpleNamespace(resize=lambda *_: None, tag=f"stale_{i}") for i in range(expected_drain)]
-            fresh = SimpleNamespace(resize=lambda *_: None, tag="fresh")
+            fresh = SimpleNamespace(resize=lambda *_: None, tag="fresh", find_blobs=lambda *a, **kw: [])
             queue = list(stale_frames)
             written: list[bytes] = []
 
@@ -2233,9 +2233,9 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         # [unsettled, settled(gen=1)] MUST re-arm a full 4-frame drain before echoing gen=1 again!
         burst_frames = (
             [SimpleNamespace(resize=lambda *_: None, tag=f"pre0_{i}") for i in range(4)]
-            + [SimpleNamespace(resize=lambda *_: None, tag="fresh0")]
+            + [SimpleNamespace(resize=lambda *_: None, tag="fresh0", find_blobs=lambda *a, **kw: [])]
             + [SimpleNamespace(resize=lambda *_: None, tag=f"pre1_{i}") for i in range(4)]
-            + [SimpleNamespace(resize=lambda *_: None, tag="fresh1")]
+            + [SimpleNamespace(resize=lambda *_: None, tag="fresh1", find_blobs=lambda *a, **kw: [])]
         )
         burst_rx = iter(
             [payload_gen1, b"", b"", b"", b"", payload_unsettled + payload_gen1_again, b"", b"", b"", b""]

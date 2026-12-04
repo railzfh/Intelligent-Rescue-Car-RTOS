@@ -55,7 +55,7 @@ from maixcam.yolo import (
     normalize_yolo_label,
     resolve_cross_class_conflicts,
 )
-from test_maixcam_protocol_and_vision import _FakeMaixImage
+from test_maixcam_protocol_and_vision import _FakeMaixImage, _FakeMaixBinaryImage
 
 
 class _FakeRawYoloObj:
@@ -107,6 +107,25 @@ class _FakeMaixYoloDetector:
 
 
 class TestMaixcamYoloHybrid(unittest.TestCase):
+    def test_far_lane_blocks_unknown_without_an_opponent_class(self) -> None:
+        cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam/config.json")
+        labels = ["green", "black", "orange", "cyan", "red_zone", "blue_zone"]
+        img = _FakeMaixBinaryImage(320, 224, (85, 0, 0))
+        detector = _FakeMaixYoloDetector(labels, {id(img): [_FakeRawYoloObj(143, 164, 35, 35, 0, .9)]})
+        extractor = HybridVisionExtractor(cfg, MaixYoloAdapter("unused", detector=detector, dual_buff=False))
+        proc = RescueVisionProcessor(cfg)
+        img.fill_rect(143, 164, 35, 35, (55, -35, 30))  # target in the lane
+        img.fill_rect(5, 155, 60, 60, (45, 0, 0))  # roadside
+        def observe():
+            blobs, aligned, ready = extractor.extract(img)
+            self.assertTrue(ready)
+            return proc.process(blobs, False, True, TEAM_RED, False, aligned_img=aligned)
+        self.assertTrue(observe().flags & VIS_FLAG_TARGET_VALID)
+        self.assertFalse(observe().flags & VIS_FLAG_OPPONENT_NEAR)
+        for colour in ((45, 0, 0), (55, 5, 85)):
+            img.fill_rect(90, 120, 70, 60, colour)  # stationary obstacle alongside/behind target
+            self.assertTrue(observe().flags & VIS_FLAG_OPPONENT_NEAR)
+
     def test_config_validation_and_roundtrip_320x224(self) -> None:
         cfg = RescueVisionConfig(frame_width=320, frame_height=224, vision_backend="hybrid", yolo_arch="yolo11")
         cfg.validate()

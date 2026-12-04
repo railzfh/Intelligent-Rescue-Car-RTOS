@@ -365,6 +365,7 @@ def run_maixcam(config_path: Path | None = None) -> None:
 
         vision_state = processor.process(
             blobs=blobs,
+            aligned_img=aligned_img,
             camera_near_cmd=camera_near,
             camera_settled=effective_camera_settled,
             team=telemetry.team if telemetry.team else ui.config.team,
