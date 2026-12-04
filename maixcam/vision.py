@@ -608,12 +608,37 @@ class RescueVisionProcessor:
         full_lab = [z for z in lab_zones if z.pixels >= self.cfg.min_zone_pixels]
         return full_lab[0] if full_lab else None
 
+    def _lab_frame_front_edge(self, img, home: Blob, frame: Blob) -> Optional[Blob]:
+        # Side walls run past the mat but aren't evidence of a front ramp. Look between
+        # them for one continuous purple strip crossing the centre below the mat.
+        threshold = [tuple(self.cfg.lab_thresholds["purple_ramp"])]
+        inset = home.w // 5
+        left, width = home.x + inset, home.w - 2 * inset
+        top = home.y2
+        if width < 2 or frame.y2 <= top:
+            return None
+        core = _find_blobs_unit_stride(img, threshold, roi=(left, top, width, frame.y2 - top),
+                                       pixels_threshold=1, area_threshold=1, merge=False)
+        candidates = [b for b in core if b.x() == left and b.w() == width
+                      and b.y() <= top + self.cfg.ramp_home_max_gap_px and b.w() > b.h()]
+        if len(candidates) != 1:
+            return None
+        y, h = int(candidates[0].y()), int(candidates[0].h())
+        strip = _find_blobs_unit_stride(img, threshold, roi=(frame.x, y, frame.w, h),
+                                        pixels_threshold=self.cfg.min_ramp_pixels, area_threshold=1, merge=False)
+        for b in strip:
+            if b.x() <= left and b.x() + b.w() >= left + width:
+                return Blob("purple_ramp", int(b.x()), y, int(b.w()), h, int(b.pixels()),
+                            b.pixels() / float(b.w() * h))
+        return None
+
     def _evaluate_home_zone(
         self,
         zones: List[Blob],
         ramps: List[Blob],
         team: int,
         carrying_casualty: bool,
+        aligned_img=None,
     ) -> Tuple[Optional[Blob], Optional[Blob], bool, bool, int, int]:
         own_label = "red_zone" if team == TEAM_RED else ("blue_zone" if team == TEAM_BLUE else "")
         opp_label = "blue_zone" if team == TEAM_RED else ("red_zone" if team == TEAM_BLUE else "")
@@ -652,6 +677,17 @@ class RescueVisionProcessor:
                 and r.y2 >= min_ramp_y
             ]
         else:
+            if aligned_img is not None:
+                candidates = []
+                for r in ramps:
+                    if (not r.from_yolo and r.x <= home.x and r.x2 >= home.x2
+                            and r.y < home.y and r.y2 > home.y2):
+                        edge = self._lab_frame_front_edge(aligned_img, home, r)
+                        if edge is not None:
+                            candidates.append(edge)
+                    else:
+                        candidates.append(r)
+                ramps = candidates
             assoc_ramps = [
                 r
                 for r in ramps
@@ -943,7 +979,7 @@ class RescueVisionProcessor:
         state = VisionState(frame_seq=self._frame_seq, camera_view=view, confidence=0)
 
         home, assoc_ramp, half_match, opp_zone_near, home_err, home_dist = self._evaluate_home_zone(
-            zones, ramps, team, carrying_casualty
+            zones, ramps, team, carrying_casualty, aligned_img
         )
         if opp_zone_near:
             flags |= VIS_FLAG_OPPONENT_ZONE_NEAR
@@ -953,6 +989,19 @@ class RescueVisionProcessor:
             state.home_dist_mm = home_dist
             if half_match:
                 flags |= VIS_FLAG_HOME_HALF_MATCH
+            if not home.from_yolo and home.divider_x is not None and assoc_ramp is not None:
+                # A split LAB mat also yields a black component for its divider. Exempt only
+                # a solid vertical bar exactly filling the gap between the two measured halves;
+                # never suppress other objects merely because their box crosses the centre line.
+                halves = sorted((z for z in zones if z.label == home.label and not z.from_yolo),
+                                key=lambda z: z.pixels, reverse=True)[:2]
+                if len(halves) == 2:
+                    left, right = sorted(halves, key=lambda z: z.cx)
+                    top, bottom = max(left.y, right.y), min(left.y2, right.y2)
+                    unknowns = [b for b in unknowns if not (
+                        b.label == "black" and not b.from_yolo and b.x == left.x2 and b.x2 == right.x
+                        and b.y == top and b.y2 == bottom and b.h > 2.2 * b.w and b.pixels == b.w * b.h
+                    )]
 
         if view == CAMERA_VIEW_FAR:
             if (

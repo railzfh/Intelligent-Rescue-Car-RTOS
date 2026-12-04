@@ -802,6 +802,33 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             self.assertFalse(status.flags & (VIS_FLAG_DROP_PATH_CLEAR | VIS_FLAG_DROP_BASELINE_READY))
             pre_img.fill_rect(x, 110, 12, 10, purple_lab if x == 145 else floor)
 
+    def test_lab_and_missing_model_use_front_edge_of_connected_purple_frame(self) -> None:
+        img = _FakeMaixBinaryImage(320, 224, (85, 0, 0))
+        img.fill_rect(80, 20, 230, 100, (45, 40, -35))
+        img.fill_rect(90, 30, 210, 80, (45, 55, 20))
+        img.fill_rect(198, 30, 12, 80, (10, 0, 0))
+        img.fill_rect(140, 150, 24, 24, (55, -35, 30))
+        for requested in ("lab", "hybrid"):
+            cfg = RescueVisionConfig(vision_backend=requested)
+            ext = HybridVisionExtractor(cfg, detector=None)
+            def status():
+                blobs, aligned, _ = ext.extract(img, scan_unknown_near=True)
+                return RescueVisionProcessor(cfg).process(
+                    blobs, True, True, TEAM_RED, False, mission_state=MISSION_DROP_OPEN_AND_PUSH,
+                    gate_closed=True, gate_settled=True, aligned_img=aligned)
+            with self.subTest(backend=requested):
+                img.fill_rect(80, 110, 230, 10, (45, 40, -35))
+                allowed = VIS_FLAG_DROP_PATH_CLEAR | VIS_FLAG_DROP_BASELINE_READY
+                self.assertEqual(status().flags & allowed, allowed)
+                img.fill_rect(210, 58, 12, 10, (10, 0, 0))  # foreign piece touching divider
+                self.assertFalse(status().flags & allowed)
+                img.fill_rect(210, 58, 12, 10, (45, 55, 20))
+                img.fill_rect(145, 110, 12, 10, (55, 5, 85))
+                self.assertFalse(status().flags & allowed)
+                # Without a front edge, the other three connected sides aren't a ramp.
+                img.fill_rect(90, 110, 210, 10, (85, 0, 0))
+                self.assertFalse(status().flags & allowed)
+
     def test_pure_lab_fallback_merges_black_divider_split_zone_halves(self) -> None:
         """In pure LAB mode, two red_zone halves split by the 20 mm black divider merge into one home."""
         cfg = RescueVisionConfig(frame_width=320, frame_height=224, vision_backend="lab")
