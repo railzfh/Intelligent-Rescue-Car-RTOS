@@ -783,6 +783,17 @@ class HybridVisionExtractor:
 
         blobs: List[Blob] = list(yolo_blobs) + list(surfaces)
 
+        # A YOLO zone is often one large box around both mats and the ramp. Check actual
+        # pixels before authorizing a drop; never let that box explain a foreign object.
+        drop_surfaces = [b for b in blobs if b.label in _SURFACE_LABELS]
+        if (scan_unknown_near and any(b.label in ("red_zone", "blue_zone") for b in drop_surfaces)
+                and any(b.label == "purple_ramp" for b in drop_surfaces)):
+            checked = extract_blobs_from_maix_image(aligned_img, self.cfg, scan_unknown_near=True,
+                                                    scan_surfaces=drop_surfaces)
+            # Only use this pass to veto a drop. Do not double-count cargo or substitute LAB zones.
+            blobs.extend(Blob("drop_obstacle", b.x, b.y, b.w, b.h, b.pixels, b.density)
+                         for b in checked if b.label in ("unknown", "cyan"))
+
         if self._active_backend == "hybrid" and scan_unknown_near:
             existing_cyan = [b for b in blobs if b.label == "cyan"]
             if self.cfg.hybrid_lab_cyan_backup:

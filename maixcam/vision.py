@@ -906,6 +906,7 @@ class RescueVisionProcessor:
         hazards: List[Blob] = []
         blocks: List[Blob] = []
         unknowns: List[Blob] = []
+        drop_obstacles = [b for b in all_blobs if b.label == "drop_obstacle"]
         for b in all_blobs:
             min_hz = self.cfg.yolo_min_box_pixels if b.from_yolo else self.cfg.min_hazard_pixels
             if b.label == "cyan":
@@ -1013,7 +1014,8 @@ class RescueVisionProcessor:
                 flags |= VIS_FLAG_SWEEP_CLEAR
 
             _ = wheels_moving  # retained for backwards-compatible signature only
-            drop_path_hazards_clear = self._is_drop_path_hazards_clear(home, assoc_ramp, hazards, unknowns)
+            drop_unknowns = unknowns + drop_obstacles
+            drop_path_hazards_clear = self._is_drop_path_hazards_clear(home, assoc_ramp, hazards, drop_unknowns)
 
             baseline_ok, mis_cnt = self._update_drop_baseline(
                 home=home,
@@ -1066,7 +1068,7 @@ class RescueVisionProcessor:
                 assoc_ramp=assoc_ramp,
                 blocks=blocks,
                 hazards=hazards,
-                unknowns=unknowns,
+                unknowns=drop_unknowns,
                 corral_empty=corral_empty,
                 team=team,
                 first_green_unlocked=first_green_unlocked,
@@ -1381,7 +1383,8 @@ def _tier1_find_components(
     return comps
 
 
-def extract_blobs_from_maix_image(img, cfg: RescueVisionConfig, scan_unknown_near: bool = False) -> List[Blob]:
+def extract_blobs_from_maix_image(img, cfg: RescueVisionConfig, scan_unknown_near: bool = False,
+                                 *, scan_surfaces: Sequence[Blob] = ()) -> List[Blob]:
     """Run LAB blob detection on a MaixPy image object, plus component-exact unknown foreground scan."""
     blobs: List[Blob] = []
     verified_by_label: dict[str, List[Blob]] = {lbl: [] for lbl in (_SURFACE_LABELS + _OBJECT_LABELS)}
@@ -2004,14 +2007,20 @@ def extract_blobs_from_maix_image(img, cfg: RescueVisionConfig, scan_unknown_nea
             (cfg.near_drop_roi, False),
         ]
         corral_roi = cfg.near_corral_roi
-        for surf in verified_full_surfaces:
+        # Additional detector geometry extends the search; it is never evidence of clear pixels.
+        for surf in (*verified_full_surfaces, *scan_surfaces):
             raw_scan_rois.append(((surf.x, surf.y, surf.w, surf.h), False))
             if surf.label in ("red_zone", "blue_zone"):
                 top_y = min(surf.y, corral_roi[1])
                 bot_y = max(surf.y2, corral_roi[1] + corral_roi[3])
                 raw_scan_rois.append(((corral_roi[0], top_y, corral_roi[2], max(1, bot_y - top_y)), False))
             elif surf.label == "purple_ramp":
-                raw_scan_rois.append(((0, surf.y, cfg.frame_width, surf.h), False))
+                # Match the clear-path predicate even when a gap separates the zone and ramp.
+                tops = [zone.y2 for zone in (*verified_full_surfaces, *scan_surfaces)
+                        if zone.label in ("red_zone", "blue_zone") and zone.y2 <= surf.y
+                        and surf.y - zone.y2 <= cfg.ramp_home_max_gap_px]
+                top = min([surf.y] + tops)
+                raw_scan_rois.append(((0, top, cfg.frame_width, surf.y2 - top), False))
 
         scan_rois: List[Tuple[Tuple[int, int, int, int], bool]] = []
         seen_scan_rois = set()

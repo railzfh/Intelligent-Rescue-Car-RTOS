@@ -793,6 +793,15 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertGreaterEqual(st_nru.corral_unknown_cnt, 1)
         self.assertFalse(bool(st_nru.flags & VIS_FLAG_CORRAL_SAFE))
 
+        # Above the corral/sweep; one obstacle on the ramp and one in the full-width ramp band.
+        for x in (145, 12):
+            pre_img.fill_rect(x, 110, 12, 10, unknown_lab)
+            blocked, _, _ = extractor.extract(pre_img, scan_unknown_near=True)
+            status = RescueVisionProcessor(cfg).process(blocked, True, True, TEAM_RED, False,
+                        mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True)
+            self.assertFalse(status.flags & (VIS_FLAG_DROP_PATH_CLEAR | VIS_FLAG_DROP_BASELINE_READY))
+            pre_img.fill_rect(x, 110, 12, 10, purple_lab if x == 145 else floor)
+
     def test_pure_lab_fallback_merges_black_divider_split_zone_halves(self) -> None:
         """In pure LAB mode, two red_zone halves split by the 20 mm black divider merge into one home."""
         cfg = RescueVisionConfig(frame_width=320, frame_height=224, vision_backend="lab")
