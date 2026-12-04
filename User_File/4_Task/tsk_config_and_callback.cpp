@@ -98,8 +98,8 @@ static Class_Chassis_Drive Chassis_Drive(Chassis_Drive_Config, 40.0f, 40.0f);
 // 两个 50 Hz 三线 PWM 舵机参数（上车前须台架标定 endpoints，禁止顶机械限位）：
 // - Gate_Servo  : PE9 / TIM1_CH1 (右侧可动倒L杆：抬起开框 / 放下闭框)
 // - Pitch_Servo : PA0 / TIM2_CH1 (MaixCAM 单轴俯仰：抬头远视 / 低头近视)
-static constexpr uint16_t Gate_Open_Us = 1600U;  // 实车确认的开杆位置。
-static constexpr uint16_t Gate_Closed_Us = 1900U;
+static constexpr uint16_t Gate_Open_Us = 1200U;  // 300° 舵机：抬起 105°，相对平放减小 45°。
+static constexpr uint16_t Gate_Closed_Us = 1500U;  // 平放 150°。
 static constexpr uint16_t Pitch_Far_Us = 1500U;
 static constexpr uint16_t Pitch_Near_Us = 1950U;
 static const Struct_Servo_Config Gate_Servo_Config = {900U, 2100U, Gate_Open_Us, 2000.0f, 120U};
@@ -108,9 +108,6 @@ static Class_PWM_Servo Gate_Servo;
 static Class_PWM_Servo Pitch_Servo;
 static bool Servos_Started = false;
 static bool Servos_Fault_Latched = false;
-
-// 舵机与 MaixCAM 推荐由外接独立 5V BEC 供电；板载 PC15 (2A 整轨) 默认不开启。
-static constexpr bool Board_Enable_DC5_Rail = false;
 
 static Class_Rescue_Mission Rescue_Mission;
 static Class_Remote_Drive Remote_Drive;
@@ -819,7 +816,6 @@ static void Drive_Commit_Revalidate_Locked(Struct_Drive_Commit_Context &ctx)
     Battery_LED_Green = Battery.Get_LED_Green();
     BSP_Power.Set_DC24_0(ctx.battery_ready);
     BSP_Power.Set_DC24_1(ctx.battery_ready);
-    BSP_Power.Set_DC5(ctx.battery_ready && Board_Enable_DC5_Rail);
     if (ctx.battery_fault || Servos_Fault_Latched)
     {
         Servos_Fault_Latched = true;
@@ -833,6 +829,8 @@ static void Drive_Commit_Revalidate_Locked(Struct_Drive_Commit_Context &ctx)
     }
     ctx.servos_ready_commit =
         Servos_Started && !Servos_Fault_Latched && Gate_Servo.Is_Enabled() && Pitch_Servo.Is_Enabled();
+    // PC15 只给舵机排针供电；MaixCAM 独立供电。首帧电池有效且两路 PWM 就绪后才开启。
+    BSP_Power.Set_DC5(ctx.battery_ready && ctx.servos_ready_commit);
 
     ctx.can1_bus_off = CAN_Consume_Bus_Off(&hfdcan1);
     ctx.can2_bus_off = CAN_Consume_Bus_Off(&hfdcan2);
@@ -1501,7 +1499,7 @@ void Task_Control_Run()
         Battery_LED_Green = Battery.Get_LED_Green();
         BSP_Power.Set_DC24_0(battery_ready);
         BSP_Power.Set_DC24_1(battery_ready);
-        BSP_Power.Set_DC5(battery_ready && Board_Enable_DC5_Rail);
+        if (!battery_ready) { BSP_Power.Set_DC5(false); }
         __set_PRIMASK(irq_state);
         Drive_Control();
         IWDG_Independent_Feed();

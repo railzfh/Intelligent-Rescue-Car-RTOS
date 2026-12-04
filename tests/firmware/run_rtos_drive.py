@@ -425,12 +425,12 @@ int main(int argc, char **argv) {
         Step(++t, false);
         assert(Remote_Drive.Is_Manual());
         Stopped();
-        assert(Gate_Servo.Get_Target_Us() == 1900U && Pitch_Servo.Get_Target_Us() == 1950U);
+        assert(Gate_Servo.Get_Target_Us() == 1500U && Pitch_Servo.Get_Target_Us() == 1950U);
         sbus_input.right_switch = 1000U;
         sbus_input.left_stick_y = 1000U;
         sbus_input.right_stick_y = 1400U;
         Step(++t, false);
-        assert(Gate_Servo.Get_Target_Us() == 1750U && Pitch_Servo.Get_Target_Us() == 1725U);
+        assert(Gate_Servo.Get_Target_Us() == 1350U && Pitch_Servo.Get_Target_Us() == 1725U);
         assert(M2006[0].torque < 0 && M2006[1].torque > 0);
 
         sbus_input.right_stick_y = 1000U;
@@ -438,7 +438,7 @@ int main(int argc, char **argv) {
         sbus_input.right_switch = 1800U;
         sbus_input.left_stick_y = 200U;
         for (unsigned i = 0; i < 10; ++i) { Step(++t, false); }
-        assert(Gate_Servo.Get_Target_Us() == 1600U && Pitch_Servo.Get_Target_Us() == 1500U);
+        assert(Gate_Servo.Get_Target_Us() == 1200U && Pitch_Servo.Get_Target_Us() == 1500U);
         assert(M2006[0].torque > 0 && M2006[1].torque > 0);
 
         sbus_input.valid = false;
@@ -1111,7 +1111,7 @@ int main(int argc, char **argv) {
         const uint16_t gen1_mask = static_cast<uint16_t>(Telemetry_Snapshot.status_flags & TEL_FLAG_PRE_MATCH_GEN_MASK);
         assert(gen1_mask == (1U << TEL_FLAG_PRE_MATCH_GEN_SHIFT));
 
-        // Enter bench mode, close gate (1900 us) & pitch FAR (1500 us).
+        // Enter bench mode, close gate & pitch FAR (both 1500 us).
         Feed_Config(RESCUE_TEAM_UNSET, 0U, RESCUE_MODE_BENCH_STRAIGHT);
         Feed_Bench_Cmd(BENCH_SERVO_POS_B, BENCH_SERVO_POS_A);
         for (; bt < 900U; ++bt) {
@@ -1877,6 +1877,7 @@ int main(int argc, char **argv) {
             Step(t, false, true, /*update_battery=*/false);
             assert(!Gate_Servo.Is_Enabled() && !Pitch_Servo.Is_Enabled());
             assert(!Servos_Started && !Servos_Fault_Latched);
+            assert(!BSP_Power.dc5);
             Stopped();
         }
         // First valid 24 V ADC sample arrives -> both servos MUST enable cleanly and settle!
@@ -1887,6 +1888,7 @@ int main(int argc, char **argv) {
             Step(t, false, true, /*update_battery=*/true);
         }
         assert(Servos_Started && !Servos_Fault_Latched);
+        assert(BSP_Power.dc5);
         assert(Gate_Servo.Is_Enabled() && Pitch_Servo.Is_Enabled());
         assert(Gate_Servo.Is_Settled() && Pitch_Servo.Is_Settled());
 
@@ -1904,7 +1906,9 @@ int main(int argc, char **argv) {
         assert(!Gate_Servo.Is_Enabled() && !Pitch_Servo.Is_Enabled());
         assert(Servos_Fault_Latched);
         // Even if voltage bounces back, battery & servos MUST remain latched off!
+        assert(!BSP_Power.dc5);
         Step(260U, false, true, /*update_battery=*/true);
+        assert(!BSP_Power.dc5);
         assert(!Gate_Servo.Is_Enabled() && !Pitch_Servo.Is_Enabled());
         assert(Servos_Fault_Latched);
         Stopped();
@@ -1920,6 +1924,7 @@ int main(int argc, char **argv) {
         Feed_Vision(1U);
         Step(0U, false);
         assert(Servos_Fault_Latched && !Servos_Started);
+        assert(!BSP_Power.dc5);
         assert(!Gate_Servo.Is_Enabled() && !Pitch_Servo.Is_Enabled());
         assert((Telemetry_Snapshot.fault_flags & FAULT_FLAG_SERVO) != 0U);
         Step(30U, false);

@@ -11,7 +11,7 @@
 ### 1.1 供电隔离（上电前必核对）
 
 - **唯一车载电源**：6S 锂电池接入 DM-MC02 总电源输入（`PC4 / ADC1_INP4` 监测整包电压，`< 19.8 V` 锁死停机并关断 `DC24_0/1`、`DC5` 及双舵机 PWM）。
-- **外接独立 `5V BEC`**：DM-MC02 板载受控 5V 轨（`PC15`）总限流仅 `2 A`，固件默认 `Board_Enable_DC5_Rail = false` 保持关闭。**两个三线舵机与 MaixCAM 必须由车载 6S 电池分出的独立 `5V BEC` 供电（与 MC02 共地，不共正）**，防止舵机堵转起步拉低主控或触发 MaixCAM 复位。
+- **舵机与相机供电**：电池有效且两路 PWM 均启动后，`PC15` 开启板载舵机排针 5 V；欠压、采样故障或 PWM 启动失败时保持断电。四排合计上限 `2 A`。双舵机峰值电流未确认前，先单只空载验证；若总负载超限，舵机正极改接容量足够的外部 BEC，并脱离板载 5 V。MaixCAM 由独立 BEC 供电，与主板共地，不并接正极。
 - **USB-C 口防倒灌**：DM-MC02 的 USB-C 口含单向防倒灌二极管 `D14`，不会反向给 MaixCAM 供电；USB 直连方案下 MaixCAM 仍需由独立 5V BEC 供电。
 
 ### 1.2 关键引脚与外设连接表
@@ -20,8 +20,8 @@
 | --- | --- | --- | --- |
 | 右履带电机 | `FDCAN1` | 右轮 `C610 + M2006`，拨码 `ID = 1`（`0x201`） | 车体前进方向为 **`-1`** |
 | 左履带电机 | `FDCAN2` | 左轮 `C610 + M2006`，拨码 `ID = 2`（`0x202`） | 车体前进方向为 **`+1`** |
-| 右侧倒 L 杆舵机 | `PE9`（`SERVO_1__PWM` / `TIM1_CH1`） | 信号线接 `PE9`，5V/GND 接独立 BEC（与 MC02 共地） | `50 Hz`，软限位 `[900, 2100] us` |
-| MaixCAM 俯仰舵机 | `PA0`（`SERVO_3__PWM` / `TIM2_CH1`） | 信号线接 `PA0`，5V/GND 接独立 BEC（与 MC02 共地） | `50 Hz`，软限位 `[900, 2100] us` |
+| 右侧倒 L 杆舵机 | `PE9`（`SERVO_1__PWM` / `TIM1_CH1`） | 第 2 排：`PE9 / 5V / GND` | `50 Hz`，软限位 `[900, 2100] us` |
+| MaixCAM 俯仰舵机 | `PA0`（`SERVO_3__PWM` / `TIM2_CH1`） | 第 4 排：`PA0 / 5V / GND` | `50 Hz`，软限位 `[900, 2100] us` |
 | 通信方式 A（优先） | `PA11 / PA12`（USB-C） | MaixCAM USB-C（切换为 **USB Host** 模式） | MaixCAM 识别 `/dev/ttyACM0` |
 | 通信方式 B（备选） | `PA9 (TX)` / `PA10 (RX)` / `GND` | MaixCAM `A18 (UART1_RX)` / `A19 (UART1_TX)` / `GND` | `115200 8N1`，**严禁跨接 5V/3.3V 电源线** |
 | 一键启动按键 | `PA15`（`KEY__INPUT`） | 板载 USER KEY | 低有效，25 ms 消抖，上电按住须先松开 |
@@ -60,10 +60,10 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 ### 3.1 双舵机端点标定（`BENCH 1M` 模式）
 
 1. 在 MaixCAM 触屏点击 `MODE` 切换至 `BENCH 1M`（`RESCUE_MODE_BENCH_STRAIGHT`），**不要按 `PA15`**。
-2. 点击 `GATE` 与 `PITCH` 按钮，分别切换右侧倒 L 杆的 `OPEN / CLOSED` 与俯仰舵机的 `FAR / NEAR` 端点，观察舵机转向、行程与外接 5V BEC 压降。
+2. 点击 `GATE` 与 `PITCH` 按钮，分别切换右侧倒 L 杆的 `OPEN / CLOSED` 与俯仰舵机的 `FAR / NEAR` 端点，观察舵机转向、行程与排针 5 V 压降。
 3. 装上连杆微调脉宽，确保两位置均不顶死机械限位，并更新 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L99-L104)：
-   - `Gate_Open_Us`（原值 `1000 us`，当前实车确认 `1600 us` 时抬起开框）
-   - `Gate_Closed_Us`（默认 `1900 us`，放下闭框，须保持松散围框、严禁夹持物块）
+   - `Gate_Open_Us`：`1200 µs`（标称 105°），相对平放抬起 45°。
+   - `Gate_Closed_Us`：`1500 µs`（标称 150°），平放闭框。按 300° 舵机 `500–2500 µs` 换算，实车需核对两端不顶死。
    - `Pitch_Far_Us`（默认 `1500 us`，抬头远视：能同时看清场地中远距目标、安全区与对手）
    - `Pitch_Near_Us`（默认 `1950 us`，近视需完整覆盖车前围框口、右杆扫掠区及前向紫坡卸货区）
    - 若实测位置接近软限位边界，可同步调整 `Gate_Servo_Config` / `Pitch_Servo_Config` 的 `[min_us, max_us]`（硬保护边界为 `[500, 2500] us`）。
@@ -79,7 +79,7 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 | CH1 / CH2 | 600–1400，中心 1000 | 右摇杆转向 / 前后。角速度上限 `0.60 rad/s`，线速度指令上限 `0.15 m/s`，按当前轮径和 50 rpm 限制，纯直行约 `0.137 m/s` 饱和 |
 | CH3 | 200–1800 | 将相机舵机目标脉宽从 `1500 us` 连续调到 `1950 us` |
 | CH5 | 200 / 1000 / 1800 | 停车 / 手动 / 任务 |
-| CH6 | 200 / 1000 / 1800 | 倒 L 杆闭 / 半开 / 开，对应 `1900 / 1750 / 1600 us` |
+| CH6 | 200 / 1000 / 1800 | 倒 L 杆闭 / 半开 / 开，对应 `1500 / 1350 / 1200 us` |
 
 进入手动时，舵机会缓动至 CH3 和 CH6 的当前位置对应目标。退出手动时，两路舵机恢复任务目标。
 
