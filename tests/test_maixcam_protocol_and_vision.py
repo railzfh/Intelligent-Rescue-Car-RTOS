@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -482,6 +483,62 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         bad_cfg = RescueVisionConfig(far_horizon_y=50, far_dist_k=42000.0)
         with self.assertRaises(ValueError):
             bad_cfg.validate(target_capture_dist_mm=210, home_drop_dist_mm=230)
+
+    def test_validate_rejects_bad_hfov_and_malformed_lab_bands(self) -> None:
+        # camera_hfov_deg scales every pixel->angle conversion; 0 would report every target as
+        # dead-centered, so it must never pass validation.
+        for bad_hfov in (0.0, -68.0, 680.0):
+            with self.assertRaises(ValueError):
+                RescueVisionConfig(camera_hfov_deg=bad_hfov).validate()
+
+        missing_class = RescueVisionConfig()
+        missing_class.lab_thresholds = dict(missing_class.lab_thresholds)
+        del missing_class.lab_thresholds["cyan"]
+        with self.assertRaises(ValueError):
+            missing_class.validate()
+
+        reversed_band = RescueVisionConfig()
+        reversed_band.lab_thresholds = dict(reversed_band.lab_thresholds)
+        reversed_band.lab_thresholds["green"] = [82, 30, -60, -18, 12, 55]
+        with self.assertRaises(ValueError):
+            reversed_band.validate()
+
+        short_band = RescueVisionConfig()
+        short_band.arena_floor_lab = [68, 100, -14, 14, -14]
+        with self.assertRaises(ValueError):
+            short_band.validate()
+
+    def test_load_rejects_unknown_and_non_object_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # A misspelt key must fail loudly instead of being silently ignored.
+            typo = Path(tmp) / "typo.json"
+            typo.write_text('{"frame_width": 320, "min_block_pixel": 50}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                RescueVisionConfig.load(typo)
+
+            not_object = Path(tmp) / "list.json"
+            not_object.write_text("[1, 2, 3]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                RescueVisionConfig.load(not_object)
+
+            # Round-trip of a saved config stays loadable and valid.
+            ok = Path(tmp) / "config.json"
+            RescueVisionConfig().save(ok)
+            reloaded = RescueVisionConfig.load(ok)
+            reloaded.validate()
+            self.assertEqual(reloaded.frame_width, 320)
+
+    def test_bearing_mrad_sign_and_full_scale(self) -> None:
+        half_w = self.cfg.frame_width // 2
+        # Left of center is positive so it lines up with +omega (CCW) on the MCU.
+        self.assertEqual(self.proc.bearing_mrad(half_w), 0)
+        self.assertGreater(self.proc.bearing_mrad(half_w - 60), 0)
+        self.assertLess(self.proc.bearing_mrad(half_w + 60), 0)
+        # Frame edge maps to half the horizontal FOV: 68/2 = 34 deg = 593 mrad.
+        left_edge = self.proc.bearing_mrad(0)
+        right_edge = self.proc.bearing_mrad(self.cfg.frame_width)
+        self.assertAlmostEqual(left_edge, 593, delta=3)
+        self.assertEqual(left_edge, -right_edge)
 
     def test_far_view_first_green_priority_and_rear_clear_defaults_false(self) -> None:
         blobs = [
