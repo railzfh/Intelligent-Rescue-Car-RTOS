@@ -44,6 +44,7 @@ from .protocol import (
 
 _SURFACE_LABELS = ("purple_ramp", "red_zone", "blue_zone")
 _OBJECT_LABELS = ("green", "black", "orange", "cyan")
+_TARGET_BLOCK_LABELS = ("green", "black", "orange")  # grabbable blocks, excluding cyan hazards
 
 
 @dataclass(frozen=True)
@@ -339,6 +340,42 @@ def _merge_adjacent_unknowns(cands: Sequence[Blob]) -> List[Blob]:
 
 def _blob_in_roi(blob: Blob, roi: Sequence[int]) -> bool:
     return _rects_intersect(blob.x, blob.y, blob.w, blob.h, roi[0], roi[1], roi[2], roi[3])
+
+
+def _block_on_zone(block: Blob, zone: Blob, strict: bool) -> bool:
+    """Is this block lying on the safe-zone mat instead of on bare floor?
+
+    strict=True  -> the block centre must be inside the zone box (a block merely touching the
+                    mat edge stays judgeable);
+    strict=False -> any overlap counts, so blocks half on the mat are excluded as well.
+    """
+    if strict:
+        return zone.x <= block.cx < zone.x + zone.w and zone.y <= block.cy < zone.y + zone.h
+    return _rects_intersect(block.x, block.y, block.w, block.h, zone.x, zone.y, zone.w, zone.h)
+
+
+def exclude_blocks_on_safe_zones(
+    blobs: Sequence[Blob], cfg: RescueVisionConfig
+) -> List[Blob]:
+    """Drop grabbable blocks that sit on a red/blue safe zone (safe1/safe2).
+
+    Only green/black/orange blocks are removed. Cyan hazards stay because a hazard on a mat is
+    still dangerous, and zones/ramps/opponents/unknowns are untouched.
+    """
+    if not cfg.ignore_targets_in_zones:
+        return list(blobs)
+    zones = [b for b in blobs if b.label in ("red_zone", "blue_zone")]
+    if not zones:
+        return list(blobs)
+    strict = bool(cfg.zone_exclusion_strict)
+    return [
+        b
+        for b in blobs
+        if not (
+            b.label in _TARGET_BLOCK_LABELS
+            and any(_block_on_zone(b, z, strict) for z in zones)
+        )
+    ]
 
 
 def _label_to_target_type(label: str) -> int:

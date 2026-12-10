@@ -50,6 +50,13 @@ class RescueVisionConfig:
     min_ramp_pixels: int = 350
     min_opponent_pixels: int = 2200
 
+    # A grabbable block lying on a red/blue safe zone (safe1/safe2) is not judged in FAR view:
+    # it is not drawn, not chosen as the target, not measured and not reported over UART.
+    # NEAR view keeps them, because corral counting and the drop baseline verify the blocks that
+    # do end up on the mat.
+    ignore_targets_in_zones: bool = True
+    zone_exclusion_strict: bool = True  # True: block centre inside the mat; False: any overlap
+
     # Pinhole ground-distance calibration: dist_mm = far_dist_k / max(8, bottom_y - far_horizon_y).
     # At bottom_y=240, dy=200 -> 150 mm, comfortably reaching target_capture_dist_mm=210 and home_drop_dist_mm=230.
     far_horizon_y: int = 40

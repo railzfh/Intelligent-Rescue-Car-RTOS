@@ -68,6 +68,7 @@ from maixcam.vision import (
     SpatialMotionEstimator,
     _lab_ranges_overlap,
     classify_unknown_foreground,
+    exclude_blocks_on_safe_zones,
     extract_blobs_from_maix_image,
 )
 
@@ -539,6 +540,37 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         right_edge = self.proc.bearing_mrad(self.cfg.frame_width)
         self.assertAlmostEqual(left_edge, 593, delta=3)
         self.assertEqual(left_edge, -right_edge)
+
+    def test_blocks_on_safe_zones_are_excluded_from_far_judgement(self) -> None:
+        zone = Blob("red_zone", 40, 100, 180, 100, 9000)   # mat spans x 40..220, y 100..200
+        on_mat = Blob("orange", 90, 140, 26, 26, 620)      # centre (103, 153) inside the mat
+        on_floor = Blob("green", 250, 120, 24, 24, 520)
+
+        kept = exclude_blocks_on_safe_zones([zone, on_mat, on_floor], self.cfg)
+        self.assertNotIn(on_mat, kept)
+        self.assertIn(on_floor, kept)
+        self.assertIn(zone, kept)  # the mat itself is never dropped
+
+        # Straddling the mat's right edge: centre x=221 is outside, so strict mode keeps it.
+        straddling = Blob("orange", 208, 140, 26, 26, 620)
+        self.assertIn(straddling, exclude_blocks_on_safe_zones([zone, straddling], self.cfg))
+        loose = RescueVisionConfig(zone_exclusion_strict=False)
+        self.assertNotIn(straddling, exclude_blocks_on_safe_zones([zone, straddling], loose))
+
+        # A hazard on a mat is still dangerous, and an unknown is still an unknown.
+        for blob in (Blob("cyan", 90, 140, 20, 20, 300), Blob("unknown", 120, 150, 25, 25, 400)):
+            self.assertIn(blob, exclude_blocks_on_safe_zones([zone, blob], self.cfg))
+
+        # No zone in view, or the switch turned off -> untouched.
+        self.assertEqual(exclude_blocks_on_safe_zones([on_mat], self.cfg), [on_mat])
+        off = RescueVisionConfig(ignore_targets_in_zones=False)
+        self.assertEqual(exclude_blocks_on_safe_zones([zone, on_mat], off), [zone, on_mat])
+
+        # After exclusion the FAR stage simply picks the remaining floor block.
+        state = self.proc.process(
+            kept, camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=True
+        )
+        self.assertEqual(state.target_type, TARGET_GREEN_MATERIAL)
 
     def test_far_view_first_green_priority_and_rear_clear_defaults_false(self) -> None:
         blobs = [
