@@ -36,13 +36,33 @@ int main()
     display.Update(21.59f, 0);
     assert(display.Can_Run() && display.Get_LED_Green() == 0);
 
-    // “低于3.3V”才停机；回弹不能解除停机。
+    // 冷启动仅 USB 供电或低压爬升期不锁死，接上正常 6S 电池后自动就绪。
+    Class_Battery cold_usb;
+    cold_usb.Update(0.0f, 0);
+    cold_usb.Update(5.0f, 1);
+    assert(!cold_usb.Can_Run() && !cold_usb.Is_Fault_Latched() && cold_usb.Get_LED_Green() == 0);
+    cold_usb.Update(24.0f, 2);
+    assert(cold_usb.Can_Run() && !cold_usb.Is_Fault_Latched());
+
+    // 运行中低于 3.3V/节需连续 10 帧才锁停；9 帧内恢复清零计数，锁停后回弹不能解除。
     Class_Battery cutoff;
     cutoff.Update(19.8f, 0);
     assert(cutoff.Can_Run());
-    cutoff.Update(19.799f, 1);
-    assert(!cutoff.Can_Run());
-    cutoff.Update(25.2f, 2);
+    for (uint32_t i = 1U; i <= 9U; ++i)
+    {
+        cutoff.Update(19.799f, i);
+        assert(cutoff.Can_Run() && !cutoff.Is_Fault_Latched());
+    }
+    cutoff.Update(19.8f, 10U);
+    assert(cutoff.Can_Run() && !cutoff.Is_Fault_Latched());
+    for (uint32_t i = 11U; i <= 19U; ++i)
+    {
+        cutoff.Update(19.799f, i);
+        assert(cutoff.Can_Run() && !cutoff.Is_Fault_Latched());
+    }
+    cutoff.Update(19.799f, 20U);
+    assert(!cutoff.Can_Run() && cutoff.Is_Fault_Latched());
+    cutoff.Update(25.2f, 21U);
     assert(!cutoff.Can_Run() && cutoff.Get_LED_Green() == 0);
 
     Class_Battery timeout;

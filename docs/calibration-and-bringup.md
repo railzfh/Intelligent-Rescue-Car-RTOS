@@ -69,7 +69,7 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 | 前杆抬起（开框） | 直接标定 | `2100 µs` |
 | 相机平视（`FAR`） | 直接标定 | `1300 µs` |
 | 相机俯视（`NEAR`） | 直接标定 | `900 µs` |
-| 相机中间位置 | CH8 `517` | `1138 µs` |
+| 相机中间位置 | 与抬杆俯仰下限对齐 | `1150 µs` |
 
 首次输出 PWM 时没有实际轴角反馈，断电后若位置被动改变，上电回到初始位的速度由舵机自身决定。
 
@@ -82,7 +82,7 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 | CH3 | 200–1800，中心 1000 | 左摇杆上下控制前后。线速度指令上限 `0.15 m/s`，按当前轮径和 50 rpm 限制，纯直行约 `0.137 m/s` 饱和 |
 | CH4 | 600–1400，中心 1000 | 左摇杆左右控制转向，角速度上限 `0.60 rad/s` |
 | CH5 | 200 / 1000 / 1800 | 前杆水平 `1513 µs` / 前杆抬起 `2100 µs` / 遥控失能 |
-| CH6 | 200 / 1000 / 1800 | 相机俯视 `900 µs` / 中间 `1138 µs` / 平视 `1300 µs` |
+| CH6 | 200 / 1000 / 1800 | 相机俯视 `900 µs` / 中间 `1150 µs` / 平视 `1300 µs` |
 
 上表中的 CH7 和 CH8 读数来自端点标定。手动驾驶轮速指令爬升率为 `120 rpm/s`，从零升到 `50 rpm` 约需 `0.42 s`。退出手动时，两路舵机恢复任务目标。
 
@@ -96,8 +96,8 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
    - 左右轮 `b0` 模型增益（默认均为 `40.0f`）可在 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L82-L94) 分别微调。
 3. **赛场关键距离参数**（位于 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L82)）：
    - `bump_cross_distance_m`（`0.55 m`）：越过出发区前 3 根 `300×60×10 mm` 减速带距离。
-   - `target_capture_dist_mm`（`210 mm`）与 `home_drop_dist_mm`（`230 mm`）：远视切近视触发距离（须大于 `config.json` 中 `min_reachable_far_distance_mm()`，否则 `cfg.validate()` 会拒绝启动）。
-   - `drop_push_distance_m`（`0.16 m`）与 `drop_backout_distance_m`（`-0.24 m`）：越过 `20 mm` 紫色三角斜坡推距与倒车复核距离。
+   - `target_capture_dist_mm`（`175 mm`）与 `home_drop_dist_mm`（`190 mm`）：进入抓货补蹭/安全区推货的触发距离（须大于 `config.json` 中 `min_reachable_far_distance_mm()`，否则 `cfg.validate()` 会拒绝启动）。
+   - `drop_push_distance_m`（`0.34 m`）与 `drop_backout_distance_m`（`-0.30 m`）：越过 `20 mm` 紫色三角斜坡推距与卸货后倒车脱离距离。
 
 ---
 

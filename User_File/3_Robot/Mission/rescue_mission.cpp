@@ -1301,6 +1301,12 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
                 break;
             }
+            // Wait for gate to finish opening before reversing so a closed gate does not drag a hazard back.
+            if (!in.gate_settled && (uint32_t)(in.now_ms - State_Enter_Ms) < 1500U)
+            {
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                break;
+            }
             const float rev_m = Available_Reverse_M(
                 vision_fresh, rear_sensor_clear, opponent_alert, std::fabs(Config.separate_backout_m));
             if (rev_m >= Config.min_proven_reverse_m)

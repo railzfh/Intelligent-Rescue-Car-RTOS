@@ -115,9 +115,9 @@ static constexpr uint16_t Gate_Open_Us = 2100U;                        // 抬杆
 static constexpr uint16_t Gate_Closed_Us = Remote_Knob_Pulse_Us(1017U);  // CH7 前杆水平。
 static constexpr uint16_t Pitch_Far_Us = 1300U;                        // 平视。
 static constexpr uint16_t Pitch_Near_Us = 900U;                        // 俯视。
-static constexpr uint16_t Pitch_Mid_Us = Remote_Knob_Pulse_Us(517U);     // CH8 中间位置。
 static constexpr uint16_t Pitch_Open_Gate_Min_Us = 1150U;              // 抬杆时允许追踪的最低俯仰脉宽。
 static constexpr uint16_t Pitch_Open_Gate_Max_Us = 1550U;              // 抬杆时允许追踪的最高俯仰脉宽。
+static constexpr uint16_t Pitch_Mid_Us = Pitch_Open_Gate_Min_Us;       // CH6 中间位置（与抬杆俯仰下限 1150 us 对齐）。
 static const Struct_Servo_Config Gate_Servo_Config = {Servo_Min_Us, Servo_Max_Us, Gate_Open_Us, 2000.0f, 120U};
 static const Struct_Servo_Config Pitch_Servo_Config = {Servo_Min_Us, Servo_Max_Us, Pitch_Far_Us, 1800.0f, 150U};
 static Class_PWM_Servo Gate_Servo;
