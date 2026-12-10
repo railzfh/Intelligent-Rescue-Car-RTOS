@@ -200,6 +200,11 @@ class RescueVisionConfig:
                 raise ValueError(
                     f"{name} must be [L_min, L_max, A_min, A_max, B_min, B_max], got {list(band)!r}"
                 )
+            for value in band:
+                # A 6-character string satisfies the length check but would only break later in
+                # the LAB extraction path, so reject non-numbers here.
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"{name} must contain only numbers, got {value!r}")
             for lo, hi in ((band[0], band[1]), (band[2], band[3]), (band[4], band[5])):
                 if lo > hi:
                     raise ValueError(f"{name} has reversed min/max bounds: {list(band)!r}")

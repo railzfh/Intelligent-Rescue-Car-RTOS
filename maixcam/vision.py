@@ -354,6 +354,17 @@ def _block_on_zone(block: Blob, zone: Blob, strict: bool) -> bool:
     return _rects_intersect(block.x, block.y, block.w, block.h, zone.x, zone.y, zone.w, zone.h)
 
 
+def _zone_area_floor(zone: Blob, cfg: RescueVisionConfig) -> int:
+    """Mirror the area floors the home-zone logic applies to zone blobs.
+
+    Without a floor, a tiny or low-confidence false-positive zone box would erase genuine
+    floor targets that happen to overlap it.
+    """
+    if zone.from_yolo:
+        return max(cfg.yolo_min_box_pixels, 200)
+    return cfg.min_zone_pixels
+
+
 def exclude_blocks_on_safe_zones(
     blobs: Sequence[Blob], cfg: RescueVisionConfig
 ) -> List[Blob]:
@@ -364,7 +375,11 @@ def exclude_blocks_on_safe_zones(
     """
     if not cfg.ignore_targets_in_zones:
         return list(blobs)
-    zones = [b for b in blobs if b.label in ("red_zone", "blue_zone")]
+    zones = [
+        b
+        for b in blobs
+        if b.label in ("red_zone", "blue_zone") and b.pixels >= _zone_area_floor(b, cfg)
+    ]
     if not zones:
         return list(blobs)
     strict = bool(cfg.zone_exclusion_strict)

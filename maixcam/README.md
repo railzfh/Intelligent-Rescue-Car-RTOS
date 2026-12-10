@@ -131,3 +131,4 @@ yolo export \
 1. `lab_thresholds`：混合模式下重点只需核对 **`red_zone`、`blue_zone`、`purple_ramp`**（以及近视兜底的 `cyan` 与 `arena_floor_lab`）；纯 `lab` 回退时才需全量标定。
 2. `near_corral_roi`、`near_sweep_roi`、`near_drop_roi`、`near_ramp_band_y`：在低头近视档位下对齐实际围框、右倒 L 杆扫掠区及紫坡内沿像素区域（触屏预览会直接叠画 ROI 框与检测框）。
 3. `material_half_on_left_red` / `material_half_on_left_blue`：核对本场红蓝安全区中“物资区/伤员区”的左右分布。
+4. `ignore_targets_in_zones` / `zone_exclusion_strict`：抬头远视时，落在红/蓝安全区垫子上的物块不参与判定（不画框、不当目标、不测距、不发 UART）；低头近视不受影响，因为围框计数与卸货基线要靠垫面上的物块。`zone_exclusion_strict=true`（默认）只排除**框中心落在垫内**的物块，贴边块仍算目标；改成 `false` 则只要与垫子有重叠就排除。整项功能可用 `ignore_targets_in_zones=false` 关闭。透镜畸变使远端垫子上沿判定偏严，现场需用真块确认边缘取舍。

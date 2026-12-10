@@ -509,6 +509,13 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         with self.assertRaises(ValueError):
             short_band.validate()
 
+        # Six characters satisfy the length check but are not a LAB band.
+        string_band = RescueVisionConfig()
+        string_band.lab_thresholds = dict(string_band.lab_thresholds)
+        string_band.lab_thresholds["green"] = "abcdef"
+        with self.assertRaises(ValueError):
+            string_band.validate()
+
     def test_load_rejects_unknown_and_non_object_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             # A misspelt key must fail loudly instead of being silently ignored.
@@ -565,6 +572,15 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertEqual(exclude_blocks_on_safe_zones([on_mat], self.cfg), [on_mat])
         off = RescueVisionConfig(ignore_targets_in_zones=False)
         self.assertEqual(exclude_blocks_on_safe_zones([zone, on_mat], off), [zone, on_mat])
+
+        # A tiny false-positive zone must not erase a genuine target that overlaps it. Loose mode
+        # would drop the block on overlap alone, so only the zone area floor can keep it, which
+        # makes this assertion fail against an implementation without the floor.
+        tiny_zone = Blob("red_zone", 90, 140, 10, 10, 100)
+        loose_tiny = RescueVisionConfig(zone_exclusion_strict=False)
+        self.assertIn(on_mat, exclude_blocks_on_safe_zones([tiny_zone, on_mat], loose_tiny))
+        # Control: the same loose mode still excludes when the mat is big enough to trust.
+        self.assertNotIn(on_mat, exclude_blocks_on_safe_zones([zone, on_mat], loose_tiny))
 
         # After exclusion the FAR stage simply picks the remaining floor block.
         state = self.proc.process(
