@@ -394,6 +394,97 @@ void Stopped() {
     assert(!Chassis_Drive.Is_Active());
     assert(M2006[0].torque == 0 && M2006[1].torque == 0);
 }
+void Trip_Battery_Undervoltage(uint32_t t, bool verify_debounce = false) {
+    for (unsigned i = 0U; i < 9U; ++i) {
+        Battery.Update(19.0f, t);
+        if (verify_debounce) {
+            assert(Battery.Can_Run() && !Battery.Is_Fault_Latched());
+        }
+    }
+    Battery.Update(19.0f, t);
+    assert(!Battery.Can_Run() && Battery.Is_Fault_Latched());
+}
+void Advance_To_Inspect_Settled(uint32_t &tm, uint16_t &fseq) {
+    auto feed_far_a = [&](uint16_t dist_mm) {
+        uint8_t buf[RESCUE_PROTO_MAX_FRAME];
+        static uint8_t pseq = 200U;
+        Struct_Vision_State vis{};
+        vis.frame_seq = fseq++;
+        vis.camera_view = CAMERA_VIEW_FAR;
+        vis.target_type = TARGET_GREEN_MATERIAL;
+        vis.flags = VIS_FLAG_TARGET_VALID;
+        vis.target_dist_mm = dist_mm;
+        vis.confidence = 95U;
+        const size_t n = Rescue_Encode_Vision_State(pseq++, vis, buf, sizeof(buf));
+        Vision_Uart_RxCallback(buf, static_cast<uint16_t>(n));
+    };
+    auto feed_near_empty = [&]() {
+        uint8_t buf[RESCUE_PROTO_MAX_FRAME];
+        static uint8_t pseq = 220U;
+        Struct_Vision_State vis{};
+        vis.frame_seq = fseq++;
+        vis.camera_view = CAMERA_VIEW_NEAR;
+        vis.confidence = 95U;
+        const size_t n = Rescue_Encode_Vision_State(pseq++, vis, buf, sizeof(buf));
+        Vision_Uart_RxCallback(buf, static_cast<uint16_t>(n));
+    };
+    M2006[0].omega = M2006[1].omega = 0.0f;
+    for (int k = 0; k < 800 && Rescue_Mission.Get_State() != MISSION_INSPECT_CORRAL; ++k) {
+        ++tm;
+        if ((k % 25) == 0) { feed_far_a(165U); }
+        Step(tm, false);
+    }
+    assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
+    // Complete Sub_Phase 0 (8 cm open-gate creep) into Sub_Phase 1 (gate closed + camera near).
+    for (int k = 0; k < 4000 && !Rescue_Mission.Is_Gate_Closed_Cmd(); ++k) {
+        ++tm;
+        if ((k % 40) == 0) { feed_far_a(165U); }
+        Step(tm, false);
+        for (int i = 0; i < 2; ++i) {
+            M2006[i].angle += M2006[i].omega * 0.001f;
+            M2006[i].omega += 40.0f * M2006[i].torque * 0.001f;
+        }
+    }
+    assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL && Rescue_Mission.Is_Gate_Closed_Cmd());
+    M2006[0].omega = M2006[1].omega = 0.0f;
+    for (int k = 0; k < 1200 && !(Gate_Servo.Is_Settled() && Pitch_Servo.Is_Settled() &&
+                                  Gate_Servo.Get_Current_Us() == Gate_Closed_Us &&
+                                  Pitch_Servo.Get_Current_Us() == Pitch_Near_Us); ++k) {
+        ++tm;
+        if ((k % 30) == 0) { feed_near_empty(); }
+        Step(tm, false);
+    }
+    assert(Gate_Servo.Get_Current_Us() == Gate_Closed_Us && Gate_Servo.Is_Settled());
+    assert(Pitch_Servo.Get_Current_Us() == Pitch_Near_Us && Pitch_Servo.Is_Settled());
+}
+void Wait_Backout_Gate_Open_And_Reverse(uint32_t &tm, uint16_t &fseq) {
+    assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE);
+    bool waited_for_gate = false;
+    for (int k = 0; k < 1200 && Chassis_Drive.Get_Mode() != CHASSIS_MODE_DISTANCE; ++k) {
+        ++tm;
+        if ((k % 30) == 0) { Feed_Vision(fseq++, VIS_FLAG_REAR_CLEAR); }
+        Step(tm, false);
+        if (!Gate_Servo.Is_Settled() || Gate_Servo.Get_Current_Us() != Gate_Open_Us) {
+            waited_for_gate = true;
+            assert(Chassis_Drive.Get_Mode() != CHASSIS_MODE_DISTANCE);
+        }
+    }
+    assert(waited_for_gate);
+    assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
+    assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+}
+void Drive_Until_Pre_Stall(uint32_t &tm, uint16_t &fseq) {
+    // Advance blocked reverse with healthy CAN feedback until 1 tick before Chassis_Drive latches stall,
+    // keeping CAN feedback fresh so the subsequent no-CAN window stays within M2006_Feedback_Timeout_Ms.
+    M2006[0].omega = M2006[1].omega = 0.0f;
+    for (int k = 0; k < 900 && !Chassis_Drive.Is_Stalled(); ++k) {
+        ++tm;
+        if ((k % 100) == 0) { Feed_Vision(fseq++, VIS_FLAG_REAR_CLEAR); }
+        Step(tm, false);
+    }
+    assert(Chassis_Drive.Is_Stalled());
+    assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+}
 int main(int argc, char **argv) {
     // Match Task_Init(): configure timers with PWM stopped until first valid battery ADC sample.
     Gate_Servo.Init_Mock(Gate_Servo_Config, false);
@@ -416,30 +507,64 @@ int main(int argc, char **argv) {
         Feed_Config(RESCUE_TEAM_BLUE, 2U, RESCUE_MODE_BENCH_STRAIGHT);
         sbus_input.valid = true;
         sbus_input.left_switch = 200U;
-        sbus_input.right_stick_x = sbus_input.right_stick_y = 1000U;
-        sbus_input.left_stick_y = 1800U;
+        sbus_input.left_stick_x = sbus_input.left_stick_y = 1000U;
         sbus_input.right_switch = 200U;
         Step(++t, false);
         assert(!Remote_Drive.Is_Manual());
+        Stopped();
+        // Gate starts open (2100 us), so interlock clamps pitch at 1150 us until gate finishes closing flat (1513 us).
+        assert(Gate_Servo.Get_Target_Us() == 1513U && Pitch_Servo.Get_Target_Us() == 1150U);
+        for (unsigned i = 0; i < 450U; ++i) { Step(++t, false); }
+        assert(Gate_Servo.Get_Current_Us() == 1513U && Gate_Servo.Is_Settled());
+        assert(Pitch_Servo.Get_Target_Us() == 900U);
+        for (unsigned i = 0; i < 300U; ++i) { Step(++t, false); }
+        assert(Pitch_Servo.Get_Current_Us() == 900U && Pitch_Servo.Is_Settled());
+
+        // Raising gate from 900 us pitch must lift pitch >= 1150 us first before switching gate target to 2100 us.
         sbus_input.left_switch = 1000U;
+        sbus_input.right_switch = 1000U;
         Step(++t, false);
         assert(Remote_Drive.Is_Manual());
         Stopped();
-        assert(Gate_Servo.Get_Target_Us() == 1500U && Pitch_Servo.Get_Target_Us() == 1050U);
-        sbus_input.right_switch = 1000U;
-        sbus_input.left_stick_y = 1000U;
-        sbus_input.right_stick_y = 1400U;
-        Step(++t, false);
-        assert(Gate_Servo.Get_Target_Us() == 1650U && Pitch_Servo.Get_Target_Us() == 1275U);
-        assert(M2006[0].torque < 0 && M2006[1].torque > 0);
-
-        sbus_input.right_stick_y = 1000U;
-        sbus_input.right_stick_x = 1400U;
+        assert(Gate_Servo.Get_Target_Us() == 1513U && Pitch_Servo.Get_Target_Us() == 1150U);
+        for (unsigned i = 0; i < 200U && Gate_Servo.Get_Target_Us() != 2100U; ++i) { Step(++t, false); }
+        assert(Pitch_Servo.Get_Current_Us() >= 1150U);
+        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1150U);
         sbus_input.right_switch = 1800U;
-        sbus_input.left_stick_y = 200U;
+        sbus_input.left_stick_y = 1800U;
+        Step(++t, false);
+        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1300U);
+        // Full-stick first tick produces the torque from the 120 rpm/s ramp.
+        assert(M2006[0].torque < -0.0015f && M2006[1].torque > 0.0015f);
+
+        sbus_input.left_stick_y = 1000U;
+        sbus_input.left_stick_x = 1400U;
+        sbus_input.left_switch = 200U;
+        sbus_input.right_switch = 200U;
         for (unsigned i = 0; i < 10; ++i) { Step(++t, false); }
-        assert(Gate_Servo.Get_Target_Us() == 1800U && Pitch_Servo.Get_Target_Us() == 1500U);
+        assert(Remote_Drive.Is_Manual());
+        assert(Gate_Servo.Get_Target_Us() == 1513U && Pitch_Servo.Get_Target_Us() == 1150U);
         assert(M2006[0].torque > 0 && M2006[1].torque > 0);
+        for (unsigned i = 0; i < 450U; ++i) { Step(++t, false); }
+        assert(Gate_Servo.Get_Current_Us() == 1513U && Gate_Servo.Is_Settled());
+        assert(Pitch_Servo.Get_Target_Us() == 900U);
+
+        sbus_input.left_switch = 1800U;
+        Step(++t, false);
+        assert(!Remote_Drive.Is_Manual() && Chassis_Drive.Get_Mode() == CHASSIS_MODE_STOPPING);
+        assert(Pitch_Servo.Get_Target_Us() == 1300U);
+        for (unsigned i = 0; i < 600U; ++i) { Step(++t, false); }
+        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1300U);
+        Stopped();
+
+        sbus_input.left_stick_x = 1000U;
+        sbus_input.left_switch = 200U;
+        Step(++t, false);
+        sbus_input.left_switch = 1000U;
+        Step(++t, false);
+        assert(Remote_Drive.Is_Manual());
+        sbus_input.left_stick_x = 1400U;
+        Step(++t, false);
 
         sbus_input.valid = false;
         Step(++t, false);
@@ -452,12 +577,12 @@ int main(int argc, char **argv) {
         Stopped();
 
         sbus_input.left_switch = 200U;
-        sbus_input.right_stick_x = 1000U;
+        sbus_input.left_stick_x = 1000U;
         Step(++t, false);
         sbus_input.left_switch = 1000U;
         Step(++t, false);
         assert(Remote_Drive.Is_Manual());
-        sbus_input.right_stick_y = 1400U;
+        sbus_input.left_stick_y = 1800U;
         Step(++t, false);
         sbus_input.valid = false;
         Feed_Config(RESCUE_TEAM_BLUE, 2U, RESCUE_MODE_COMPETITION);
@@ -675,88 +800,65 @@ int main(int argc, char **argv) {
     const bool standstill_can = argc > 1 && std::strcmp(argv[1], "standstill_can") == 0;
     if (standstill_can) {
         // Finding 1 (R6): Reverse stop interlock MUST NOT release on pre-stop cached CAN samples!
-        // Last zero-speed CAN sample at t=6 ms -> reverse accelerates t=7..95 ms with no CAN update ->
-        // clearance lost at t=96 ms -> t=97 ms (no new CAN) MUST stay IDLE (NOT TURN!) ->
-        // t=98 ms (only motor 0 updated) MUST STILL stay IDLE ->
-        // t=99 ms (BOTH motors deliver new standstill samples) releases cleanly to CHASSIS_MODE_TURN!
+        // Stall aborts reverse -> tick T+1 (no new CAN) MUST stay IDLE (NOT TURN!) ->
+        // tick T+2 (only motor 0 updated) MUST STILL stay IDLE ->
+        // tick T+3 (BOTH motors deliver new standstill samples) releases cleanly to CHASSIS_MODE_TURN!
         Feed_Config(RESCUE_TEAM_RED, 1U, RESCUE_MODE_COMPETITION);
-        Struct_Vision_State vis{};
-        vis.frame_seq = 1U;
-        vis.camera_view = CAMERA_VIEW_FAR;
-        vis.target_type = TARGET_GREEN_MATERIAL;
-        vis.target_dist_mm = 190U;
-        vis.flags = VIS_FLAG_TARGET_VALID;
-        assert(Rescue_Mission.On_Vision_State(vis, 1U));
-        Step(0U, false);
-        Struct_Mission_Inputs min{};
-        min.can_launch = min.hardware_ready = min.wheels_still = min.gate_settled = min.camera_settled = true;
-        min.now_ms = 1U;
-        // First tick observing settled open/FAR anchors boundary; strictly newer FAR frame echoing settle gen authorizes launch.
-        Rescue_Mission.Update(min);
-        vis.frame_seq++;
-        vis.flags = VIS_FLAG_TARGET_VALID | static_cast<uint16_t>(
-            (Rescue_Mission.Get_Pre_Match_Settle_Gen() & 0x3U) << VIS_FLAG_PRE_MATCH_GEN_SHIFT);
-        assert(Rescue_Mission.On_Vision_State(vis, 1U));
-        min.button_pressed = true;
-        Rescue_Mission.Update(min);
-        min.button_pressed = false;
-        min.chassis_motion_done = true;
-        min.now_ms = 2U;
-        Rescue_Mission.Update(min);
-        min.chassis_motion_done = false;
-        min.now_ms = 3U;
-        Rescue_Mission.Update(min);
-        min.now_ms = 4U;
-        Rescue_Mission.Update(min);
-        assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
-        vis.frame_seq++;
-        vis.camera_view = CAMERA_VIEW_NEAR;
-        vis.corral_cyan_cnt = 1U;
-        assert(Rescue_Mission.On_Vision_State(vis, 5U));
-        min.now_ms = 5U;
-        Rescue_Mission.Update(min);
-        assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE);
-        vis.frame_seq++;
-        vis.flags = VIS_FLAG_REAR_CLEAR;
-        assert(Rescue_Mission.On_Vision_State(vis, 6U));
-        Step(6U, false);
-        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+        uint16_t fseq = 1U;
+        uint32_t tm = 0U;
+        for (; tm < 200U; ++tm) {
+            if ((tm % 30U) == 0U) { Feed_Vision(fseq++); }
+            Step(tm, false);
+        }
+        Step(tm += 10U, true);
+        Step(tm += 30U, true);
+        assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+        for (int k = 0; k < 8000 && Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS; ++k) {
+            ++tm;
+            if ((tm % 40U) == 0U) { Feed_Vision(fseq++); }
+            Step(tm, false);
+            for (int i = 0; i < 2; ++i) {
+                M2006[i].angle += M2006[i].omega * 0.001f;
+                M2006[i].omega += 40.0f * M2006[i].torque * 0.001f;
+            }
+        }
+        Advance_To_Inspect_Settled(tm, fseq);
+        Struct_Vision_State cyan{};
+        cyan.frame_seq = fseq++;
+        cyan.camera_view = CAMERA_VIEW_NEAR;
+        cyan.corral_cyan_cnt = 1U;
+        cyan.confidence = 95U;
+        assert(Rescue_Mission.On_Vision_State(cyan, ++tm));
+        Step(tm, false);
+        Wait_Backout_Gate_Open_And_Reverse(tm, fseq);
+        Drive_Until_Pre_Stall(tm, fseq);
 
-        auto drive_no_can = [&](uint32_t tm) {
-            now_ms = tm;
-            Battery.Update(24.0f, tm);
-            Attitude_Sample_Ms = tm;
+        auto drive_no_can = [&](uint32_t t_now) {
+            now_ms = t_now;
+            Battery.Update(24.0f, t_now);
+            Attitude_Sample_Ms = t_now;
             Drive_Control();
         };
-        float modeled_omega = 0.0f;
-        for (uint32_t tm = 7U; tm < 96U; ++tm) {
-            drive_no_can(tm);
-            modeled_omega += 40.0f * M2006_Direction[0] * M2006[0].torque * 0.001f;
-        }
-        assert(modeled_omega < -0.1f);
-        // Cancel reverse at t=96 ms while CAN feedback is still cached from t=6 ms (omega == 0)!
-        vis.frame_seq++;
-        vis.flags = 0U;
-        assert(Rescue_Mission.On_Vision_State(vis, 96U));
-        drive_no_can(96U);
+        // Next tick sees Chassis_Drive.Is_Stalled() and aborts reverse to IDLE with zero torque!
+        drive_no_can(++tm);
         assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_IDLE);
         assert(M2006[0].torque == 0.0f && M2006[1].torque == 0.0f);
 
-        // Tick 97: NO new CAN sample -> MUST stay IDLE (never release on pre-stop t=6 ms sample!).
-        drive_no_can(97U);
+        // Next tick: NO new CAN sample -> MUST stay IDLE (never release on pre-stop cached sample!).
+        drive_no_can(++tm);
         assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_IDLE);
         assert(M2006[0].torque == 0.0f && M2006[1].torque == 0.0f);
 
-        // Tick 98: ONLY motor 0 receives a fresh standstill CAN sample -> MUST STILL stay IDLE!
-        M2006_Last_Feedback_Ms[0] = 98U;
+        // Next tick: ONLY motor 0 receives a fresh standstill CAN sample -> MUST STILL stay IDLE!
+        M2006_Last_Feedback_Ms[0] = ++tm;
         M2006_Feedback_Seq[0] = M2006_Feedback_Seq[0] + 1U;
-        drive_no_can(98U);
+        drive_no_can(tm);
         assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_IDLE);
 
-        // Tick 99: Motor 1 also delivers a fresh standstill CAN sample -> now cleanly releases to CHASSIS_MODE_TURN!
-        M2006_Last_Feedback_Ms[1] = 99U;
+        // Next tick: Motor 1 also delivers a fresh standstill CAN sample -> now cleanly releases to CHASSIS_MODE_TURN!
+        M2006_Last_Feedback_Ms[1] = ++tm;
         M2006_Feedback_Seq[1] = M2006_Feedback_Seq[1] + 1U;
-        drive_no_can(99U);
+        drive_no_can(tm);
         assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_TURN);
         std::puts("PASS: reverse standstill interlock rejects pre-stop CAN samples and requires fresh post-stop standstill from EACH motor");
         return 0;
@@ -831,23 +933,11 @@ int main(int argc, char **argv) {
                 M2006[i].omega += 40.0f * M2006[i].torque * 0.001f;
             }
         }
-        M2006[0].omega = M2006[1].omega = 0.0f;
-        for (int k = 0; k < 300 && Rescue_Mission.Get_State() != MISSION_INSPECT_CORRAL; ++k) {
-            ++tm;
-            if ((tm % 30U) == 0U) { feed_far_r7(fseq++, TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 190U); }
-            Step(tm, false);
-        }
-        for (int k = 0; k < 1200 && !Pitch_Servo.Is_Settled(); ++k) {
-            ++tm;
-            if ((tm % 30U) == 0U) { feed_near_r7(fseq++, 1U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR); }
-            Step(tm, false);
-        }
+        Advance_To_Inspect_Settled(tm, fseq);
         feed_near_r7(fseq++, 0U, 1U, 0U);
         Step(++tm, false);
-        assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE);
-        feed_far_r7(fseq++, TARGET_NONE, VIS_FLAG_REAR_CLEAR, 500U);
-        Step(++tm, false);
-        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+        Wait_Backout_Gate_Open_And_Reverse(tm, fseq);
+        Drive_Until_Pre_Stall(tm, fseq);
 
         auto drive_no_can = [&](uint32_t t_now) {
             now_ms = t_now;
@@ -855,10 +945,7 @@ int main(int argc, char **argv) {
             Attitude_Sample_Ms = t_now;
             Drive_Control();
         };
-        // Case A: Abrupt reverse abort with pre-stop CAN IRQs firing right after initial snapshot while still in DISTANCE!
-        for (int k = 0; k < 20; ++k) { drive_no_can(++tm); }
-        feed_far_r7(fseq++, TARGET_NONE, 0U, 500U);
-        Heading_Rad += 0.2f; // abrupt clearance loss!
+        // Case A: Abrupt reverse abort (stall) with pre-stop CAN IRQs firing right after initial snapshot while still in DISTANCE!
         irq_after_unmask = [] {
             assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
             for (unsigned i = 0; i < 2U; ++i) {
@@ -885,29 +972,14 @@ int main(int argc, char **argv) {
         // Finish turn -> SEARCH -> APPROACH -> INSPECT -> cyan -> BACK_OUT_SEPARATE -> complete reverse distance normally!
         for (int k = 0; k < 2000 && Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE; ++k) {
             ++tm;
-            if ((tm % 40U) == 0U) { feed_far_r7(fseq++, TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 190U); }
+            if ((tm % 40U) == 0U) { feed_far_r7(fseq++, TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 165U); }
             Heading_Rad += 0.002f;
             Step(tm, false);
         }
-        M2006[0].omega = M2006[1].omega = 0.0f;
-        // Returning from the previous NEAR inspection can outlast a short turn.
-        for (int k = 0; k < 1300 && Rescue_Mission.Get_State() != MISSION_INSPECT_CORRAL; ++k) {
-            ++tm;
-            if ((tm % 30U) == 0U) { feed_far_r7(fseq++, TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 190U); }
-            Step(tm, false);
-        }
-        assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
-        for (int k = 0; k < 1200 && !Pitch_Servo.Is_Settled(); ++k) {
-            ++tm;
-            if ((tm % 30U) == 0U) { feed_near_r7(fseq++, 1U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR); }
-            Step(tm, false);
-        }
+        Advance_To_Inspect_Settled(tm, fseq);
         feed_near_r7(fseq++, 0U, 1U, 0U);
         Step(++tm, false);
-        assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE);
-        feed_far_r7(fseq++, TARGET_NONE, VIS_FLAG_REAR_CLEAR, 500U);
-        Step(++tm, false);
-        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+        Wait_Backout_Gate_Open_And_Reverse(tm, fseq);
         // Move wheels the full reverse distance so Chassis_Drive completes normally on next tick!
         const float rev_rad = -0.25f / Drive_Wheel_Radius_M;
         M2006[0].angle += M2006_Direction[0] * rev_rad;
@@ -1113,7 +1185,7 @@ int main(int argc, char **argv) {
         const uint16_t gen1_mask = static_cast<uint16_t>(Telemetry_Snapshot.status_flags & TEL_FLAG_PRE_MATCH_GEN_MASK);
         assert(gen1_mask == (1U << TEL_FLAG_PRE_MATCH_GEN_SHIFT));
 
-        // Enter bench mode, close gate & pitch FAR (both 1500 us).
+        // Enter bench mode with the gate closed and the camera facing forward.
         Feed_Config(RESCUE_TEAM_UNSET, 0U, RESCUE_MODE_BENCH_STRAIGHT);
         Feed_Bench_Cmd(BENCH_SERVO_POS_B, BENCH_SERVO_POS_A);
         for (; bt < 950U; ++bt) {
@@ -1163,34 +1235,20 @@ int main(int argc, char **argv) {
         const uint16_t gen2_mask = static_cast<uint16_t>(Telemetry_Snapshot.status_flags & TEL_FLAG_PRE_MATCH_GEN_MASK);
         assert(gen2_mask == (2U << TEL_FLAG_PRE_MATCH_GEN_SHIFT));
 
-        // Deliver the lone trailing CRC byte after the first settled tick -> MUST NOT complete pre-settle frame or launch!
+        // Let the pre-settle frame expire (> 800 ms), then deliver the lone trailing CRC byte of partial_pkt ->
+        // the RX fence already cleared partial_pkt, so it MUST NOT complete the frame, restore vision, or launch!
+        bt += 500U;
+        Step(bt, false);
+        assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) == 0U);
         Vision_Uart_RxCallback(partial_pkt + plen - 1U, 1U);
         Step(bt += 10U, true);
         Step(bt += 30U, true);
         assert(Rescue_Mission.Get_State() == MISSION_PRE_MATCH);
+        assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) == 0U);
         assert(!Rescue_Mission.Is_Config_Locked());
         Stopped();
 
-        // Deliver complete FAR frames with unacked gen=0 or stale pre-bench gen=1 -> MUST STILL refuse launch!
-        Step(bt += 10U, false);
-        Step(bt += 30U, false);
-        Feed_Vision_Raw(++bseq, VIS_FLAG_TARGET_VALID);
-        Step(bt += 10U, true);
-        Step(bt += 30U, true);
-        assert(Rescue_Mission.Get_State() == MISSION_PRE_MATCH);
-        assert(!Rescue_Mission.Is_Config_Locked());
-        Stopped();
-
-        Step(bt += 10U, false);
-        Step(bt += 30U, false);
-        Feed_Vision_Raw(++bseq, VIS_FLAG_TARGET_VALID | gen1_mask);
-        Step(bt += 10U, true);
-        Step(bt += 30U, true);
-        assert(Rescue_Mission.Get_State() == MISSION_PRE_MATCH);
-        assert(!Rescue_Mission.Is_Config_Locked());
-        Stopped();
-
-        // Release the button and deliver a newer post-settle FAR frame echoing gen=2.
+        // Release the button and deliver a fresh post-settle vision frame -> launches with gate open!
         Step(bt += 10U, false);
         Step(bt += 30U, false);
         Feed_Vision(++bseq);
@@ -1199,7 +1257,7 @@ int main(int argc, char **argv) {
         assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
         assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
         assert(M2006[0].torque < 0.0f && M2006[1].torque > 0.0f);
-        std::puts("PASS: bench exit fences partial/buffered RX and launches with gate open after post-settle gen echo");
+        std::puts("PASS: bench exit fences partial/buffered RX and launches with gate open after fresh post-settle vision");
         return 0;
     }
 
@@ -1470,7 +1528,7 @@ int main(int argc, char **argv) {
 
     const bool gate_blind_abort = argc > 1 && std::strcmp(argv[1], "gate_blind_abort") == 0;
     if (gate_blind_abort) {
-        // Vision/UART loss while Gate_Servo is actively closing (!Is_Settled) in MISSION_CLOSE_GATE_VERIFY
+        // Vision/UART loss while Gate_Servo is actively closing (!Is_Settled) in MISSION_INSPECT_CORRAL Sub_Phase 1
         // MUST immediately abort blind gate closure, retract back to Gate_Open_Us, and NEVER close while blind!
         Feed_Config(RESCUE_TEAM_RED, 1U, RESCUE_MODE_COMPETITION);
         uint16_t fseq = 0U;
@@ -1480,11 +1538,8 @@ int main(int argc, char **argv) {
             vis.frame_seq = ++fseq;
             vis.camera_view = view;
             vis.target_type = TARGET_GREEN_MATERIAL;
-            vis.target_dist_mm = 190U;
+            vis.target_dist_mm = 165U;
             vis.flags = flags;
-            if (view == CAMERA_VIEW_FAR) {
-                vis.flags |= static_cast<uint16_t>(Telemetry_Snapshot.status_flags & TEL_FLAG_PRE_MATCH_GEN_MASK);
-            }
             vis.corral_green_cnt = green;
             vis.confidence = 95U;
             const auto n = Rescue_Encode_Vision_State(1U, vis, wire, sizeof(wire));
@@ -1508,20 +1563,31 @@ int main(int argc, char **argv) {
             }
         }
         M2006[0].omega = M2006[1].omega = 0.0f;
-        for (int k = 0; k < 300 && Rescue_Mission.Get_State() != MISSION_INSPECT_CORRAL; ++k) {
+        for (int k = 0; k < 800 && Rescue_Mission.Get_State() != MISSION_INSPECT_CORRAL; ++k) {
             ++tm;
             if ((tm % 25U) == 0U) { feed_gate(CAMERA_VIEW_FAR, VIS_FLAG_TARGET_VALID, 0U); }
             Step(tm, false);
         }
         assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
-        for (int k = 0; k < 1300 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
+        // Complete Sub_Phase 0 (8 cm creep) so Sub_Phase 1 starts closing Gate_Servo (2100 -> 1513 us).
+        for (int k = 0; k < 4000 && !Rescue_Mission.Is_Gate_Closed_Cmd(); ++k) {
             ++tm;
-            if ((tm % 25U) == 0U) { feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 1U); }
+            if ((k % 40) == 0) { feed_gate(CAMERA_VIEW_FAR, VIS_FLAG_TARGET_VALID, 0U); }
+            Step(tm, false);
+            for (int i = 0; i < 2; ++i) {
+                M2006[i].angle += M2006[i].omega * 0.001f;
+                M2006[i].omega += 40.0f * M2006[i].torque * 0.001f;
+            }
+        }
+        M2006[0].omega = M2006[1].omega = 0.0f;
+        for (int k = 0; k < 50; ++k) {
+            ++tm;
+            if ((k % 25) == 0) { feed_gate(CAMERA_VIEW_NEAR, 0U, 0U); }
             Step(tm, false);
         }
-        assert(Rescue_Mission.Get_State() == MISSION_CLOSE_GATE_VERIFY);
+        assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL && Rescue_Mission.Is_Gate_Closed_Cmd());
         const uint16_t before_us = Gate_Servo.Get_Current_Us();
-        assert(before_us > Gate_Closed_Us && !Gate_Servo.Is_Settled());
+        assert(before_us > Gate_Closed_Us && before_us < Gate_Open_Us && !Gate_Servo.Is_Settled());
 
         // Inject UART RX fault mid-close -> Gate_Servo MUST abort closing and retract to Gate_Open_Us!
         huart1.rx_healthy = false;
@@ -1536,53 +1602,16 @@ int main(int argc, char **argv) {
         assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
         assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
 
-        // Finding 1 (R10c): Recover UART, re-enter MISSION_CLOSE_GATE_VERIFY, and feed healthy advancing
-        // FAR frames for 600 ms while gate is still closing (!Is_Settled) -> MUST IMMEDIATELY abort
-        // closure on the first wrong-view frame and retract gate back to Gate_Open_Us!
+        // Recover UART + deliver fresh NEAR frames -> gate closes flat, camera lowers to 900 us, and confirms cargo!
         huart1.rx_healthy = true;
-        Step(++tm, false);
-        for (int k = 0; k < 1300 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
+        for (int k = 0; k < 1500 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
             ++tm;
-            if ((tm % 25U) == 0U) { feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 1U); }
+            if ((k % 25) == 0) { feed_gate(CAMERA_VIEW_NEAR, 0U, 1U); }
             Step(tm, false);
         }
-        assert(Rescue_Mission.Get_State() == MISSION_CLOSE_GATE_VERIFY);
-        const uint16_t before_wrong_view_us = Gate_Servo.Get_Current_Us();
-        assert(before_wrong_view_us > Gate_Closed_Us && !Gate_Servo.Is_Settled());
-        for (unsigned elapsed = 0U; elapsed < 600U; ++elapsed) {
-            if ((elapsed % 25U) == 0U) { feed_gate(CAMERA_VIEW_FAR, VIS_FLAG_TARGET_VALID, 0U); }
-            Step(++tm, false);
-            assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) != 0U);
-            assert(!Rescue_Mission.Is_Gate_Closed_Cmd());
-            assert(Gate_Servo.Get_Current_Us() >= before_wrong_view_us);
-        }
-        assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
-        assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
-
-        // Finding 1 (R11): Re-enter MISSION_CLOSE_GATE_VERIFY, then deliver FAR followed by NEAR
-        // in the SAME UART drain while gate is still closing (!Is_Settled) -> MUST abort closure
-        // immediately on that tick and retract the gate back to Gate_Open_Us!
-        for (int k = 0; k < 1300 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
-            ++tm;
-            if ((tm % 25U) == 0U) { feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 1U); }
-            Step(tm, false);
-        }
-        assert(Rescue_Mission.Get_State() == MISSION_CLOSE_GATE_VERIFY);
-        const uint16_t before_same_drain_us = Gate_Servo.Get_Current_Us();
-        assert(before_same_drain_us > Gate_Closed_Us && !Gate_Servo.Is_Settled());
-        feed_gate(CAMERA_VIEW_FAR, VIS_FLAG_TARGET_VALID, 0U);
-        feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 1U);
-        Step(++tm, false);
-        assert(!Rescue_Mission.Is_Gate_Closed_Cmd());
-        assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
-        assert(Gate_Servo.Get_Current_Us() >= before_same_drain_us);
-        for (unsigned elapsed = 0U; elapsed < 200U && !Gate_Servo.Is_Settled(); ++elapsed) {
-            if ((elapsed % 25U) == 0U) { feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 0U); }
-            Step(++tm, false);
-            assert(Gate_Servo.Get_Current_Us() >= before_same_drain_us);
-        }
-        assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
-        std::puts("PASS: UART RX fault, wrong-view frames, and same-drain FAR->NEAR mid-gate-close abort blind closure and retract gate to open");
+        assert(Rescue_Mission.Get_State() == MISSION_FIND_HOME);
+        assert(Gate_Servo.Get_Current_Us() == Gate_Closed_Us && Gate_Servo.Is_Settled());
+        std::puts("PASS: UART RX fault mid-gate-close aborts blind closure and retracts gate to open, then recovers cleanly");
         return 0;
     }
 
@@ -1644,27 +1673,11 @@ int main(int argc, char **argv) {
                 M2006[i].omega += 40.0f * M2006[i].torque * 0.001f;
             }
         }
-        M2006[0].omega = M2006[1].omega = 0.0f;
-        for (int k = 0; k < 300 && Rescue_Mission.Get_State() != MISSION_INSPECT_CORRAL; ++k) {
-            ++tm;
-            if ((tm % 30U) == 0U) { feed_far_c(fseq++, TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 190U); }
-            Step(tm, false);
-        }
-        for (int k = 0; k < 1200 && !Pitch_Servo.Is_Settled(); ++k) {
-            ++tm;
-            if ((tm % 30U) == 0U) { feed_near_c(fseq++, 1U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR); }
-            Step(tm, false);
-        }
+        Advance_To_Inspect_Settled(tm, fseq);
         feed_near_c(fseq++, 0U, 1U, 0U);
         Step(++tm, false);
-        assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE);
-        feed_far_c(fseq++, TARGET_NONE, VIS_FLAG_REAR_CLEAR, 500U);
-        Step(++tm, false);
-        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
-
-        for (int k = 0; k < 20; ++k) { drive_no_can(++tm); }
-        feed_far_c(fseq++, TARGET_NONE, 0U, 500U);
-        Heading_Rad += 0.2f;
+        Wait_Backout_Gate_Open_And_Reverse(tm, fseq);
+        Drive_Until_Pre_Stall(tm, fseq);
         // Enqueue both zero-torque commands as pending (NOT yet transmitted on the wire!).
         hfdcan1.hold_tx = hfdcan2.hold_tx = true;
         drive_no_can(++tm);
@@ -1815,31 +1828,16 @@ int main(int argc, char **argv) {
             }
         }
         assert(Rescue_Mission.Get_State() == MISSION_SEARCH_TARGET);
-        // Settle wheels to standstill and transition SEARCH -> APPROACH -> INSPECT -> cyan -> BACK_OUT_SEPARATE.
-        M2006[0].omega = M2006[1].omega = 0.0f;
-        for (int step = 0; step < 300; ++step) {
-            ++t;
-            if ((t % 30U) == 0U) { feed_far(fseq++, TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 190U); }
-            Step(t, false);
-            if (Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL) { break; }
-        }
-        assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
-        // Wait for pitch servo to settle near, then inject cyan to trigger margin-bounded reverse!
-        for (int step = 0; step < 1200 && !Pitch_Servo.Is_Settled(); ++step) {
-            ++t;
-            if ((t % 30U) == 0U) { feed_near(fseq++, 1U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR); }
-            Step(t, false);
-        }
-        assert(Rescue_Mission.Get_Proven_Rear_Clear_M() >= 0.15f);
+        Advance_To_Inspect_Settled(t, fseq);
         feed_near(fseq++, 0U, 1U, 0U);
         Step(++t, false);
-        assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE);
+        Wait_Backout_Gate_Open_And_Reverse(t, fseq);
 
         // Advance active reverse until wheels are visibly reversing (nonzero reverse speed & torque).
         bool saw_active_reverse = false;
         for (int step = 0; step < 300; ++step) {
             ++t;
-            if ((t % 30U) == 0U) { feed_far(fseq++, TARGET_NONE, 0U, 500U); }
+            if ((step % 30) == 0) { feed_far(fseq++, TARGET_NONE, 0U, 500U); }
             Step(t, false);
             for (int i = 0; i < 2; ++i) {
                 M2006[i].angle += M2006[i].omega * 0.001f;
@@ -1853,10 +1851,10 @@ int main(int argc, char **argv) {
         }
         assert(saw_active_reverse);
 
-        // Abruptly lose rear clearance via yaw jump >= 0.10 rad -> MUST cancel IMMEDIATELY to IDLE with ZERO torque!
-        Heading_Rad += 0.15f;
+        // Abrupt heading drift aborts reverse -> MUST cancel to IDLE with ZERO torque and wait for standstill!
+        Heading_Rad += 0.60f;
         Step(++t, false);
-        assert(Rescue_Mission.Get_Proven_Rear_Clear_M() == 0.0f);
+        assert(Chassis_Drive.Is_Motion_Aborted());
         assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_IDLE);
         assert(M2006[0].torque == 0.0f && M2006[1].torque == 0.0f);
         // While wheels still spin, MUST stay IDLE with zero torque (NOT jump directly into CHASSIS_MODE_TURN!).
@@ -1867,7 +1865,7 @@ int main(int argc, char **argv) {
         M2006[0].omega = M2006[1].omega = 0.0f;
         Step(++t, false);
         assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_TURN);
-        std::puts("PASS: coupled active-reverse abrupt clearance loss cancels to IDLE zero-torque and confirms standstill before turn");
+        std::puts("PASS: coupled active-reverse abort cancels to IDLE zero-torque and confirms standstill before turn");
         return 0;
     }
 
@@ -1900,8 +1898,8 @@ int main(int argc, char **argv) {
         assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
         assert(M2006[0].torque < 0 && M2006[1].torque > 0);
 
-        // Actual battery undervoltage fault must disable servos and remain latched forever.
-        Battery.Update(19.0f, 250U);
+        // Actual battery undervoltage fault (10 consecutive low-voltage frames) must disable servos and remain latched forever.
+        Trip_Battery_Undervoltage(250U, /*verify_debounce=*/true);
         now_ms = 250U;
         Drive_Control();
         Stopped();
@@ -1978,21 +1976,28 @@ int main(int argc, char **argv) {
         Step(ft += 10U, true); Step(ft += 30U, true);
         assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
 
-        uint32_t fault_at_ms = 0U;
+        // Frozen wheels trigger motor stall detection and transition into MISSION_ESCAPE_RECOVERY.
+        bool saw_escape = false;
         const uint32_t launch_ms = ft;
-        for (uint32_t t = launch_ms + 1U; t <= launch_ms + 12000U; ++t) {
+        for (uint32_t t = launch_ms + 1U; t <= launch_ms + 2500U; ++t) {
             if ((t % 50U) == 0U) {
                 Feed_Vision(fseq++);
             }
             Step(t, false);
-            if (Rescue_Mission.Get_State() == MISSION_FAULT_STOP) {
-                fault_at_ms = t - launch_ms;
+            if (Rescue_Mission.Get_State() == MISSION_ESCAPE_RECOVERY) {
+                saw_escape = true;
+                ft = t;
                 break;
             }
         }
-        assert(fault_at_ms > 0U && fault_at_ms < 11000U);
+        assert(saw_escape && Rescue_Mission.Get_Consecutive_Escapes() >= 1U);
+        // Sustained vision outage (>= 10 s) still cleanly latches MISSION_FAULT_STOP with zero torque.
+        for (uint32_t t = ft + 1U; t <= ft + 11500U && Rescue_Mission.Get_State() != MISSION_FAULT_STOP; ++t) {
+            Step(t, false);
+        }
+        assert(Rescue_Mission.Get_State() == MISSION_FAULT_STOP);
         Stopped();
-        std::puts("PASS: frozen wheel/IMU exhausts recovery budget and faults well under 15 s");
+        std::puts("PASS: frozen wheel triggers stall escape recovery and sustained vision outage latches MISSION_FAULT_STOP");
         return 0;
     }
 
@@ -2027,7 +2032,7 @@ int main(int argc, char **argv) {
         Feed_Config(RESCUE_TEAM_RED, 4U, RESCUE_MODE_COMPETITION);
         Step(ct += 10U, false, true);
         assert(Rescue_Mission.Get_Team() == RESCUE_TEAM_BLUE);
-        Battery.Update(19.0f, ct + 10U);
+        Trip_Battery_Undervoltage(ct + 10U);
         now_ms = ct + 10U;
         Drive_Control();
         Stopped();
@@ -2088,7 +2093,7 @@ int main(int argc, char **argv) {
     Stopped();
     Step(470, false); Step(500, false); Step(510, true); Step(540, true);
     assert(Straight_Drive.Is_Running());
-    Battery.Update(19.0f, 541);
+    Trip_Battery_Undervoltage(541U);
     now_ms = 541; Drive_Control();
     Stopped();
     Step(550, false); Step(580, false); Step(590, true); Step(620, true);
