@@ -26,6 +26,8 @@
   "min_zone_pixels": 1600,
   "min_ramp_pixels": 350,
   "min_opponent_pixels": 2200,
+  "ignore_targets_in_zones": true,
+  "zone_exclusion_strict": true,
   "far_horizon_y": 40,
   "far_dist_k": 30000.0,
   "opponent_near_y": 145,
