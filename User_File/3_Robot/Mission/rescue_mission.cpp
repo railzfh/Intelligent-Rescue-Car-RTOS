@@ -881,6 +881,19 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
                 return out;
             }
+            if (State == MISSION_DROP_BACKOUT_VERIFY && Sub_Phase == 3U)
+            {
+                if (need_standstill)
+                {
+                    Engage_Standstill_Gate(in.now_ms, in);
+                }
+                Camera_Near_Cmd = false;
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                out.gate_closed = Gate_Closed_Cmd;
+                out.camera_near = Camera_Near_Cmd;
+                out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                return out;
+            }
             if (State == MISSION_DROP_BACKOUT_VERIFY && (Sub_Phase == 0U || Sub_Phase == 1U || need_standstill))
             {
                 if (need_standstill)
@@ -1743,7 +1756,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 out.drive_action = DRIVE_ACTION_KEEP;
             }
         }
-        else
+        else if (Sub_Phase == 2U)
         {
             const bool reverse_clearance_lost = Is_Reverse_Clearance_Lost(rear_sensor_clear);
             const bool hard_stop =
@@ -1761,7 +1774,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 }
                 break;
             }
-            // 开杆平视倒车完成，计入已送达并开启下一趟搜索。
+            // 开杆平视倒车停稳后，计入已送达并原地转身离开安全区再开启下一趟搜索。
             if (!First_Green_Unlocked && !Cargo_Is_Casualty &&
                 Cargo_Green == 1U && Cargo_Black == 0U && Cargo_Orange == 0U)
             {
@@ -1772,9 +1785,39 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             Delivered_Orange = static_cast<uint8_t>(Delivered_Orange + Cargo_Orange);
             Clear_Cargo();
             Record_Progress(in.now_ms, true);
+            Has_Last_Target_Err = false;
             Camera_Near_Cmd = false;
-            Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            if (Config.drop_turn_away_rad > 0.0f)
+            {
+                Sub_Phase = 3U;
+                State_Enter_Ms = in.now_ms;
+                out.drive_action = DRIVE_ACTION_START_TURN;
+                out.delta_yaw_rad = Escape_Sign * Config.drop_turn_away_rad;
+                out.angular_rad_s = Config.align_max_omega_rad_s;
+                out.motion_timeout_ms = 8000U;
+                Escape_Sign = -Escape_Sign;
+            }
+            else
+            {
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
+        }
+        else
+        {
+            if (in.chassis_motion_done)
+            {
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
+            else if (in.chassis_stalled || in.chassis_motion_aborted || !in.chassis_active)
+            {
+                Start_Escape(in, 0.0f, out);
+            }
+            else
+            {
+                out.drive_action = DRIVE_ACTION_KEEP;
+            }
         }
         break;
 

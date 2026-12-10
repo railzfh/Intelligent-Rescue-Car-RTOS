@@ -372,16 +372,37 @@ static void Test_Full_First_Green_Delivery_And_PA15_Reset()
     assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
     assert(std::fabs(out.distance_m + 0.30f) < 0.001f);
 
-    // Complete backout reverse at standstill -> unlocks first green, credits delivery, resumes SEARCH_TARGET!
+    // Complete backout reverse at standstill -> unlocks first green, credits delivery,
+    // and starts ~150 deg turn away from safe zone before resuming SEARCH_TARGET!
     h.in.chassis_motion_done = true;
     assert(h.far(TARGET_NONE, 0U, 0U, 0));
     h.tick(50U);
     h.in.chassis_motion_done = false;
     assert(h.far(TARGET_NONE, 0U, 0U, 0));
-    h.tick(50U);
+    out = h.tick(50U);
     assert(h.m.Is_First_Green_Unlocked());
     assert(h.m.Get_Delivered_Green() == 1U);
+    assert(h.m.Get_State() == MISSION_DROP_BACKOUT_VERIFY);
+    assert(out.drive_action == DRIVE_ACTION_START_TURN);
+    assert(std::fabs(std::fabs(out.delta_yaw_rad) - 2.617994f) < 0.001f);
+
+    // Turning in progress keeps the turn active; completion enters SEARCH_TARGET cleanly.
+    h.in.chassis_active = true;
+    h.in.wheels_still = false;
+    assert(h.far(TARGET_NONE, 0U, 0U, 0));
+    out = h.tick(50U);
+    assert(h.m.Get_State() == MISSION_DROP_BACKOUT_VERIFY);
+    assert(out.drive_action == DRIVE_ACTION_KEEP);
+
+    h.in.chassis_motion_done = true;
+    h.in.chassis_active = false;
+    h.in.wheels_still = true;
+    assert(h.far(TARGET_NONE, 0U, 0U, 0));
+    out = h.tick(50U);
+    h.in.chassis_motion_done = false;
     assert(h.m.Get_State() == MISSION_SEARCH_TARGET);
+    assert(out.drive_action == DRIVE_ACTION_SOFT_STOP);
+    assert(h.m.Get_Delivered_Green() == 1U);
 
     // Operator stop button ends match; pressing PA15 again at standstill resets back to PRE_MATCH!
     h.in.button_pressed = true;
@@ -393,6 +414,49 @@ static void Test_Full_First_Green_Delivery_And_PA15_Reset()
     h.tick(50U);
     assert(h.m.Get_State() == MISSION_PRE_MATCH);
     assert(!h.m.Is_Config_Locked() && !h.m.Is_First_Green_Unlocked() && h.m.Get_Delivered_Green() == 0U);
+
+    // Post-drop turn interrupted by stale vision must NOT double-credit or re-turn back toward safe zone.
+    Mission_Harness h2;
+    h2.launch_to_search();
+    h2.approach_to_inspect_creep();
+    h2.creep_to_inspect_closed();
+    for (int k = 0; k < 3; ++k)
+    {
+        assert(h2.near(1U, 0U, 0U, 0U));
+        h2.tick(50U);
+    }
+    assert(h2.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 500U, 0));
+    h2.tick(50U);
+    assert(h2.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 180U, 0));
+    h2.tick(50U);
+    assert(h2.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 180U, 0));
+    h2.tick(50U);
+    h2.in.chassis_motion_done = true;
+    assert(h2.far(TARGET_NONE, 0U, 0U, 0));
+    h2.tick(50U);
+    h2.in.chassis_motion_done = false;
+    assert(h2.far(TARGET_NONE, 0U, 0U, 0));
+    h2.tick(40U);
+    h2.in.chassis_motion_done = true;
+    assert(h2.far(TARGET_NONE, 0U, 0U, 0));
+    h2.tick(50U);
+    h2.in.chassis_motion_done = false;
+    assert(h2.far(TARGET_NONE, 0U, 0U, 0));
+    out = h2.tick(50U);
+    assert(h2.m.Get_State() == MISSION_DROP_BACKOUT_VERIFY);
+    assert(out.drive_action == DRIVE_ACTION_START_TURN);
+    assert(h2.m.Get_Delivered_Green() == 1U);
+
+    // Vision goes stale mid-turn -> soft stop, then upon fresh vision cleanly exits to SEARCH_TARGET without re-crediting.
+    h2.in.chassis_active = true;
+    h2.in.wheels_still = false;
+    out = h2.tick(850U);
+    assert(out.drive_action == DRIVE_ACTION_SOFT_STOP);
+    assert(h2.far(TARGET_NONE, 0U, 0U, 0));
+    out = h2.tick(40U);
+    assert(h2.m.Get_State() == MISSION_SEARCH_TARGET);
+    assert(out.drive_action == DRIVE_ACTION_EMERGENCY_STOP);
+    assert(h2.m.Get_Delivered_Green() == 1U);
 }
 
 static void Test_Cyan_Backout_Waits_For_Gate_Open_Before_Reversing()

@@ -503,6 +503,63 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         st_tr = self.proc.process(blobs, camera_near_cmd=True, camera_settled=False, team=TEAM_RED, first_green_unlocked=True)
         self.assertEqual(st_tr.camera_view, CAMERA_VIEW_TRANSITION)
 
+    def test_far_view_ignores_blocks_inside_safe_zones_and_ramps(self) -> None:
+        own_zone = Blob("red_zone", 40, 40, 120, 60, 6000, from_yolo=True, score=0.95)
+        opp_zone = Blob("blue_zone", 190, 40, 110, 60, 5500, from_yolo=True, score=0.93)
+        ramp = Blob("purple_ramp", 40, 100, 120, 18, 1800)
+
+        # Blocks sitting inside own zone, opponent zone, or purple ramp must all be skipped.
+        only_delivered = [
+            own_zone,
+            opp_zone,
+            ramp,
+            Blob("orange", 85, 55, 24, 24, 500),   # bottom-center (97, 79) inside own_zone
+            Blob("green", 230, 55, 24, 24, 500),   # bottom-center (242, 79) inside opp_zone
+            Blob("black", 85, 90, 22, 22, 420),    # bottom-center (96, 112) on ramp
+        ]
+        st_none = self.proc.process(
+            only_delivered, camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=True
+        )
+        self.assertFalse(st_none.flags & VIS_FLAG_TARGET_VALID)
+
+        # With a floor green block present, skip higher-priority orange inside own zone and pick floor green.
+        floor_green = Blob("green", 145, 140, 24, 24, 500)
+        st_floor = self.proc.process(
+            only_delivered + [floor_green],
+            camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
+        )
+        self.assertTrue(st_floor.flags & VIS_FLAG_TARGET_VALID)
+        self.assertEqual(st_floor.target_type, TARGET_GREEN_MATERIAL)
+
+        # A block standing on the floor right in front of the ramp whose top overlaps the ramp
+        # (y=110 < ramp.y2=118) but whose ground-contact bottom y2=134 is below the ramp MUST stay selectable.
+        front_floor_green = Blob("green", 85, 110, 24, 24, 500)
+        st_front = self.proc.process(
+            [own_zone, ramp, front_floor_green],
+            camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
+        )
+        self.assertTrue(st_front.flags & VIS_FLAG_TARGET_VALID)
+        self.assertEqual(st_front.target_type, TARGET_GREEN_MATERIAL)
+
+        # Split LAB safe-zone halves merge across the black divider, excluding a block straddling the divider.
+        left_half = Blob("red_zone", 40, 40, 55, 60, 2600, from_yolo=False)
+        right_half = Blob("red_zone", 107, 40, 55, 60, 2600, from_yolo=False)
+        divider_block = Blob("green", 90, 55, 22, 22, 440)  # bottom-center (101, 77) in divider gap [95, 107]
+        st_div = self.proc.process(
+            [left_half, right_half, divider_block],
+            camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
+        )
+        self.assertFalse(st_div.flags & VIS_FLAG_TARGET_VALID)
+
+        # Tiny red noise below zone pixel threshold must NOT mask a valid floor block.
+        tiny_noise = Blob("red_zone", 140, 135, 10, 10, 80, from_yolo=False)
+        st_noise = self.proc.process(
+            [tiny_noise, floor_green],
+            camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
+        )
+        self.assertTrue(st_noise.flags & VIS_FLAG_TARGET_VALID)
+        self.assertEqual(st_noise.target_type, TARGET_GREEN_MATERIAL)
+
     def test_fail_closed_oversized_cyan_and_unknown_in_near_corral(self) -> None:
         big_cyan = [Blob("cyan", 120, 130, 110, 100, 10000)]
         st_cyan = self.proc.process(big_cyan, camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False)

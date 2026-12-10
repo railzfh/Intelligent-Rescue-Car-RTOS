@@ -92,6 +92,7 @@ struct Struct_Mission_Config
     float drop_push_speed_mps = 0.11f;
     float drop_backout_distance_m = -0.30f;
     float drop_backout_speed_mps = 0.09f;
+    float drop_turn_away_rad = 2.617994f;      // ~150 deg in-place turn away from safe zone after backout
     float escape_backout_m = -0.14f;
     float escape_turn_rad = 0.785398f;         // 45 deg alternating escape turn
 };
