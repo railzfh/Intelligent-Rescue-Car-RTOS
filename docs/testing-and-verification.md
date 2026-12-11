@@ -45,7 +45,7 @@ python -m unittest discover -s tests -v
 ### 3.1 Python 驱动的集成测试运行器
 
 ```powershell
-# 1. FreeRTOS 控制任务集成测试（21 个子场景：按键消抖、冷启动舵机、CAN Bus-Off、
+# 1. FreeRTOS 控制任务集成测试（22 个子场景：按键消抖、冷启动舵机、CAN Bus-Off、
 #    倒车停稳 TXBTO+FIFO 边界、UART/USB 双通道隔离与切换、溢出与竞态栅栏等）
 python tests/firmware/run_rtos_drive.py
 
@@ -86,7 +86,11 @@ g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_chassis_dr
 g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_rescue_protocol.cpp User_File/1_Middleware/Protocol/rescue_protocol.cpp -o build/unit-tests/test_rescue_protocol.exe -static
 .\build\unit-tests\test_rescue_protocol.exe
 
-# 完整比赛状态机（首单单绿、红线拦截、脱困预算、到位代号握手与倒车安全走廊）
+# SBUS 25 字节协议解码与手动驾驶状态机仲裁
+g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_sbus_remote.cpp User_File/2_Device/Remote/dvc_sbus.cpp User_File/3_Robot/Mission/remote_drive.cpp -o build/unit-tests/test_sbus_remote.exe -static
+.\build\unit-tests\test_sbus_remote.exe
+
+# 完整比赛状态机（首单单绿、红线拦截、动态俯仰追踪、脱困预算、到位代号握手、倒车安全走廊与卸货掉头）
 g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_rescue_mission.cpp User_File/3_Robot/Mission/rescue_mission.cpp User_File/1_Middleware/Protocol/rescue_protocol.cpp -o build/unit-tests/test_rescue_mission.exe -static
 .\build\unit-tests\test_rescue_mission.exe
 ```
@@ -117,6 +121,6 @@ GitHub Actions 工作流（[.github/workflows/ci.yml](../.github/workflows/ci.ym
 
 - 6S 实电分压精度（万用表核对）、`21.6 V` 变红、`19.8 V` 以下断轨锁死及电源压降。
 - `PE9` / `PA0` 真实 PWM 周期（`20 ms`）、上电无毛刺、`PC15` 在欠压时关断、双舵机起步时排针 5 V 的电流和压降，以及机械限位余量。
-- 实车 USB-C CDC（MaixCAM Host `/dev/ttyACM*`）与 `USART1` 热拔插、断线 `300 ms` 停轮与 20 Hz 遥测吞吐。
+- 实车 USB-C CDC（MaixCAM Host `/dev/ttyACM*`）与 `USART1` 热拔插、断线 `800 ms` 停轮与 20 Hz 遥测吞吐。
 - 履带在真实场地的滑移特性、越过 `300×60×10 mm` 减速带与 `20 mm` 紫色斜坡的推距/扭矩裕量。
 - 现场光照下的 YOLO11n INT8 推理帧率、误检率、近视 ROI 对齐精度与首单/混运整轮闭环成功率。
