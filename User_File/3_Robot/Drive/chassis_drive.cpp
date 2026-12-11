@@ -10,6 +10,9 @@ static constexpr float Chassis_Max_Heading_Drift_Rad = 0.60f;
 static constexpr float Chassis_Wheel_Stop_Rad_S = 0.12f;
 static constexpr float Chassis_Yaw_Stop_Rad_S = 0.15f;
 static constexpr float Chassis_Stall_Cmd_Min_Rad_S = 0.8f;
+static constexpr float Chassis_Yaw_Rate_Kp = 0.55f;
+static constexpr float Chassis_Yaw_Rate_Ki = 1.80f;
+static constexpr float Chassis_Yaw_Rate_Int_Limit = 0.90f;
 static constexpr uint16_t Chassis_Settle_Sample_Target = 30U;
 static constexpr uint32_t Chassis_Stop_Timeout_Ms = 2000U;
 
@@ -40,6 +43,7 @@ void Class_Chassis_Drive::Prepare_Active_Mode(const std::array<float, 2> &measur
             Wheel_Target_Rad_S[i] = seed;
         }
         Forward_Profile_Rad_S = 0.5f * (Wheel_Target_Rad_S[0] + Wheel_Target_Rad_S[1]);
+        Yaw_Rate_Int_Omega = 0.0f;
     }
     Motion_Done = false;
     Motion_Aborted = false;
@@ -227,6 +231,7 @@ void Class_Chassis_Drive::Emergency_Stop()
     Forward_Profile_Rad_S = 0.0f;
     Cmd_Linear_Mps = 0.0f;
     Cmd_Angular_Rad_S = 0.0f;
+    Yaw_Rate_Int_Omega = 0.0f;
     Clear_Stall();
 }
 
@@ -272,9 +277,44 @@ std::array<float, 2> Class_Chassis_Drive::Update(const std::array<float, 2> &ang
 
     if (Mode == CHASSIS_MODE_VELOCITY)
     {
-        // Light gyro damping reduces yaw oscillation on tracked skid-steer turns.
-        const float damped_omega = Cmd_Angular_Rad_S + 0.15f * (Cmd_Angular_Rad_S - yaw_rate_rad_s);
-        desired_wheels = Mix_Wheel_Speeds(Cmd_Linear_Mps, damped_omega);
+        if (remote_velocity)
+        {
+            // Manual remote stays lightly damped without integral windup when bench-testing off the ground.
+            Yaw_Rate_Int_Omega = 0.0f;
+            const float damped_omega = Cmd_Angular_Rad_S + 0.15f * (Cmd_Angular_Rad_S - yaw_rate_rad_s);
+            desired_wheels = Mix_Wheel_Speeds(Cmd_Linear_Mps, damped_omega);
+        }
+        else if (std::fabs(Cmd_Linear_Mps) <= 1e-3f && std::fabs(Cmd_Angular_Rad_S) <= 1e-3f)
+        {
+            // Zero command holds still cleanly so tiny gyro bias never creeps the chassis.
+            Yaw_Rate_Int_Omega = 0.0f;
+            desired_wheels = {0.0f, 0.0f};
+        }
+        else
+        {
+            // Autonomous velocity mode uses BMI088 yaw-rate PI feedback to overcome tracked skid-steer slip.
+            const float yaw_err = Cmd_Angular_Rad_S - yaw_rate_rad_s;
+            if (std::fabs(Cmd_Angular_Rad_S) <= 1e-3f || (Cmd_Angular_Rad_S * Yaw_Rate_Int_Omega) < 0.0f)
+            {
+                Yaw_Rate_Int_Omega = 0.0f;
+            }
+            const float candidate_omega = Cmd_Angular_Rad_S + Chassis_Yaw_Rate_Kp * yaw_err + Yaw_Rate_Int_Omega;
+            const float half_track = 0.5f * Config.track_width_m;
+            const float peak_raw_rad_s =
+                std::max(std::fabs(Cmd_Linear_Mps + half_track * candidate_omega),
+                         std::fabs(Cmd_Linear_Mps - half_track * candidate_omega)) /
+                Config.wheel_radius_m;
+            const bool saturated_same_dir =
+                (peak_raw_rad_s >= Config.max_wheel_rad_s) && (candidate_omega * yaw_err > 0.0f);
+            if (std::fabs(Cmd_Angular_Rad_S) > 1e-3f && !saturated_same_dir)
+            {
+                Yaw_Rate_Int_Omega = std::clamp(
+                    Yaw_Rate_Int_Omega + Chassis_Yaw_Rate_Ki * yaw_err * Chassis_Control_Period_S,
+                    -Chassis_Yaw_Rate_Int_Limit, Chassis_Yaw_Rate_Int_Limit);
+            }
+            const float effective_omega = Cmd_Angular_Rad_S + Chassis_Yaw_Rate_Kp * yaw_err + Yaw_Rate_Int_Omega;
+            desired_wheels = Mix_Wheel_Speeds(Cmd_Linear_Mps, effective_omega);
+        }
         Ramp_Wheel_Targets(desired_wheels, remote_velocity);
     }
     else if (Mode == CHASSIS_MODE_DISTANCE)

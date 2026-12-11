@@ -853,8 +853,9 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 }
                 if (Gate_Closed_Cmd)
                 {
-                    Camera_Near_Cmd = true;
-                    Enter_State(MISSION_CLOSE_GATE_VERIFY, in.now_ms);
+                    // 前杆已闭框带货，闪断恢复后直接保持平视回 FIND_HOME，不再回跳旧版 CLOSE_GATE_VERIFY。
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_FIND_HOME, in.now_ms);
                 }
                 else
                 {
@@ -1184,7 +1185,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
 
             // 动态居中视觉伺服（平滑连续增益，消除死区边界阶跃过冲）：
-            // 1. ±4° 死区内不转向；超出死区后角速度从 0.05 rad/s 平滑线性增大，靠近中心自动减速停稳；
+            // 1. ±4° 死区内不转向；超出死区后角速度从 align_min_omega_rad_s（当前 0.20 rad/s）平滑线性增大，靠近中心自动减速停稳；
             // 2. 进入中央 ±10° 后边平稳微调边前进。
             float omega = 0.0f;
             if (abs_err > Config.align_deadband_rad)
@@ -1937,8 +1938,9 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             {
                 if (Gate_Closed_Cmd)
                 {
-                    Camera_Near_Cmd = true;
-                    Enter_State(MISSION_CLOSE_GATE_VERIFY, in.now_ms);
+                    // 前杆已闭框带货，脱困完成后直接保持平视回 FIND_HOME 继续搜区。
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_FIND_HOME, in.now_ms);
                 }
                 else
                 {
