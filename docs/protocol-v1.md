@@ -145,12 +145,12 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `1` | `VIS_FLAG_HOME_VALID` | 检测到本方安全区 |
 | `2` | `VIS_FLAG_HOME_HALF_MATCH` | 当前朝向/围框中心已对准本趟货型对应的安全区半区（物资半区或伤员半区） |
 | `3` | `VIS_FLAG_RAMP_VISIBLE` | 可见与本方安全区关联的紫色三角斜坡 |
-| `4` | `VIS_FLAG_CORRAL_SAFE` | 近视围框内无浅蓝危险块且无未知前景障碍 |
-| `5` | `VIS_FLAG_SWEEP_CLEAR` | 前杆扫掠区（`near_sweep_roi`）清空，无危险块/未知物/压线物块 |
+| `4` | `VIS_FLAG_CORRAL_SAFE` | 近视围框内无浅蓝危险块且无未知前景障碍（视觉端计算保留；现行 `Validate_Corral()` 仅按 `corral_cyan_cnt` 与各色计数判定，未硬校验本位） |
+| `5` | `VIS_FLAG_SWEEP_CLEAR` | 前杆扫掠区（`near_sweep_roi`）清空，无危险块/未知物/压线物块（视觉端计算保留；现行 `Validate_Corral()` 未硬校验本位） |
 | `6` | `VIS_FLAG_DROP_CONFIRMED` | 卸货倒车后确认本趟预期货块已完整越过紫坡内沿进入目标半区且未误入错半区（视觉端仍计算；现行固件卸货流程已简化，未硬阻塞等待该位） |
-| `7` | `VIS_FLAG_OPPONENT_NEAR` | 检测到对手目标临近（`opponent` 框底边 `y2 >= opponent_near_y`）；当前固件仅在后向走廊与倒车急停链路生效，前向避让待 Phase 4 补齐 |
-| `8` | `VIS_FLAG_OPPONENT_ZONE_NEAR` | 检测到对方安全区临近（底部超过 `opponent_zone_near_y`）；当前固件仅在后向走廊与倒车急停链路生效 |
-| `9` | `VIS_FLAG_REAR_CLEAR` | 显式后向传感器清空许可（当前仅前视单摄固定填 `0`，后退改由实测已扫前向走廊授权） |
+| `7` | `VIS_FLAG_OPPONENT_NEAR` | 检测到对手目标临近（`opponent` 框底边 `y2 >= opponent_near_y`）；当前固件会清空 `Proven_Rear_Clear_M`、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车并在倒车停稳阶段改用 `EMERGENCY_STOP`（前向避让与其余倒车状态主动中止待 Phase 4 补齐） |
+| `8` | `VIS_FLAG_OPPONENT_ZONE_NEAR` | 检测到对方安全区临近（底部超过 `opponent_zone_near_y`）；生效范围同 `VIS_FLAG_OPPONENT_NEAR` |
+| `9` | `VIS_FLAG_REAR_CLEAR` | 显式后向传感器清空许可（当前仅前视单摄固定填 `0`；现行固件 `Available_Reverse_M()` 已旁路走廊裁切，直接按各状态配置距离执行倒车） |
 | `10` | `VIS_FLAG_MOTION_STALLED` | 16×12 去均值空间运动估计器判定底盘有速度指令但画面停滞打滑（当前固件已关闭视觉打滑脱困触发） |
 | `11` | `VIS_FLAG_DROP_PATH_CLEAR` | 卸货推进路径（本方区、关联紫坡、卸货区及前向推进走廊）连续无浅蓝危险块与未知前景（协议保留，现行远视直推流程未阻塞等待） |
 | `12` | `VIS_FLAG_GATE_OPEN_SETTLED_ACK` | MaixCAM 已收到开杆到位遥测、排空旧图像缓冲且 `VIS_FLAG_DROP_BASELINE_READY` 为真（协议保留，现行远视直推流程未阻塞等待） |
@@ -199,15 +199,15 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `3` | `MISSION_SEARCH_TARGET` | `SEARCH` | 远视慢速原地扫描寻找合法目标 |
 | `4` | `MISSION_APPROACH_TARGET` | `APPROACH` | 远视低速视觉伺服逼近目标，同时在 `[1150, 1550] µs` 动态俯仰追踪 |
 | `5` | `MISSION_INSPECT_CORRAL` | `INSPECT` | 先开杆补走 `8 cm` 吞块，再停稳放平前杆并低头近视连续 3 帧核验，合法后直接进入 `FIND_HOME` |
-| `6` | `MISSION_BACK_OUT_SEPARATE` | `SEPARATE` | 检测到危险块/未知物/超量/混装，抬杆后退并偏角重进 |
+| `6` | `MISSION_BACK_OUT_SEPARATE` | `SEPARATE` | 检测到浅蓝危险块/超量/非法混装或核验超时，抬杆后退并偏角重进 |
 | `7` | `MISSION_CLOSE_GATE_VERIFY` | `CLOSE_VER` | 旧版关杆复核态（主流程及闭杆脱困/断流恢复路径均已不再跳转，仅保留协议枚举兼容） |
 | `8` | `MISSION_FIND_HOME` | `FIND_HOME` | 保持闭杆，抬头平视 `1300 µs` 原地扫描寻找本方安全区 |
 | `9` | `MISSION_APPROACH_HOME` | `GO_HOME` | 平视对准本趟货型对应的安全区半区逼近至 `<= 190 mm` |
 | `10` | `MISSION_DROP_OPEN_AND_PUSH` | `DROP_PUSH` | 保持平视停稳抬杆到位后，直线推 `0.34 m` 越过 `20 mm` 紫坡 |
-| `11` | `MISSION_DROP_BACKOUT_VERIFY` | `DROP_VER` | 停稳后在安全走廊内直线倒车（至多 `0.30 m`）→ 计入交付并解锁首单 → 原地掉头 `150°` 离开安全区 |
-| `12` | `MISSION_ESCAPE_RECOVERY` | `ESCAPE` | 底盘真实机械堵转（`>= 600 ms`）后的有界倒退与交替 45° 脱困 |
+| `11` | `MISSION_DROP_BACKOUT_VERIFY` | `DROP_VER` | 停稳后直线倒车 `0.30 m`（当前 `Available_Reverse_M()` 旁路走廊裁切）→ 计入交付并解锁首单 → 原地掉头 `150°` 离开安全区 |
+| `12` | `MISSION_ESCAPE_RECOVERY` | `ESCAPE` | 底盘真实机械堵转（`>= 600 ms`）后的倒退 `0.14 m` 与交替 `45°` 脱困 |
 | `13` | `MISSION_MATCH_FINISHED` | `FINISHED` | 运行满 `180 s`（或运行中按下 `PA15`）自动停机完赛 |
-| `14` | `MISSION_FAULT_STOP` | `FAULT` | 严重硬件故障、持续视觉中断（`10 s`）、停稳联锁超时（`1.5 s`）或连续 3 次脱困锁停 |
+| `14` | `MISSION_FAULT_STOP` | `FAULT` | 严重硬件故障、持续视觉中断（`10 s`）或停稳联锁超时（`1.5 s`）；注：当前 `Start_Escape()` 未启用连续脱困上限锁停 |
 
 ---
 

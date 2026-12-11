@@ -28,7 +28,7 @@
 | **P0** | 闭杆脱困/视觉恢复误跳回旧态 `CLOSE_GATE_VERIFY`（**代码已修，待实车验证**） | 已在 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L854-L860) 与 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L1938-L1944) 将闭杆分支改为保持平视直接返回 `MISSION_FIND_HOME` | 实车验证带货堵转脱困后能继续平视寻区 |
 | **P1** | 找安全区定位策略待定 | `start_zone (Z1~Z4)` 当前仅保存回显，未参与航向先验；实车已确认场中 `1300 µs` 可见安全区 | 二选一实测敲定：① 纯视觉高速原地搜区（零摆放约束）；② 约定 `Z1/Z2` 朝南、`Z3/Z4` 朝北纵深发车，用 BMI088 锁死南北主轴先验 + 视觉接管（禁止使用“看到对方区硬加 180°”的侧偏误算） |
 | **P2** | 卸货后实测入区确认与老协议字段收敛 | `DROP_OPEN_AND_PUSH` / `DROP_BACKOUT_VERIFY` 已简化为远视直推与倒车即计分，协议与 `vision.py` 中仍保留 `DROP_BASELINE_READY` / `GATE_OPEN_SETTLED_ACK` 等旧字段 | Phase 2 根据实车推坡表现，评估是否需要轻量入区复核，并收敛协议冗余位 |
-| **P2** | 前向对手/对方安全区避让暂未启用 | 当前 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L911-L924) 仅对真实堵转触发前向脱困，`opponent_alert` 仅生效于后向走廊与倒车急停；`far_lane_roi` 当前仅做配置校验未接入推理 | Phase 4 实车补齐对方安全区与对手车前向避让，避免误触发前提下防止压对方围栏 |
+| **P2** | 前向对手避让、后向走廊门控与脱困锁停均处于旁路/待恢复状态 | 当前 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L504-L570) 中 `Available_Reverse_M()` 旁路了 `Proven_Rear_Clear_M`、`Is_Reverse_Clearance_Lost()` 恒假、`Start_Escape()` 未启用 `max_consecutive_escapes` 锁停，`Validate_Corral()` 仅检 `corral_cyan_cnt` 不校验 `VIS_FLAG_CORRAL_SAFE`，`opponent_alert` 仅在 `ESCAPE_RECOVERY` Sub 0 中止倒车与停稳选急停；`far_lane_roi` 未接入推理 | Phase 4 结合实车场地表现，评估并补齐对方安全区/对手车前向避让，以及是否恢复连续脱困上限或后向安全走廊约束 |
 
 ---
 

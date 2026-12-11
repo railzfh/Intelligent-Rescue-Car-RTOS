@@ -28,12 +28,12 @@
 
 | 红线条款 | 现行代码执行状态 |
 | --- | --- |
-| 首单必须单独运 **1 个绿色普通物资** 进入本方物资半区 | `first_green_unlocked == false` 时远视仅选绿块；`Validate_Corral()` 严格要求 `green=1, black=0, orange=0, cyan=0, unknown=0` |
+| 首单必须单独运 **1 个绿色普通物资** 进入本方物资半区 | `first_green_unlocked == false` 时远视仅选绿块；`Validate_Corral()` 严格要求 `green=1, black=0, orange=0, cyan=0`（不校验 `corral_unknown_cnt` / `VIS_FLAG_CORRAL_SAFE`） |
 | 后续单趟最多 **3 个** 物资（绿/黑），橘色伤员必须**单独 1 个** | `Validate_Corral()` 硬拦截 `orange > 0` 且总数 `> 1`、或物资总数超过 `max_materials_per_trip`（默认 `1`，上限 `3`） |
-| 危险目标（浅蓝）严禁进入安全区或出界 | 远视不选浅蓝块并惩罚紧邻浅蓝的候选块；近视 `INSPECT_CORRAL` 检出 `corral_cyan_cnt > 0` 或 `!corral_safe` 时立即开杆入 `BACK_OUT_SEPARATE` |
+| 危险目标（浅蓝）严禁进入安全区或出界 | 远视不选浅蓝块并惩罚紧邻浅蓝的候选块；近视 `INSPECT_CORRAL` 中 `Validate_Corral()` 检出 `corral_cyan_cnt > 0` 时立即开杆入 `BACK_OUT_SEPARATE`（`VIS_FLAG_CORRAL_SAFE` / `VIS_FLAG_SWEEP_CLEAR` / `corral_unknown_cnt` 当前在 `Validate_Corral()` 中未做硬拦截，与 `hybrid_lab_unknown_backup: false` 一致） |
 | 严禁抓取或托载目标 | 松散围框贴地推行；前推板无底托，前杆仅开合挡护、不夹紧 |
-| 严禁进入对方安全区 / 对手碰撞避让 | **当前仅在倒车链路生效**：`opponent_alert`（`VIS_FLAG_OPPONENT_NEAR` 或 `VIS_FLAG_OPPONENT_ZONE_NEAR`）会清空后向安全走廊并触发倒车急停/中止脱困倒退；**前向行驶状态暂未开启对手触发脱困**（待 Phase 4 实车补齐） |
-| 每轮运行 **3 分钟**、堵转脱困有界 | 计时满 `180 s` 自动进入 `MISSION_MATCH_FINISHED` 停机；底盘前向真实堵转（高扭矩低轮速 `>= 600 ms`）进入 `ESCAPE_RECOVERY`，连续 3 次锁停 `FAULT_STOP`（视觉打滑与 10 s 无进展锁停当前已关闭） |
+| 严禁进入对方安全区 / 对手碰撞避让 | **当前仅局部生效**：`opponent_alert`（`VIS_FLAG_OPPONENT_NEAR` 或 `VIS_FLAG_OPPONENT_ZONE_NEAR`）会清空 `Proven_Rear_Clear_M` 统计、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车，并在倒车停稳阶段选择 `EMERGENCY_STOP`（`BACK_OUT_SEPARATE` / `DROP_BACKOUT_VERIFY` 主动倒车与**前向行驶状态**暂未开启对手触发中止/脱困，待 Phase 4 实车补齐） |
+| 每轮运行 **3 分钟**、堵转脱困 | 计时满 `180 s` 自动进入 `MISSION_MATCH_FINISHED` 停机；底盘前向真实堵转（高扭矩低轮速 `>= 600 ms`）进入 `ESCAPE_RECOVERY`。**当前未启用连续脱困上限锁停**（`Start_Escape()` 仅统计 `Consecutive_Escapes`，未校验 `max_consecutive_escapes` 触发 `FAULT_STOP`；视觉打滑与 10 s 无进展锁停亦已关闭） |
 | 裁判发令后仅按一次键启动，之后禁止触碰车体或屏幕 | 赛前在 MaixCAM 触屏选红/蓝方、`Z1~Z4` 与 `LOAD:1..3`，DM-MC02 用 WS2812 回显；按一次 `PA15` 启动并锁定配置（运行中再按 `PA15` 安全停车完赛） |
 
 ---
@@ -119,7 +119,7 @@ APPROACH_TARGET (水平连续比例居中 ±4° 死区 + ±10° 边调边进；�
 INSPECT_CORRAL
    ├─ Sub 0: 开杆补走 0.08 m (0.105 m/s) 将物块彻底吞入围框
    └─ Sub 1: 停稳放平前杆 (1513 us) + 俯视 (900 us) 连续 3 帧核验 Validate_Corral()
-        ├─ 含浅蓝/未知/超量/超时 ──► BACK_OUT_SEPARATE (开杆停稳 → 有界倒退 0.18 m + 偏转 0.45 rad → SEARCH_TARGET)
+        ├─ 含浅蓝/超量/非法混装/超时 ──► BACK_OUT_SEPARATE (开杆停稳 → 倒退 0.18 m + 偏转 0.45 rad → SEARCH_TARGET)
         ▼ 合法锁货（主流程跳过旧版 CLOSE_GATE_VERIFY）
 FIND_HOME (保持闭杆，抬头平视 1300 us 原地搜索本方安全区)
    │  [VIS_FLAG_HOME_VALID]
@@ -129,12 +129,12 @@ APPROACH_HOME (平视视觉伺服对准本方目标半区中心；<=190 mm 且 |
 DROP_OPEN_AND_PUSH (保持平视，停稳抬杆到位 → 直线推 0.34 m 越过 20 mm 紫坡)
    ▼
 DROP_BACKOUT_VERIFY
-   ├─ Sub 0..1: 停稳后在已证实后向安全走廊内直线倒车（至多 0.30 m）
+   ├─ Sub 0..1: 停稳后直线倒车 0.30 m（当前 `Available_Reverse_M()` 旁路走廊裁切，直接按请求距离执行）
    ├─ Sub 2:    停稳即计入交付计数、首单单绿解锁 first_green_unlocked = true
    └─ Sub 3:    原地掉头 ~150° (drop_turn_away_rad) 离开安全区 → 返回 SEARCH_TARGET
 
 任意前向运行状态若底盘真实堵转 >=600 ms：
-   ──► ESCAPE_RECOVERY (受控停稳 → 有界倒退 0.14 m → 交替转 45°；连续 3 次锁停 FAULT_STOP)
+   ──► ESCAPE_RECOVERY (受控停稳 → 倒退 0.14 m → 交替转 45°；当前未启用连续脱困次数锁停)
 ```
 
 > 注：旧状态 `MISSION_CLOSE_GATE_VERIFY` 已退出主流程及闭杆脱困/视觉闪断恢复路径（闭杆脱困与视觉恢复均保持平视 `1300 µs` 直接返回 `MISSION_FIND_HOME`），目前仅保留枚举定义兼容协议。
@@ -143,7 +143,7 @@ DROP_BACKOUT_VERIFY
 
 1. **视觉新鲜度与重启重同步**：心跳（超时 `1500 ms`）仅维护链路存活，绝不刷新视觉新鲜度；视觉超时 `vision_timeout_ms = 800 ms` 立即停轮并禁止盲关杆，持续断流 `>= 10 s`（`vision_abort_ms`）锁停 `FAULT_STOP`；相机重启导致 `frame_seq` 倒退需按节奏递增 3 帧方重同步。
 2. **`SETTLE_GEN` 排空握手与赛前 RX 栅栏**：2 位非零代号（`1..3`）配合 `maixcam/main.py` 真实 `cam.read()` 排空 `buff_num + 1`（`yolo_dual_buff=true` 时 `+2`）帧，防止视角/舵机切换前的缓存旧帧误授权发车或核验。
-3. **倒车安全走廊（`Proven_Rear_Clear_M`）**：当前无后视传感器（`VIS_FLAG_REAR_CLEAR = 0`），固件实时累计视觉新鲜、无堵转、无对手告警且累计偏航 `< ~5.7°` 的直线前进距离（上限 `0.26 m`，预留 `0.04 m` 制动裕量，最短有效 `0.06 m`），仅在已证实安全走廊内授权有界倒车。
+3. **倒车安全走廊统计（`Proven_Rear_Clear_M`，当前旁路裁切）**：`Update()` 仍实时累计视觉新鲜、无堵转、无对手告警且累计偏航 `< ~5.7°` 的直线前进距离（上限 `0.26 m`），但现行 `Available_Reverse_M()` 直接返回 `requested_abs_m` 且 `Is_Reverse_Clearance_Lost()` 恒返回 `false`，以便在无后视传感器时允许完成固定距离倒退（如卸货倒车 `0.30 m`、分离 `0.18 m`、脱困 `0.14 m`）；后续若启用硬走廊门控需恢复两函数实现。
 4. **倒车停稳硬件边界联锁（`Require_Standstill_Gate`）**：倒车中止或结束后，要求左右 FDCAN 零扭矩帧完成硬件发送（`TXBTO == 1`、`TXBRP == 0`、`TXBCF == 0`）且 `RX FIFO0` 为空后锁存边界，并等待左右电机各自回报新静止样本后才释放转向，超时 `1500 ms` 锁停。
 
 ### 4.3 关键设计取舍（Why）

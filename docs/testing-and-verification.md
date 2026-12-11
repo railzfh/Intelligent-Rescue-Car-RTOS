@@ -90,7 +90,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_rescue_pro
 g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_sbus_remote.cpp User_File/2_Device/Remote/dvc_sbus.cpp User_File/3_Robot/Mission/remote_drive.cpp -o build/unit-tests/test_sbus_remote.exe -static
 .\build\unit-tests\test_sbus_remote.exe
 
-# 完整比赛状态机（首单单绿、红线拦截、动态俯仰追踪、脱困预算、到位代号握手、倒车安全走廊与卸货掉头）
+# 完整比赛状态机（首单单绿、红线拦截、动态俯仰追踪、堵转脱困直回寻区、视觉闪断/停稳边界联锁与卸货掉头）
 g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_rescue_mission.cpp User_File/3_Robot/Mission/rescue_mission.cpp User_File/1_Middleware/Protocol/rescue_protocol.cpp -o build/unit-tests/test_rescue_mission.exe -static
 .\build\unit-tests\test_rescue_mission.exe
 ```
