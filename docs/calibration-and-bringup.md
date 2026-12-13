@@ -2,7 +2,7 @@
 
 本指南面向实车装调与比赛现场操作，覆盖接线安全红线、首次上电自检、舵机与底盘参数标定、视觉几何/阈值调整，以及灯光/遥测故障码速查。
 
-> 固件源码中的当前标定常量位于 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L49-L112) 与 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L47-L82)；视觉端参数位于 [maixcam/config.json](../maixcam/config.json)。
+> 固件源码中的当前标定常量位于 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L51-L125) 与 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L47-L98)；视觉端参数位于 [maixcam/config.json](../maixcam/config.json)。
 
 ---
 
@@ -20,10 +20,11 @@
 | --- | --- | --- | --- |
 | 右履带电机 | `FDCAN1` | 右轮 `C610 + M2006`，拨码 `ID = 1`（`0x201`） | 车体前进方向为 **`-1`** |
 | 左履带电机 | `FDCAN2` | 左轮 `C610 + M2006`，拨码 `ID = 2`（`0x202`） | 车体前进方向为 **`+1`** |
-| 右侧倒 L 杆舵机 | `PE9`（`SERVO_1__PWM` / `TIM1_CH1`） | 第 2 排：`PE9 / 5V / GND` | `50 Hz`，软限位 `[900, 2100] us` |
+| 前杆开合舵机 | `PE9`（`SERVO_1__PWM` / `TIM1_CH1`） | 第 2 排：`PE9 / 5V / GND` | `50 Hz`，软限位 `[900, 2100] us` |
 | MaixCAM 俯仰舵机 | `PA0`（`SERVO_3__PWM` / `TIM2_CH1`） | 第 4 排：`PA0 / 5V / GND` | `50 Hz`，软限位 `[900, 2100] us` |
 | 通信方式 A（优先） | `PA11 / PA12`（USB-C） | MaixCAM USB-C（切换为 **USB Host** 模式） | MaixCAM 识别 `/dev/ttyACM0` |
 | 通信方式 B（备选） | `PA9 (TX)` / `PA10 (RX)` / `GND` | MaixCAM `A18 (UART1_RX)` / `A19 (UART1_TX)` / `GND` | `115200 8N1`，**严禁跨接 5V/3.3V 电源线** |
+| SBUS 遥控接收机 | `PD2`（`UART5_RX` / `SBUS_TX__UART_RX`） | 接收机 SBUS 信号与地线 | `100000 8E2` DMA 接收，超时 `50 ms`；仅 `BENCH 1M` 待机使能 |
 | 一键启动按键 | `PA15`（`KEY__INPUT`） | 板载 USER KEY | 低有效，25 ms 消抖，上电按住须先松开 |
 | 状态灯 / 蜂鸣器 | `PA7`（WS2812 / `SPI6`）、`PB15`（`TIM12_CH2`） | 板载外设 | 灯色与鸣叫含义见第 5 节 |
 
@@ -51,7 +52,7 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 4. 示波器或逻辑分析仪测量 `PE9`、`PA0`：确认 PWM 周期为 **`20 ms (50 Hz)`**，冷启动等待电池采样期间保持无输出，电池就绪后平稳输出初始安全脉宽且无毛刺。
 5. 核对双向串口链路：
    - 在 MaixCAM 触屏分别点击 `RED` / `BLUE`，确认 DM-MC02 板载 WS2812 立即同步切换为红/蓝队色，且顶部 HUD 末尾显示 `USB` 或 `UART`（无 `NO_LINK`）。
-   - 拔掉通信线后，确认 HUD 故障位在 `300 ms` 内反映超时，MC02 停止驱动输出。
+   - 拔掉通信线后，确认 HUD 故障位在 `800 ms` 内反映超时，MC02 停止驱动输出。
 
 ---
 
@@ -60,8 +61,8 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 ### 3.1 双舵机端点标定（`BENCH 1M` 模式）
 
 1. 在 MaixCAM 触屏点击 `MODE` 切换至 `BENCH 1M`（`RESCUE_MODE_BENCH_STRAIGHT`），**不要按 `PA15`**。
-2. 点击 `GATE` 与 `PITCH` 按钮，分别切换右侧倒 L 杆的 `OPEN / CLOSED` 与俯仰舵机的 `FAR / NEAR` 端点，观察舵机转向、行程与排针 5 V 压降。
-3. 装上连杆后检查两端不会顶死。用 CH7、CH8 调到目标位置，确认行程后将读数填入 [舵机标定参数](../User_File/4_Task/tsk_config_and_callback.cpp#L102-L123)（自动任务、MaixCAM 台架切换与遥控共用端点）。程序将 `200–1800` 线性映射到 `900–2100 µs`，并四舍五入到整数微秒；两路软件脉宽限位为 `[900, 2100] µs`。
+2. 点击 `GATE` 与 `PITCH` 按钮，分别切换前杆的 `OPEN / CLOSED` 与俯仰舵机的 `FAR / NEAR` 端点，观察舵机转向、行程与排针 5 V 压降。
+3. 装上连杆后检查两端不会顶死。用 CH7、CH8 调到目标位置，确认行程后将读数填入 [舵机标定参数](../User_File/4_Task/tsk_config_and_callback.cpp#L102-L122)（自动任务、MaixCAM 台架切换与遥控共用端点）。程序将 `200–1800` 线性映射到 `900–2100 µs`，并四舍五入到整数微秒；两路软件脉宽限位为 `[900, 2100] µs`。
 
 | 舵机位置 | 实测遥控读数 | 目标脉宽 |
 |---|---:|---:|
@@ -79,25 +80,25 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 
 | 通道 | 实测行程 | 作用 |
 |---|---|---|
-| CH3 | 200–1800，中心 1000 | 左摇杆上下控制前后。线速度指令上限 `0.15 m/s`，按当前轮径和 50 rpm 限制，纯直行约 `0.137 m/s` 饱和 |
+| CH3 | 200–1800，中心 1000 | 左摇杆上下控制前后。手动线速度指令上限 `0.15 m/s`（约 `55 rpm`，当前底盘最高转速上限 `75 rpm` / 约 `0.205 m/s`） |
 | CH4 | 600–1400，中心 1000 | 左摇杆左右控制转向，角速度上限 `0.60 rad/s` |
 | CH5 | 200 / 1000 / 1800 | 前杆水平 `1513 µs` / 前杆抬起 `2100 µs` / 遥控失能 |
 | CH6 | 200 / 1000 / 1800 | 相机俯视 `900 µs` / 中间 `1150 µs` / 平视 `1300 µs` |
 
-上表中的 CH7 和 CH8 读数来自端点标定。手动驾驶轮速指令爬升率为 `120 rpm/s`，从零升到 `50 rpm` 约需 `0.42 s`。退出手动时，两路舵机恢复任务目标。
+上表中的 CH7 和 CH8 读数来自端点标定。手动驾驶轮速指令爬升率为 `120 rpm/s`（从零升到纯直行上限 `0.15 m/s` / 约 `55 rpm` 约需 `0.46 s`）。退出手动时，两路舵机恢复任务目标。
 
 ### 3.2 履带里程系数与等效轮距标定
 
-1. **里程标定**：在平地进入 `BENCH 1M` 模式，按一次 `PA15` 执行 1.00 m 定距直行（再次按 `PA15` 可随时柔和减速停车）。用卷尺测实际行进距离 $d_{\text{real}}$，按比例更新 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L64-L66)：
+1. **里程标定**：在平地进入 `BENCH 1M` 模式，按一次 `PA15` 执行 1.00 m 定距直行（再次按 `PA15` 可随时柔和减速停车）。用卷尺测实际行进距离 $d_{\text{real}}$，按比例更新 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L66-L68)：
    - `Drive_Wheel_Diameter_Mm`（当前 `58.0f`）
    - `Drive_Odometry_Scale`（当前 `0.90f`，新值 $\approx \text{旧值} \times \frac{1.00}{d_{\text{real}}}$）
 2. **等效轮距与 LADRC 增益**：
    - `Drive_Effective_Track_Width_M`（当前 `0.22f`）：若原地差速转向角速度偏慢/偏快或履带滑移明显，可按实测微调；定角转向由 `BMI088` 航向闭环主导，轮距主要影响前馈与曲率混控。
-   - 左右轮 `b0` 模型增益（默认均为 `40.0f`）可在 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L82-L94) 分别微调。
-3. **赛场关键距离参数**（位于 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L82)）：
+   - 左右轮 `b0` 模型增益（默认均为 `40.0f`）可在 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L84-L97) 分别微调。
+3. **赛场关键距离参数**（位于 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L97)）：
    - `bump_cross_distance_m`（`0.55 m`）：越过出发区前 3 根 `300×60×10 mm` 减速带距离。
-   - `target_capture_dist_mm`（`175 mm`）与 `home_drop_dist_mm`（`190 mm`）：进入抓货补蹭/安全区推货的触发距离（须大于 `config.json` 中 `min_reachable_far_distance_mm()`，否则 `cfg.validate()` 会拒绝启动）。
-   - `drop_push_distance_m`（`0.34 m`）与 `drop_backout_distance_m`（`-0.30 m`）：越过 `20 mm` 紫色三角斜坡推距与卸货后倒车脱离距离。
+   - `target_capture_dist_mm`（`175 mm`）、`capture_creep_distance_m`（`0.08 m`）与 `home_drop_dist_mm`（`190 mm`）：进入抓货补蹭/安全区推货的触发距离（须大于 `config.json` 中 `min_reachable_far_distance_mm()`，否则 `cfg.validate()` 会拒绝启动）。
+   - `drop_push_distance_m`（`0.34 m`）、`drop_backout_distance_m`（`-0.30 m`）与 `drop_turn_away_rad`（`~150°`）：越过 `20 mm` 紫色三角斜坡推距、卸货后倒车脱离距离与转身脱离角。
 
 ---
 
@@ -111,8 +112,8 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
    - 从场地中央正对本方安全区观察：若“物资半区”在中间 `20 mm` 黑色分隔条**左侧**、“伤员半区”在**右侧**，则保持 `material_half_on_left_red = true` / `material_half_on_left_blue = true`；若镜像相反则改为 `false`。
 3. **核对近视 ROI 像素框（低头 NEAR 档）**：
    - 切至 `BENCH 1M` 并点击 `PITCH` 低头，通过屏幕叠画的 ROI 框肉眼对齐：
-     - `near_corral_roi`（默认 `[88, 128, 144, 96]`）：覆盖前推板 + 左挡杆 + 右倒 L 杆合围后的围框内腔。
-     - `near_sweep_roi`（默认 `[232, 118, 64, 106]`）：覆盖右倒 L 杆放下时的扫掠路径，确保有异物/浅蓝块时禁止关杆。
+     - `near_corral_roi`（默认 `[88, 128, 144, 96]`）：覆盖前推板 + 左挡杆 + 前杆合围后的围框内腔。
+     - `near_sweep_roi`（默认 `[232, 118, 64, 106]`）：覆盖前杆放下时的扫掠路径，确保有异物/浅蓝块时禁止关杆。
      - `near_drop_roi`（默认 `[40, 20, 240, 108]`）与 `near_ramp_band_y`（默认 `[95, 145]`）：覆盖车前紫坡内沿及卸货确认视野。
 4. **现场光照 LAB 阈值快速校准**：
    - `hybrid` 模式下重点核对 `red_zone`、`blue_zone`、`purple_ramp`、`cyan` 与 `arena_floor_lab`；若开启 6 类 YOLO（`yolo_use_lab_surfaces: false`），也需确保 `black`（用于 20 mm 黑色中线回退定位）与 `purple_ramp`（用于前缘紫坡条提取）在现场光下有效。
@@ -132,7 +133,7 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 | 灯光表现 | 含义 | 处理建议 |
 | --- | --- | --- |
 | **恒亮纯红** | 电池欠压/采样故障（最高优先级）或 `MISSION_FAULT_STOP` | 查 HUD `battery_mv` 与 `F:0x..` 故障码；低压锁死须更换/充电并断电重启 |
-| **琥珀黄** | `MISSION_ESCAPE_RECOVERY`（堵转或打滑脱困中） | 正常脱困态；连续 3 次或累计 10 s 无进展会转红锁停 |
+| **琥珀黄** | `MISSION_ESCAPE_RECOVERY`（底盘堵转脱困中） | 正常脱困态；当前固件未启用连续脱困次数锁停与 10 s 进度锁停，持续堵转将循环脱困至赛时结束 |
 | **常亮红 / 蓝** | 已选定红方/蓝方，且全部发车硬件条件就绪 | 可按 `PA15` 发车 |
 | **闪烁红 / 蓝**（250 ms） | 已选队色，但硬件或视觉串口尚未全部就绪 | 核对蜂鸣器是否已就绪鸣叫、电机/IMU/视觉链路是否在线 |
 | **绿 ↔ 黄 ↔ 红渐变** | 未选边（`TEAM_UNSET`），按 6S 平均单节电压（`4.2 V → 3.6 V`）指示电量 | 在 MaixCAM 触屏点选 `RED` 或 `BLUE` |
@@ -148,10 +149,10 @@ HUD 第二行末尾以十六进制按位或显示 `fault_flags`（例如 `F:0x10
 
 | 位值 | 标志名 | 常见原因与排查 |
 | --- | --- | --- |
-| `0x01` | `BATTERY` | 6S 低于 `19.8 V`、未接动力电池或 ADC1 采样超时/饱和 |
+| `0x01` | `BATTERY` | 运行中 6S 连续 10 帧低于 `19.8 V`（冷启动检测到有效 6S 前不误锁）、未接动力电池或 ADC1 采样超时（`>= 100 ms`）/饱和 |
 | `0x02` | `MOTOR_TIMEOUT` | 任一 C610 未上电、CAN 线松动或拨码非 `ID1 (CAN1)` / `ID2 (CAN2)` |
 | `0x04` | `IMU_TIMEOUT` | BMI088 仍在初始化或 SPI2 采样超时（失败每 3 s 自动重试） |
 | `0x08` | `CAN_TX` | CAN 总线未接终端/断线导致发送挂起或 Bus-Off |
-| `0x10` | `VISION_TIMEOUT` | 超过 `300 ms` 未收到有效 `MSG_VISION_STATE`（检查线缆、串口模式或视角排空） |
+| `0x10` | `VISION_TIMEOUT` | 超过 `800 ms` 未收到有效 `MSG_VISION_STATE`（检查线缆、串口模式或视角排空） |
 | `0x20` | `SERVO` | `TIM1`/`TIM2` PWM 启动失败或由电池故障联动锁停 |
 | `0x40` | `UART_RX` | 活跃视觉串口出现 RX 错误、溢出、USB 断连或 `USART1` DMA 恢复锁存 |

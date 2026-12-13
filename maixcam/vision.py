@@ -470,11 +470,37 @@ class RescueVisionProcessor:
             blob, self.cfg.min_block_pixels, self.cfg
         )
 
+    def _collect_safe_zone_regions(
+        self, zones: List[Blob], ramps: List[Blob]
+    ) -> List[Tuple[int, int, int, int]]:
+        """Collect valid red/blue safe-zone and ramp boxes so FAR search ignores delivered blocks."""
+        min_yolo_zone_px = max(self.cfg.yolo_min_box_pixels, 200)
+        zone_blobs: List[Blob] = []
+        for label in ("red_zone", "blue_zone"):
+            same = [z for z in zones if z.label == label]
+            merged = self._select_own_home_blob(same)
+            if merged is not None:
+                zone_blobs.append(merged)
+            for z in same:
+                min_px = min_yolo_zone_px if z.from_yolo else self.cfg.min_zone_pixels
+                if z.pixels >= min_px:
+                    zone_blobs.append(z)
+
+        regions: List[Tuple[int, int, int, int]] = [(z.x, z.y, z.x2, z.y2) for z in zone_blobs]
+        max_gap = max(0, int(self.cfg.ramp_home_max_gap_px))
+        for r in ramps:
+            regions.append((r.x, r.y, r.x2, r.y2))
+            for z in zone_blobs:
+                if r.x < z.x2 and r.x2 > z.x and r.y >= z.y2 - max(r.h, max_gap) and r.y <= z.y2 + max_gap:
+                    regions.append((min(z.x, r.x), min(z.y2, r.y), max(z.x2, r.x2), max(z.y2, r.y2)))
+        return regions
+
     def _select_best_target(
         self,
         blocks: List[Blob],
         first_green_unlocked: bool,
         hazards: List[Blob],
+        excluded_regions: Sequence[Tuple[int, int, int, int]] = (),
     ) -> Optional[Blob]:
         # Rule priority: before unlock ONLY green; after unlock orange (15) > black (10) > green (5).
         priority = {"orange": 3, "black": 2, "green": 1}
@@ -483,6 +509,10 @@ class RescueVisionProcessor:
             if b.label not in priority:
                 continue
             if not first_green_unlocked and b.label != "green":
+                continue
+            # Use bottom-center ground-contact point so foreground blocks standing in front of
+            # a safe zone aren't dropped merely because their tops project onto the mat behind.
+            if any(rx1 <= b.cx <= rx2 and ry1 <= b.y2 <= ry2 for rx1, ry1, rx2, ry2 in excluded_regions):
                 continue
             hazard_penalty = 0
             for hz in hazards:
@@ -1041,7 +1071,8 @@ class RescueVisionProcessor:
                 and 1 <= pre_match_settle_gen <= 3
             ):
                 flags |= (pre_match_settle_gen & 0x3) << VIS_FLAG_PRE_MATCH_GEN_SHIFT
-            best = self._select_best_target(blocks, first_green_unlocked, hazards)
+            excluded_regions = self._collect_safe_zone_regions(zones, ramps)
+            best = self._select_best_target(blocks, first_green_unlocked, hazards, excluded_regions)
             if best is not None:
                 flags |= VIS_FLAG_TARGET_VALID
                 state.target_type = _label_to_target_type(best.label)

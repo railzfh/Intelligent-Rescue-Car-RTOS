@@ -86,6 +86,7 @@ private:
 
     float Cmd_Linear_Mps = 0.0f;
     float Cmd_Angular_Rad_S = 0.0f;
+    float Yaw_Rate_Int_Omega = 0.0f;
 
     float Target_Distance_M = 0.0f;
     float Distance_Max_Wheel_Rad_S = 0.0f;

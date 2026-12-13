@@ -1,136 +1,171 @@
-# 智能救援赛项整车系统架构与推进规划
+# 智能救援小车系统设计文档（唯一事实源）
 
-本文档对应 **智能+工程创新赛道 — 智能救援赛项**，基于仓库当前 FreeRTOS 基线（`DM-MC02 / STM32H723VGTx` + 双 `M2006/C610` + `BMI088` + `6S` 电池监测），定义已确认硬件方案下的整车软硬件架构、通信协议、比赛状态机与分阶段验收标准。
+本文档记录 **智能+工程创新赛道 — 智能救援赛项** 整车的**现行有效设计与已实现模块全貌**（赛场几何、竞赛约束、硬件与标定、固件四层架构、MaixCAM 视觉架构、比赛状态机、安全联锁与关键参数）。
 
-## 1. 已确认硬件方案与赛题硬约束
+- **当前进度、已知问题与未来计划**：见 [roadmap.md](roadmap.md)（每次开始任务与本文档一同必读）。
+- **历史改动流水**：见 [changelog.md](changelog.md)（开始任务无需通读，每次修改代码后追加记录）。
+- **专题参考**：[protocol-v1.md](protocol-v1.md)（二进制协议）、[calibration-and-bringup.md](calibration-and-bringup.md)（接线与上车标定）、[testing-and-verification.md](testing-and-verification.md)（构建与宿主测试）、[../maixcam/README.md](../maixcam/README.md)（视觉与部署）。
 
-### 1.1 机械与视觉配置
+---
 
-- **履带底盘**：双 `M2006 + C610` 独立驱动，右轮 `FDCAN1 / ID 0x201`（前进方向 `-1`），左轮 `FDCAN2 / ID 0x202`（前进方向 `+1`），轮径 `58 mm`，里程系数 `0.90`。
-- **物块转运机构（合规无夹持围框）**：
-  - 前部固定竖直推板（无前伸托底唇边，严禁将目标托离地面放置于车体上）。
-  - 左侧固定挡杆。
-  - 右侧单舵机驱动可抬放**倒 L 型杆**：放下后形成松散长方形围框，抬起后保留前推板 + 左杆组成的开放 L 型区，用于单件剥离与过坡卸货。
-- **单轴俯仰视觉云台**：**MaixCAM 触屏版** 下方仅配置 **1 个俯仰（Pitch）三线 PWM 舵机**（不做偏航舵机，偏航由履带车原地转向实现），支持**抬头远视**（找物块/找安全区/避对手）与**低头近视**（盯紧车前围框计数、倒 L 杆扫掠区避险与紫线卸货确认）双视角接力。
+## 1. 赛场几何与竞赛约束
 
-### 1.2 竞赛红线（写入下位机状态机强约束）
+### 1.1 官方场地布局（`3000 × 3000 mm`）
 
-| 红线条款 | 固件/视觉强制执行策略 |
+依据官方《智能+工程创新赛道竞赛命题与运行》图 6–8：
+
+- **双安全区位于南北两边正中**：
+  - **北边中点**：红色安全区；**南边中点**：蓝色安全区。
+  - 单个安全区内尺寸 `600 × 300 mm`、含四周紫色三角斜坡围栏外尺寸 `660 × 360 mm`，中间 `20 mm` 黑色分隔条划分两半。
+  - 从场地中央正对各自安全区看，**红区与蓝区均为左半物资区、右半伤员区**（对应 `maixcam/config.json` 中 `material_half_on_left_red = true`、`material_half_on_left_blue = true`）。
+- **4 个出发区位于场地四角**（`300 × 300 mm` 洋红色）：
+  - `Z1`（左上、靠红区）、`Z2`（右上、靠红区）、`Z3`（左下、靠蓝区）、`Z4`（右下、靠蓝区）。
+  - 每个出发区面向场内的两条正交边各有 3 根减速带（单根 `300 × 60 × 10 mm`，间距 `50 mm`）。
+  - 若沿上/下墙出区会直接开向安全区侧边走廊；沿左右墙朝场地纵深出区（`Z1/Z2` 朝南、`Z3/Z4` 朝北）更利于切入场中物块堆。
+- **物块初始堆叠**：20 个物块紧挨着摆放在场地正中心——内圈 8 个绿色普通物资（5 分），外圈紧贴 4 个黑色核心物资（10 分）、4 个浅蓝危险目标（严禁入区/出界）与 4 个橘色伤员（15 分）。
+
+### 1.2 竞赛红线与现行代码执行边界
+
+| 红线条款 | 现行代码执行状态 |
 | --- | --- |
-| 首单必须单独运 **1 个绿色普通物资** 完整进入本方物资半区 | `first_green_unlocked == false` 时仅允许追踪绿块；合框前近视计数必须严格为 `green=1, black=0, orange=0, cyan=0, unknown=0`；卸货倒车后须连续确认目标轮廓完整越过紫线内沿才解锁 |
-| 后续单趟最多 **3 个** 物资（绿/黑可混运），伤员（橘色）必须**单独 1 个** | `Validate_Corral_For_Close()` 硬拦截任何 `orange > 0` 且总数 `> 1`、任何物资总数 `> max_materials_per_trip`（硬上限 `3`） |
-| 危险目标（浅蓝）进入任一安全区（含紫坡围栏）或出界即结束本轮 | 远视永不选浅蓝块；近视只要 `corral_cyan_cnt > 0`、`!corral_safe` 或 `!sweep_clear`，严禁合框与推坡，立即抬杆直线后退剥离 |
-| 物资与伤员进错本方半区（含部分进入）扣 10 分/个 | 推坡卸货前硬校验 `home_valid && home_half_matches_cargo` |
-| 严禁进入对方安全区（含压围栏）、禁止主动进攻 | `opponent_zone_near` 或 `opponent_near` 立即中止逼近并后退转向绕避 |
-| 严禁抓取或托载目标 | 仅使用松散围框贴地推行；倒 L 杆不夹紧、前推板无底托 |
-| 停滞 **15 s** 判负、每轮运行 **3 分钟** | 堵转（高扭矩低轮速持续 `>= 600 ms`）或视觉打滑停滞（`>= 800 ms`）立即进入 `ESCAPE_RECOVERY` 有界退让换向；运行计时满 `180 s` 自动停机 |
-| 裁判口令后仅按一次键启动，之后禁止触碰车体或电脑 | 赛前在 MaixCAM 触屏选红/蓝方和 `1~4` 号出发区，MC02 用 WS2812 与遥测回显确认；按一次 `PA15 USER KEY` 发车后锁定配置，忽略后续配置修改 |
+| 首单必须单独运 **1 个绿色普通物资** 进入本方物资半区 | `first_green_unlocked == false` 时远视仅选绿块；`Validate_Corral()` 严格要求 `green=1, black=0, orange=0, cyan=0`（不校验 `corral_unknown_cnt` / `VIS_FLAG_CORRAL_SAFE`） |
+| 后续单趟最多 **3 个** 物资（绿/黑），橘色伤员必须**单独 1 个** | `Validate_Corral()` 硬拦截 `orange > 0` 且总数 `> 1`、或物资总数超过 `max_materials_per_trip`（默认 `1`，上限 `3`） |
+| 危险目标（浅蓝）严禁进入安全区或出界 | 远视不选浅蓝块并惩罚紧邻浅蓝的候选块；近视 `INSPECT_CORRAL` 中 `Validate_Corral()` 检出 `corral_cyan_cnt > 0` 时立即开杆入 `BACK_OUT_SEPARATE`（`VIS_FLAG_CORRAL_SAFE` / `VIS_FLAG_SWEEP_CLEAR` / `corral_unknown_cnt` 当前在 `Validate_Corral()` 中未做硬拦截，与 `hybrid_lab_unknown_backup: false` 一致） |
+| 严禁抓取或托载目标 | 松散围框贴地推行；前推板无底托，前杆仅开合挡护、不夹紧 |
+| 严禁进入对方安全区 / 对手碰撞避让 | **当前仅局部生效**：`opponent_alert`（`VIS_FLAG_OPPONENT_NEAR` 或 `VIS_FLAG_OPPONENT_ZONE_NEAR`）会清空 `Proven_Rear_Clear_M` 统计、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车，并在倒车停稳阶段选择 `EMERGENCY_STOP`（`BACK_OUT_SEPARATE` / `DROP_BACKOUT_VERIFY` 主动倒车与**前向行驶状态**暂未开启对手触发中止/脱困，待 Phase 4 实车补齐） |
+| 每轮运行 **3 分钟**、堵转脱困 | 计时满 `180 s` 自动进入 `MISSION_MATCH_FINISHED` 停机；底盘前向真实堵转（高扭矩低轮速 `>= 600 ms`）进入 `ESCAPE_RECOVERY`。**当前未启用连续脱困上限锁停**（`Start_Escape()` 仅统计 `Consecutive_Escapes`，未校验 `max_consecutive_escapes` 触发 `FAULT_STOP`；视觉打滑与 10 s 无进展锁停亦已关闭） |
+| 裁判发令后仅按一次键启动，之后禁止触碰车体或屏幕 | 赛前在 MaixCAM 触屏选红/蓝方、`Z1~Z4` 与 `LOAD:1..3`，DM-MC02 用 WS2812 回显；按一次 `PA15` 启动并锁定配置（运行中再按 `PA15` 安全停车完赛） |
 
-## 2. DM-MC02 硬件引脚与供电映射
+---
 
-| 功能 | MC02 接口/引脚 | 定时器/外设参数 | 备注 |
-| --- | --- | --- | --- |
-| 右侧倒 L 杆舵机 | `PE9`（`SERVO_1__PWM`） | `TIM1_CH1`，`PSC=240-1`，运行时重设 `ARR=20000-1`（`50 Hz`，`1 tick = 1 us`）并开启 `OC1PE` | 软限位 `[900, 2100] us`，需台架实测标定 `OPEN/CLOSED` 脉宽 |
-| MaixCAM 俯仰舵机 | `PA0`（`SERVO_3__PWM`） | `TIM2_CH1`，`PSC=240-1`，运行时重设 `ARR=20000-1`（`50 Hz`，`1 tick = 1 us`）并开启 `OC1PE` | 软限位 `[900, 2100] us`，需台架实测标定 `FAR/NEAR` 脉宽 |
-| 备用舵机通道 | `PE13`（`TIM1_CH3`）、`PA2`（`TIM2_CH3`） | 保留未启用 | 本方案不使用 |
-| MaixCAM 双串口通信 | `PA9 (TX)` / `PA10 (RX)`（`USART1`）与 `PA11/PA12`（`USB-C CDC`）并存 | `USART1`（`115200 8N1`，DMA1 Stream5/6）与 `USB_OTG_HS`（Full-Speed CDC）独立环缓冲与独立协议解析器 | 二选一接入：USB-C 直连（MaixCAM Host `/dev/ttyACM*`）或 `UART1`（`A19->PA10, A18<-PA9, GND`）；两者均同步输出 20 Hz 遥测 |
-| 实体一键启动键 | `PA15`（`KEY__INPUT`） | 低有效，25 ms 消抖，上电按住须先松开 | `PRE_MATCH` 启动比赛；运行中按下执行安全减速停车 |
-| 状态回显灯 | `PA7`（`WS2812` / `SPI6`） | 10 ms 刷新（`statusTask` 独占） | 欠压/故障恒红优先；未选边显示电量红绿渐变；选定红/蓝方后回显队色 |
-| 蜂鸣器 | `PB15`（`TIM12_CH2`） | 就绪短鸣提示 | 电量/IMU/电机/CAN 全就绪时短鸣一次 |
-| 电池供电联锁 | `PC4`（`ADC1`）、`PC14/PC13`（`DC24_0/1`）、`PC15`（`DC5`） | 6S 低于 `19.8 V` 锁死停机 | 电池有效且双舵机 PWM 就绪才开启 `PC15`，排针共享 5 V、总上限 `2 A`；MaixCAM 使用独立 BEC，与主板共地不共正 |
+## 2. 硬件方案、引脚映射与实测标定参数
 
-> **关于 `TIM1`/`TIM2` 50 Hz 配置**：`dm02_test.ioc` 默认生成 `ARR = 10000-1`（100 Hz）且关闭 `OCxPE`。固件在 `Class_PWM_Servo::Init()` 中安全停止通道后改写 `ARR = 20000-1`、开启 `OCxPE`、预装初始安全脉宽并触发 `TIM_EVENTSOURCE_UPDATE` 后再启动 PWM，避免无预装导致的中途毛刺脉冲，同时不修改 `.ioc` 避免 CubeMX 路径拼接问题。
+### 2.1 机械与执行机构
 
-## 3. RTOS 任务分配（严格控制在 12 KiB Heap 内）
+- **履带底盘**：双 `M2006 + C610`，右轮 `FDCAN1 / ID 0x201`（前进方向 `-1`），左轮 `FDCAN2 / ID 0x202`（前进方向 `+1`）。
+  - 实测标定参数（[tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L51-L97)）：轮径 `58.0 mm`、里程系数 `0.90`、等效轮距 `0.22 m`、输出轴最高转速 `75 rpm`（约 `0.205 m/s`，整体提速 1.5 倍）、扭矩上限 `0.9 Nm`、左右轮 LADRC `b0 = 40.0`；自动 `CHASSIS_MODE_VELOCITY` 使用 BMI088 角速度 PI 闭环（抗饱和限幅、零指令清零，手动遥控保持轻阻尼）。
+- **姿态传感器**：板载 `BMI088`（`SPI2`），1 kHz 采样 + EKF 解算，Z 轴航向俯视左转为正（`Drive_Yaw_Sign = +1`）。
+- **双 50 Hz 三线 PWM 舵机**（运行时重设 `ARR = 20000-1` 并启用 `OCxPE` 预装，软限位 `[900, 2100] µs`）：
+  - **前杆开合舵机（`PE9 / TIM1_CH1`）**：抬起开框 `Gate_Open_Us = 2100 µs`，水平闭框 `Gate_Closed_Us = 1513 µs`（CH7 `1017` 实测），缓动限速 `2000 µs/s`，开环到位延时 `120 ms`。
+  - **MaixCAM 单轴俯仰舵机（`PA0 / TIM2_CH1`）**：仅俯仰无偏航（偏航靠履带原地转向），平视 `Pitch_Far_Us = 1300 µs`（实测场中可见边上安全区）、俯视 `Pitch_Near_Us = 900 µs`、抬杆追踪区间 `[1150, 1550] µs`（`Pitch_Mid_Us = 1150 µs`），缓动限速 `1800 µs/s`，开环到位延时 `150 ms`。
 
-沿用现有三任务结构，不额外创建高栈消耗通信线程：
+### 2.2 DM-MC02 关键引脚与供电联锁
+
+| 功能 | 引脚 / 外设 | 关键参数与安全联锁 |
+| --- | --- | --- |
+| 右 / 左履带电机 | `FDCAN1 (0x201)` / `FDCAN2 (0x202)` | 右 `-1`、左 `+1`；CAN 反馈超时 `100 ms`；支持 Bus-Off 实时/ISR 锁存检测 |
+| 板载 IMU | `SPI2` (`BMI088`) | `1 kHz` 采样 + 静止零偏校准 + EKF；姿态超时 `30 ms`，初始化失败每 `3 s` 自动重试 |
+| 前杆舵机 / 俯仰舵机 | `PE9 (TIM1_CH1)` / `PA0 (TIM2_CH1)` | `50 Hz`，`1 tick = 1 µs`，`PE13` / `PA2` 保留未用；电池故障联动永久锁停 |
+| MaixCAM 双串口通信 | `PA11/PA12 (USB_OTG_HS CDC)` 与 `PA9/PA10 (USART1)` | 独立 `256 B` 无锁环缓冲与解析器；活跃链路静默 `200 ms` 允许自动热切；双路广播 `20 Hz` 遥测 |
+| SBUS 遥控接收机 | `PD2 (UART5_RX)` | `100000 bps / 8E2`（HAL `9B` 偶校验）DMA 接收，超时 `50 ms`；仅 `PRE_MATCH + BENCH 1M` 允许手动接管 |
+| 一键启动 / 灯 / 蜂鸣器 | `PA15` / `PA7 (WS2812 SPI6)` / `PB15 (TIM12_CH2)` | 低有效 `25 ms` 消抖；WS2812 回显电量/队色/脱困/故障；就绪短鸣 `100 ms`，拒发车长鸣 `220 ms` |
+| 6S 电池与电轨联锁 | `PC4 (ADC1)`、`PC14/PC13 (DC24)`、`PC15 (DC5)` | 有效 6S 上电前不误锁；运行中连续 10 帧 `< 19.8 V` 或 ADC 超时 `>= 100 ms` 锁死停机并断 `DC24/DC5`/PWM；MaixCAM 由独立 BEC 供电，共地不共正 |
+
+---
+
+## 3. 软件总体架构与已实现模块清单
+
+### 3.1 下位机固件四层结构（DM-MC02 / STM32H723 + FreeRTOS）
+
+| 层级 | 关键已实现文件 | 核心职责 |
+| --- | --- | --- |
+| **1_Middleware** | `Driver/{ADC,CAN,SPI,UART,USB,WDG}`、`System/Timestamp`、`Algorithm/*` | HAL 外设封装（含 `USART1/UART5` DMA 错误非阻塞 DeInit/Init 恢复与 `FDCAN` Bus-Off 检测）、微秒时间戳、基础数学/滤波库 |
+| **1_Middleware / Protocol** | [rescue_protocol.h/.cpp](../User_File/1_Middleware/Protocol/rescue_protocol.h) | 小端二进制协议 v1 编解码、`CRC16-CCITT` 与流式重同步解析器 `Class_Rescue_Protocol_Parser` |
+| **2_Device** | `Battery/dvc_battery.h`、`IMU/BMI088/{dvc,alg}_bmi088.c`、`Motor/Motor_DJI/dvc_motor_dji.*`、`Servo/dvc_servo.*`、`Remote/dvc_sbus*`、`BSP/{Buzzer,Key,Power,WS2812}` | 6S 电压监测（冷启动不误锁 + 10 帧欠压消抖）、BMI088+EKF、C610+M2006、50 Hz 缓动舵机 `Class_Servo_Controller` / `Class_PWM_Servo`、25 字节 SBUS 解码与 UART5 绑定、板载声光电源驱动 |
+| **3_Robot / Drive** | [straight_drive.h/.cpp](../User_File/3_Robot/Drive/straight_drive.h)、[chassis_drive.h/.cpp](../User_File/3_Robot/Drive/chassis_drive.h) | 单轮 `Class_Wheel_LADRC` 速度环；台架 1 m 定距直行 `Class_Straight_Drive`；差速运动学与 `VELOCITY / DISTANCE / TURN / STOPPING` 四模式控制器 `Class_Chassis_Drive`（含机械堵转检测：输出扭矩 `>= 78%` 上限且轮速 `< 0.35 rad/s` 持续 `>= 600 ms`，手动模式独立爬升率 `120 rpm/s`） |
+| **3_Robot / Mission** | [rescue_mission.h/.cpp](../User_File/3_Robot/Mission/rescue_mission.h)、[remote_drive.h/.cpp](../User_File/3_Robot/Mission/remote_drive.h) | 自主救援任务状态机 `Class_Rescue_Mission`（含红线校验、安全联锁、脱困与超时管理）；SBUS 手动驾驶仲裁器 `Class_Remote_Drive`（`Mission / Disarmed / Awaiting_Neutral / Manual` 四态，线速上限 `0.15 m/s`、角速上限 `0.60 rad/s`） |
+| **4_Task** | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp) | FreeRTOS 三任务编排、双串口无锁环缓冲与热切、舵机与底盘硬件联锁、SBUS 遥控与自动任务仲裁、遥测发布 |
+
+### 3.2 FreeRTOS 任务分配（严格控制在 `12 KiB` Heap 内）
 
 | 任务 | 优先级 / 周期 | 职责 |
 | --- | --- | --- |
-| `controlTask` | `High` / `1 ms` | ADC 超时与供电联锁、非阻塞查询 `USART1` 与 `USB CDC` 双通道 RX 健康/纪元/溢出（异常或跨周期恢复时清空对应旧环缓冲/复位解析器，活跃通道故障立即失效缓存视觉并抑制运动；支持活跃链路静默 `200 ms` 后平滑热切）、消费无锁环缓冲并解析协议帧、按键消抖、任务状态机与底盘差速/定距/定角/堵转控制（倒车停机联锁要求左右双路零扭矩 CAN 帧确认发完 `TXBTO` 且硬件 `RX FIFO0` 为空后，双电机各自回报新静止样本才释放）、电池校验通过后启动双舵机并执行 1 ms 缓动插补、双路 CAN 发送、遥测快照发布、喂 IWDG |
+| `controlTask` | `High` / `1 ms` | 供电联锁与 ADC 超时检测、双串口 RX 健康/纪元/溢出监控与帧解析、`SBUS_Get_Input()` 与 `Class_Remote_Drive` 手动接管仲裁、按键消抖、`Class_Rescue_Mission::Update()`、底盘 LADRC/差速控制、双舵机 1 ms 缓动插补（自动俯仰追踪 / 离散档位 / 遥控 CH5/CH6）、双路 CAN 发送、遥测快照发布、喂 IWDG |
 | `imuTask` | `AboveNormal` / `1 ms` | `BMI088` 静止校准、SPI2 采样、EKF 姿态与相对航向发布 |
-| `statusTask` | `Normal` / `10 ms` | 初始化 USB CDC、10 ms 刷新 WS2812 灯光、执行 `USART1` RX DMA 阻塞恢复（含 `HAL_DMA_STATE_ERROR` 显式 DeInit/Init 与上限锁存）、每 50 ms（`20 Hz`）同时尝试通过 `USART1` 与 `USB CDC` 发送同一遥测帧（各自就绪才发，活跃链路确认瞬态诊断已发） |
-| 硬件中断 | 抢占优先级 `5` | CAN 接收解码与 Bus-Off 锁存、ADC DMA 半缓冲处理、`USART1` DMA-to-Idle 与 `USB_OTG_HS` CDC OUT 中断快速压入各自无锁环缓冲、TIM5 时间戳溢出 |
+| `statusTask` | `Normal` / `10 ms` | 初始化 USB CDC、10 ms 刷新 WS2812、`USART1` 与 `UART5 (SBUS)` RX DMA 非阻塞故障恢复、`20 Hz`（每 `50 ms`）双通道同步发送 `MSG_TELEMETRY` |
 
-## 4. MaixCAM ↔ STM32 二进制串口协议 v1
+### 3.3 上位机视觉与交互结构（MaixCAM / MaixPy v4）
 
-> 完整字节布局、`VIS_FLAG_*` / `TEL_FLAG_*` / `FAULT_FLAG_*` 全量位表、双串口切换逻辑及安全握手细节见 [protocol-v1.md](protocol-v1.md)。
+数据流：`Camera → HybridVisionExtractor (YOLO11 NPU / LAB) → RescueVisionProcessor → DualSerialTransport → DM-MC02`，同时反向消费 `20 Hz` 遥测驱动相机排空与触屏 HUD。
 
-### 4.1 帧格式（小端序，无浮点字段）
+| 文件 | 核心职责 |
+| --- | --- |
+| [maixcam/main.py](../maixcam/main.py) | 主循环：读取遥测并按视角/舵机到位与 `SETTLE_GEN` 主动排空相机帧缓冲；执行特征提取、`SpatialMotionEstimator`（10 Hz）、规则决策；发送 `20 Hz` 视觉帧 / `5 Hz` 心跳 / `4 Hz` 赛前配置；`0.5 s` 串口调试日志；匹配锁定时 `10 Hz`、赛前 `20 Hz` 渲染触屏 HUD |
+| [maixcam/config.py](../maixcam/config.py) & [config.json](../maixcam/config.json) | 配置数据类、校验（含 `min_reachable_far_distance_mm()` 几何可达校验）与实机默认配置 |
+| [maixcam/yolo.py](../maixcam/yolo.py) | `MaixYoloAdapter` 与 `HybridVisionExtractor`：6 类 YOLO11 推理（`yolo_dual_buff=true` 双缓冲帧对齐）、跨类冲突 fail-closed 裁决、安全区内 LAB 精修 20 mm 黑线与前缘紫坡条、近视浅蓝 LAB 兜底、模型缺失自动回退 `LAB(FB)` |
+| [maixcam/vision.py](../maixcam/vision.py) | 纯 Python 几何与规则引擎 `RescueVisionProcessor`（桌面可单测）：远视安全区及紫坡内已送达物块过滤（底边接地点 `(cx, y2)`）、首单单绿/高分优先级选目标、左右半区对齐、近视围框/扫掠区计数与卸货基线逻辑、16×12 去均值运动估计及纯 LAB 提取函数 |
+| [maixcam/protocol.py](../maixcam/protocol.py) & [serial_link.py](../maixcam/serial_link.py) | 二进制协议 v1 编解码（与 C++ 交叉单测）；`DualSerialTransport` 自动检测 `/dev/ttyACM*` 与 `/dev/ttyS1` 热切和断线重连 |
+| [maixcam/ui.py](../maixcam/ui.py) | 触屏 UI（`RED/BLUE`、`Z1~Z4`、`MATCH/BENCH 1M`、`LOAD:1..3`、`GATE/PITCH`、`VIS:HYB/YOLO/LAB`）与发车后自动锁定、画面叠画检测框与 ROI |
+| [maixcam/deploy.sh](../maixcam/deploy.sh) & [capture_standalone.py](../maixcam/capture_standalone.py) | SSH 一键部署注册桌面 App 脚本（支持 `--autostart`）；单文件零依赖远/近视数据集采集工具 |
 
-```text
-+------+------+-----+------+-----+-----+---------------+--------+
-| 0xAA | 0x55 | ver | type | seq | len | payload[len]  | crc16  |
-| 1 B  | 1 B  | 1 B | 1 B  | 1 B | 1 B | 0..64 B       | 2 B LE |
-+------+------+-----+------+-----+-----+---------------+--------+
-```
+---
 
-- `ver = 0x01`，`len <= 64`。
-- `crc16`：CRC16-CCITT（多项式 `0x1021`，初值 `0xFFFF`，无反射，无终异或），覆盖 `ver`、`type`、`seq`、`len` 与 `payload`。
+## 4. 现行比赛状态机、安全联锁与关键设计取舍
 
-### 4.2 消息定义与新鲜度规则
-
-1. `0x01 MSG_HEARTBEAT`（MaixCAM → STM32，8 B）：`uptime_ms(u32)`, `camera_ok(u8)`, `ui_state(u8)`, `reserved(u16)`。
-   - **新鲜度硬约束**：心跳更新链路存活标志，但**绝不刷新视觉观测时间戳，绝不续期运动控制**。相机运行时间倒退（正常 32 位回绕除外）会立即废弃旧观测，由下一有效视觉帧建立新会话帧号。
-2. `0x02 MSG_SET_CONFIG`（MaixCAM → STM32，4 B）：`team(u8: 0未定/1红/2蓝)`, `start_zone(u8: 1..4)`, `run_mode(u8: 0比赛/1台架1m直行)`, `max_materials_per_trip(u8: 1..3)`。
-   - 仅在 `PRE_MATCH` 未发车时生效；一键发车后配置立即锁定。
-3. `0x03 MSG_VISION_STATE`（MaixCAM → STM32，20 B，推荐 `20 Hz`）：
-   - `frame_seq(u16)`：相机单调递增帧号，支持正常 16 位回绕；重复帧和单个旧帧不能刷新视觉。无心跳重启信号时，静默 `>= 150 ms` 后倒退至 `0..5` 且帧号步长大于 `4`，或静默 `>= 1000 ms` 后倒退至 `0..32`（含小步长回绕），均需三次按节奏递增的观测才能重同步。新会话废弃待决的赛前、关杆和开杆到位确认。
-   - `camera_view(u8)`：`0=TRANSITION`, `1=FAR`, `2=NEAR`；舵机切换期间 STM32 强制丢弃不匹配视角的观测。
-   - `target_type(u8)`：`0=NONE`, `1=GREEN`, `2=BLACK`, `3=ORANGE`, `4=CYAN`。
-   - `flags(u16)`：位掩码涵盖目标有效（bit 0）、本方区有效（bit 1）、半区匹配（bit 2）、紫坡可见（bit 3）、框内无危险块（bit 4）、右杆扫掠区清空（bit 5）、卸货完整入区确认（bit 6）、对手临近（bit 7）、对方安全区临近（bit 8）、后方清空（bit 9）、视觉停滞打滑（bit 10）、推进路径无危险/未知物（`VIS_FLAG_DROP_PATH_CLEAR`，bit 11）、开杆到位遥测回执（`VIS_FLAG_GATE_OPEN_SETTLED_ACK`，bit 12）、卸货前基线就绪（`VIS_FLAG_DROP_BASELINE_READY`，bit 13）。
-     - `VIS_FLAG_DROP_PATH_CLEAR`：连续路径安全标志，确认本方区、关联紫坡、卸货区及前向推进走廊内无浅蓝危险块或未知前景；推进中自有合法货块移出围框边界不会误清该位，延迟的 `TEL_FLAG_DROP_PUSHING` 遥测不会误中止正常推进，但任一浅蓝/未知物出现即刻清零停机。
-     - `VIS_FLAG_DROP_BASELINE_READY`：推进前基线授权标志，要求未进入显式推进态、本趟基线已清洁锁定且紫坡/中线无存量压线物块、当前框内货型与基线一致且路径无危险；MCU 在 `MISSION_DROP_OPEN_AND_PUSH` 的关杆核验与开杆等待阶段同时校验该位与 `VIS_FLAG_DROP_PATH_CLEAR`。
-     - `VIS_FLAG_GATE_OPEN_SETTLED_ACK`：**证明内容**：MaixCAM 已收到开杆到位遥测和本次 2 位到位代号（`1..3`，视觉 `flags` 的 bit 14–15 回传，`0` 表示无回执），已排空旧图像且 `VIS_FLAG_DROP_BASELINE_READY` 为真。STM32 锁存到位时的本地接收计数 `Gate_Open_Settle_Accept_Id`，仅在此后新接收的近视帧携带该 ACK 且代号匹配时启动推进，不比较跨会话的 `frame_seq`。**失效条件**：视觉会话切换、任一危险/未知物出现、货型变化、进入显式推进态（`TEL_FLAG_DROP_PUSHING`）、关杆/未到位、切回远视、离开卸货状态或超过 `vision_timeout_ms (300 ms)` 即刻失效。
-   - `target_err_x_mrad(i16)`、`target_dist_mm(u16)`、`home_err_x_mrad(i16)`、`home_dist_mm(u16)`（左偏为正，与车体 `+omega` 左转一致）。
-   - `corral_{green,black,orange,cyan,unknown}_cnt(u8 × 5)`、`confidence(u8: 0..100)`。
-   - **超时保护**：视觉有效超时默认 `300 ms`，超时即降速/停车，禁止盲跑。
-4. `0x04 MSG_BENCH_ACTUATOR`（MaixCAM → STM32，4 B）：`gate_cmd(u8)`, `pitch_cmd(u8)`, `reserved(u16)`。仅在 `PRE_MATCH` 且 `run_mode == BENCH_STRAIGHT` 下生效，用于赛前单舵机端点台架标定。
-5. `0x81 MSG_TELEMETRY`（STM32 → MaixCAM，28 B，`20 Hz`）：回传运行时间、比赛计时、状态机状态、已确认队色/出发区/模式、状态位（含 `TEL_FLAG_DROP_PUSHING` bit 13 显式标识卸货推进阶段，供视觉冻结本趟卸货基线）、故障位（bit 0 电池、`bit 1` 电机超时、`bit 2` IMU 超时、`bit 3` CAN 发送、`bit 4` 视觉超时、`bit 5 FAULT_FLAG_SERVO` 舵机 PWM 启动/锁存故障、`bit 6 FAULT_FLAG_UART_RX` UART1 RX DMA 异常或恢复锁存故障）、电池毫伏、相对航向 `0.01 deg`、当前速度与角速度、已交付各类计数及每趟上限。
-
-## 5. 比赛状态机与脱困流程
+### 4.1 实际状态流转（对应 `rescue_mission.cpp`）
 
 ```text
-PRE_MATCH (触屏选边/出发区, WS2812回显)
-   │  [一键按 PA15 + 全硬件就绪 + 队色已选]
+PRE_MATCH (触屏选队色/出发区/模式；BENCH 1M 支持 SBUS 手动驾驶与舵机端点标定)
+   │  [PA15 一键启动 + 硬件就绪 + 队色已选 + 赛前到位远视帧确认]
    ▼
-LAUNCH_CROSS_BUMPS (锁定配置, 抬右杆/抬头远视, 定距航向保持越过3根10mm减速带)
+LAUNCH_CROSS_BUMPS (开杆 2100 us / 平视 1300 us，定距直行 0.55 m 越过 3 根 10 mm 减速带)
    ▼
-SEARCH_TARGET (远视慢速原地扫描, 首单仅找绿块; 解锁后优先橘>黑>绿)
+SEARCH_TARGET (开杆/平视原地扫描；远视自动屏蔽红/蓝安全区及紫坡内已送达物块)
+   │  [发现合法目标；追丢时优先朝最后误差方向回扫]
    ▼
-APPROACH_TARGET (远视低速视觉伺服逼近, 遇对手或对方安全区立即退避)
+APPROACH_TARGET (水平连续比例居中 ±4° 死区 + ±10° 边调边进；同时动态俯仰追踪 1150..1550 us)
+   │  [俯仰追至 <=1165 us 且 target_dist <=175 mm 且 |err|<=10°]
    ▼
-INSPECT_CORRAL (停车 → 切低头近视等稳定 → 连续多帧核验框内计数与右杆扫掠区)
-   ├─ 含浅蓝/未知块/超量/首单非单绿/伤员混装 ──► BACK_OUT_SEPARATE (保持抬杆后退+偏角重进)
-   ▼ 校验合法
-CLOSE_GATE_VERIFY (落右倒L杆等稳定 → 近视复核无误扫 → 锁定本趟货型)
+INSPECT_CORRAL
+   ├─ Sub 0: 开杆补走 0.08 m (0.105 m/s) 将物块彻底吞入围框
+   └─ Sub 1: 停稳放平前杆 (1513 us) + 俯视 (900 us) 连续 3 帧核验 Validate_Corral()
+        ├─ 含浅蓝/超量/非法混装/超时 ──► BACK_OUT_SEPARATE (开杆停稳 → 倒退 0.18 m + 偏转 0.45 rad → SEARCH_TARGET)
+        ▼ 合法锁货（主流程跳过旧版 CLOSE_GATE_VERIFY）
+FIND_HOME (保持闭杆，抬头平视 1300 us 原地搜索本方安全区)
+   │  [VIS_FLAG_HOME_VALID]
    ▼
-FIND_HOME → APPROACH_HOME (切抬头远视找本方安全区 → 对准物资/伤员对应半区)
+APPROACH_HOME (平视视觉伺服对准本方目标半区中心；<=190 mm 且 |err|<=10° 触发卸货)
    ▼
-DROP_OPEN_AND_PUSH (停车近视复核半区与无危险块 → 抬右杆 → 慢速直线顶过紫色三角斜坡)
+DROP_OPEN_AND_PUSH (保持平视，停稳抬杆到位 → 直线推 0.34 m 越过 20 mm 紫坡)
    ▼
-DROP_BACKOUT_VERIFY (直线倒车退出 → 近视连续确认物块完整越过紫线内沿)
-   ├─ 首单确认完整入区 → first_green_unlocked = true
-   └─ 返回 SEARCH_TARGET (满 180 s 进入 MATCH_FINISHED)
+DROP_BACKOUT_VERIFY
+   ├─ Sub 0..1: 停稳后直线倒车 0.30 m（当前 `Available_Reverse_M()` 旁路走廊裁切，直接按请求距离执行）
+   ├─ Sub 2:    停稳即计入交付计数、首单单绿解锁 first_green_unlocked = true
+   └─ Sub 3:    原地掉头 ~150° (drop_turn_away_rad) 离开安全区 → 返回 SEARCH_TARGET
 
-任意推进/搜索状态若触发 [底盘堵转 >=600ms] 或 [去均值空间位移视觉打滑 >=800ms]：
-   ──► ESCAPE_RECOVERY (仅在有实测已验证前向清空走廊或显式后向传感器许可时有界倒退，全程监测对手与视觉新鲜度 → 交替方向转45°；连续脱困超过 3 次或累计 10 s 无进展立即锁停 FAULT_STOP)
+任意前向运行状态若底盘真实堵转 >=600 ms：
+   ──► ESCAPE_RECOVERY (受控停稳 → 倒退 0.14 m → 交替转 45°；当前未启用连续脱困次数锁停)
 ```
 
-## 6. 分阶段开发与上车验收清单
+> 注：旧状态 `MISSION_CLOSE_GATE_VERIFY` 已退出主流程及闭杆脱困/视觉闪断恢复路径（闭杆脱困与视觉恢复均保持平视 `1300 µs` 直接返回 `MISSION_FIND_HOME`），目前仅保留枚举定义兼容协议。
 
-> 详细上车接线、标定步骤与赛场调试流程见 [calibration-and-bringup.md](calibration-and-bringup.md)；桌面编译与宿主测试命令见 [testing-and-verification.md](testing-and-verification.md)。
+### 4.2 已实现的关键安全联锁
 
-1. **阶段 A（本分支已完成固件与宿主验证）**：
-   - `Class_Chassis_Drive`：复用 `Class_Wheel_LADRC`，补全 `(v, ω)` 差速运动学、双向定距直行、BMI088 闭环定角原地转向与堵转检测。
-   - `Class_Servo_Controller` / `Class_PWM_Servo`：50 Hz 预装 PWM、软限位、缓动限速与无反馈到位延时估计。
-   - `rescue_protocol` + `rescue_mission` + `USART1`/`USB CDC` 双通道通信 + FreeRTOS 集成 + `maixcam/` 触屏混合视觉（支持 YOLO11n/6 类模型与 LAB 回退）、单文件采图工具与跨语言/宿主单测。
-2. **阶段 B（台架无载上电验证 — 未上板前不可跳过）**：
-   - 示波器核实 `PE9`、`PA0` 输出周期 `20 ms (50 Hz)`、脉宽范围与上电无毛刺。
-   - 核实双舵机峰值电流在供电额定范围内，测量起步时排针电压，确认不引发 MC02 或 MaixCAM 复位。
-   - 用 `BENCH_STRAIGHT` + `MSG_BENCH_ACTUATOR` 逐一标定倒 L 杆 `OPEN/CLOSED` 脉宽、俯仰舵机 `FAR/NEAR` 脉宽，确保不顶机械死点。
-   - 核实 `USB-C CDC` 与 `USART1` ↔ MaixCAM `UART1` 双向通信与自动切换、触屏选红蓝方时 MC02 WS2812 同步变色、拔线 `300 ms` 内自动停轮。
-3. **阶段 C（实物场地标定与首单闭环实测）**：
-   - 在现场光照下更新 `maixcam/config.json` 中 4 类物块、红蓝区、紫色围栏 LAB 阈值及 `FAR/NEAR` 像素标定 ROI。
-   - 用实际 3D 打印物块与 `300×60×10 mm` 减速带、`20 mm` 紫色斜坡围栏复测推板离地间隙、越坡推距和倒车复核距离。
-   - 先把首单单绿成功率调稳，再开启 15 分橘色伤员单运与 `max_materials_per_trip = 2..3` 物资混运。
+1. **视觉新鲜度与重启重同步**：心跳（超时 `1500 ms`）仅维护链路存活，绝不刷新视觉新鲜度；视觉超时 `vision_timeout_ms = 800 ms` 立即停轮并禁止盲关杆，持续断流 `>= 10 s`（`vision_abort_ms`）锁停 `FAULT_STOP`；相机重启导致 `frame_seq` 倒退需按节奏递增 3 帧方重同步。
+2. **`SETTLE_GEN` 排空握手与赛前 RX 栅栏**：2 位非零代号（`1..3`）配合 `maixcam/main.py` 真实 `cam.read()` 排空 `buff_num + 1`（`yolo_dual_buff=true` 时 `+2`）帧，防止视角/舵机切换前的缓存旧帧误授权发车或核验。
+3. **倒车安全走廊统计（`Proven_Rear_Clear_M`，当前旁路裁切）**：`Update()` 仍实时累计视觉新鲜、无堵转、无对手告警且累计偏航 `< ~5.7°` 的直线前进距离（上限 `0.26 m`），但现行 `Available_Reverse_M()` 直接返回 `requested_abs_m` 且 `Is_Reverse_Clearance_Lost()` 恒返回 `false`，以便在无后视传感器时允许完成固定距离倒退（如卸货倒车 `0.30 m`、分离 `0.18 m`、脱困 `0.14 m`）；后续若启用硬走廊门控需恢复两函数实现。
+4. **倒车停稳硬件边界联锁（`Require_Standstill_Gate`）**：倒车中止或结束后，要求左右 FDCAN 零扭矩帧完成硬件发送（`TXBTO == 1`、`TXBRP == 0`、`TXBCF == 0`）且 `RX FIFO0` 为空后锁存边界，并等待左右电机各自回报新静止样本后才释放转向，超时 `1500 ms` 锁停。
+
+### 4.3 关键设计取舍（Why）
+
+1. **视觉超时放宽至 `800 ms`，关闭视觉打滑与 10 s 进度锁停**：实车 NPU 帧率波动和低纹理地面易引发旧版 `300 ms` / 视觉打滑误锁停；保留真实电机堵转（`>= 600 ms`）作为脱困触发源。
+2. **动态俯仰追踪 + 吞块补走 `8 cm` + `INSPECT_CORRAL` 直跳 `FIND_HOME`**：单轴相机逼近近处物块时在 `[1150, 1550] µs` 内平滑压低防止丢框，到底边后补走 `8 cm` 确保吞入，放平前杆并低头 3 帧核验合法后直跳 `FIND_HOME`。
+3. **远视直推卸货与倒车掉头**：去掉 `DROP_OPEN_AND_PUSH` / `DROP_BACKOUT_VERIFY` 对低头 `baseline / assoc_ramp / half_ok` 的硬阻塞，消除紫坡遮挡导致的死循环；倒车后原地转身 `150°` 并由远视屏蔽安全区及紫坡内物块，避免回头复抓已送达物块。
+4. **维持平视 `1300 µs` 不盲改**：实车验证场中 `1300 µs` 已能看到场地边缘安全区，优先解决原地转向流畅度与脱困状态流问题（见 [roadmap.md](roadmap.md)）。
+
+---
+
+## 5. 现行核心参数快照
+
+> 修改源码参数时同步校对本表；完整常量定义以源码为准。
+
+| 类别 | 参数 | 当前值 | 源码位置 |
+| --- | --- | --- | --- |
+| 底盘与堵转 | 轮径 / 里程系数 / 轮距 / 最高转速 / 扭矩上限 | `58.0 mm` / `0.90` / `0.22 m` / `75 rpm` / `0.9 Nm` | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L55-L96) |
+| 舵机端点 | 前杆开/闭；相机平视/俯视/追踪范围 | `2100 / 1513 µs`；`1300 / 900 / [1150, 1550] µs` | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L114-L122) |
+| 任务超时 | 赛时 / 视觉新鲜 / 视觉锁停 / 心跳 / 核验超时 | `180 s` / `800 ms` / `10 s` / `1500 ms` / `2500 ms` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L49-L59) |
+| 寻物与转向 | 巡扫角速 / 对准最小·最大角速 / 死区 / 前进锥角 / 丢帧保持 | `0.95 rad/s` / `0.20..0.95 rad/s` / `0.07 rad` / `0.18 rad` / `500 ms` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L65-L71) |
+| 关键距离 | 越减速带 / 吞块补走 / 抓货触发 / 卸货触发 / 推坡 / 倒车 / 掉头 | `0.55 m` / `0.08 m` / `175 mm` / `190 mm` / `0.34 m` / `-0.30 m` / `150°` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L97) |
+| 视觉配置 | 分辨率 / HFOV / 后端 / 模型 / `dual_buff` / 表面模式 / 近视兜底 | `320×224` / `68°` / `hybrid` / `model_12344.mud` / `true` / `yolo_use_lab_surfaces=false` / `cyan=true, unknown=false` | [maixcam/config.json](../maixcam/config.json) |
+
+> 注：`maixcam/config.json` 中保留的 `far_lane_roi` / `far_lane_min_pixels` 字段当前仅参与配置合法性校验，尚未接入 `vision.py` / `yolo.py` 推理流程。

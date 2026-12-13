@@ -853,8 +853,9 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 }
                 if (Gate_Closed_Cmd)
                 {
-                    Camera_Near_Cmd = true;
-                    Enter_State(MISSION_CLOSE_GATE_VERIFY, in.now_ms);
+                    // 前杆已闭框带货，闪断恢复后直接保持平视回 FIND_HOME，不再回跳旧版 CLOSE_GATE_VERIFY。
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_FIND_HOME, in.now_ms);
                 }
                 else
                 {
@@ -876,6 +877,19 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 Enter_State(MISSION_DROP_BACKOUT_VERIFY, in.now_ms);
                 Sub_Phase = 2U;
                 Standstill_Abrupt_Stop = true;
+                out.gate_closed = Gate_Closed_Cmd;
+                out.camera_near = Camera_Near_Cmd;
+                out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                return out;
+            }
+            if (State == MISSION_DROP_BACKOUT_VERIFY && Sub_Phase == 3U)
+            {
+                if (need_standstill)
+                {
+                    Engage_Standstill_Gate(in.now_ms, in);
+                }
+                Camera_Near_Cmd = false;
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
                 out.gate_closed = Gate_Closed_Cmd;
                 out.camera_near = Camera_Near_Cmd;
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
@@ -1171,7 +1185,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
 
             // 动态居中视觉伺服（平滑连续增益，消除死区边界阶跃过冲）：
-            // 1. ±4° 死区内不转向；超出死区后角速度从 0.05 rad/s 平滑线性增大，靠近中心自动减速停稳；
+            // 1. ±4° 死区内不转向；超出死区后角速度从 align_min_omega_rad_s（当前 0.20 rad/s）平滑线性增大，靠近中心自动减速停稳；
             // 2. 进入中央 ±10° 后边平稳微调边前进。
             float omega = 0.0f;
             if (abs_err > Config.align_deadband_rad)
@@ -1743,7 +1757,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 out.drive_action = DRIVE_ACTION_KEEP;
             }
         }
-        else
+        else if (Sub_Phase == 2U)
         {
             const bool reverse_clearance_lost = Is_Reverse_Clearance_Lost(rear_sensor_clear);
             const bool hard_stop =
@@ -1761,7 +1775,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 }
                 break;
             }
-            // 开杆平视倒车完成，计入已送达并开启下一趟搜索。
+            // 开杆平视倒车停稳后，计入已送达并原地转身离开安全区再开启下一趟搜索。
             if (!First_Green_Unlocked && !Cargo_Is_Casualty &&
                 Cargo_Green == 1U && Cargo_Black == 0U && Cargo_Orange == 0U)
             {
@@ -1772,9 +1786,39 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             Delivered_Orange = static_cast<uint8_t>(Delivered_Orange + Cargo_Orange);
             Clear_Cargo();
             Record_Progress(in.now_ms, true);
+            Has_Last_Target_Err = false;
             Camera_Near_Cmd = false;
-            Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            if (Config.drop_turn_away_rad > 0.0f)
+            {
+                Sub_Phase = 3U;
+                State_Enter_Ms = in.now_ms;
+                out.drive_action = DRIVE_ACTION_START_TURN;
+                out.delta_yaw_rad = Escape_Sign * Config.drop_turn_away_rad;
+                out.angular_rad_s = Config.align_max_omega_rad_s;
+                out.motion_timeout_ms = 8000U;
+                Escape_Sign = -Escape_Sign;
+            }
+            else
+            {
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
+        }
+        else
+        {
+            if (in.chassis_motion_done)
+            {
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
+            else if (in.chassis_stalled || in.chassis_motion_aborted || !in.chassis_active)
+            {
+                Start_Escape(in, 0.0f, out);
+            }
+            else
+            {
+                out.drive_action = DRIVE_ACTION_KEEP;
+            }
         }
         break;
 
@@ -1894,8 +1938,9 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             {
                 if (Gate_Closed_Cmd)
                 {
-                    Camera_Near_Cmd = true;
-                    Enter_State(MISSION_CLOSE_GATE_VERIFY, in.now_ms);
+                    // 前杆已闭框带货，脱困完成后直接保持平视回 FIND_HOME 继续搜区。
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_FIND_HOME, in.now_ms);
                 }
                 else
                 {

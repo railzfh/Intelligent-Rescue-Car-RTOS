@@ -11,7 +11,7 @@
 | 主控板 | 达妙 DM-MC02（`STM32H723VGTx`） | STM32CubeMX + CMSIS-RTOS2 / FreeRTOS 10.3.1（`controlTask` 1 ms / `imuTask` 1 ms / `statusTask` 10 ms） |
 | 履带底盘 | 双 `M2006 + C610`（右 `FDCAN1 / 0x201` 方向 `-1`，左 `FDCAN2 / 0x202` 方向 `+1`） | 每轮独立 LADRC 速度环 + `(v, ω)` 差速运动学 + 定距/定角/堵转检测（`Class_Chassis_Drive` / `Class_Straight_Drive`） |
 | 姿态传感器 | 板载 `BMI088`（`SPI2`） | 1 kHz 采样 + EKF 姿态与相对航向解算（`imuTask`） |
-| 执行机构 | 2 路 50 Hz 三线 PWM 舵机：`PE9`（右侧倒 L 型合规围框杆）、`PA0`（MaixCAM 单轴俯仰） | 运行时预装 `50 Hz` PWM、软限位 `[900, 2100] us`、缓动限速与到位计时（`Class_PWM_Servo`） |
+| 执行机构 | 2 路 50 Hz 三线 PWM 舵机：`PE9`（前杆开合合规围框）、`PA0`（MaixCAM 单轴俯仰） | 运行时预装 `50 Hz` PWM、软限位 `[900, 2100] us`、缓动限速与到位计时（`Class_PWM_Servo`） |
 | 视觉与交互 | MaixCAM 触屏版（SG2002） | 抬头远视（FAR）+ 低头近视（NEAR）双视角接力；支持 `hybrid`（YOLO + LAB）/ `yolo` / `lab` 三模式与赛前触屏选边 |
 | 上下位机通信 | 双串口并存：`USB-C CDC`（`/dev/ttyACM*`）与 `USART1`（`PA9/PA10` ↔ MaixCAM `A18/A19`） | 二进制协议 v1（CRC16-CCITT），独立环缓冲/解析器与自动热切故障转移，双路同步输出 20 Hz 遥测 |
 | 电源与状态 | `6S` 电池监测（`PC4 / ADC1`）、`PA15` 一键发车、`PA7` WS2812、`PB15` 蜂鸣器 | 电池有效且两路 PWM 就绪后开启板载舵机 5 V；低于 `19.8 V` 锁死停机并断电轨。MaixCAM 由独立 BEC 供电 |
@@ -105,7 +105,9 @@ python3 /maixapp/apps/<app_name>/main.py
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [docs/rescue-architecture.md](docs/rescue-architecture.md) | 整车软硬件架构、竞赛红线约束、引脚/供电映射、RTOS 任务分配、状态机与分阶段验收清单 |
+| [docs/rescue-architecture.md](docs/rescue-architecture.md) | **系统设计文档（任务前必读）**：官方赛场几何、竞赛红线、已标定硬件/引脚映射、RTOS 任务、现行比赛状态机与视觉管线 |
+| [docs/roadmap.md](docs/roadmap.md) | **开发路线图与实车进度（任务前必读）**：当前实车验证状态、已知 P0/P1 问题、待定方案与 Phase 1–4 演进计划 |
+| [docs/changelog.md](docs/changelog.md) | **版本迭代文档（改代码必写、无需通读）**：按时间倒序记录每次代码变更要点与验证状态 |
 | [docs/protocol-v1.md](docs/protocol-v1.md) | MaixCAM ↔ DM-MC02 二进制协议 v1 完整规范（帧格式、5 类消息字节布局、标志位定义、双串口切换与安全握手机制） |
 | [docs/calibration-and-bringup.md](docs/calibration-and-bringup.md) | 硬件接线与供电红线、台架首次上电与舵机/底盘/视觉标定步骤、赛场 3 分钟调试清单及故障排查表 |
 | [docs/testing-and-verification.md](docs/testing-and-verification.md) | 固件编译、桌面宿主仿真测试、单模块 C++ 测试、Python 测试、CI 流水线及软/硬件验证边界说明 |

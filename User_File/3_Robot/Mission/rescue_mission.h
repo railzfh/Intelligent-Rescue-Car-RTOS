@@ -59,13 +59,13 @@ struct Struct_Mission_Config
     uint8_t confirm_frames_required = 3U;
 
     float bump_cross_distance_m = 0.55f;       // Cross 3x 10 mm speed bumps out of start zone
-    float bump_cross_speed_mps = 0.11f;
-    float approach_max_speed_mps = 0.10f;
-    float approach_min_speed_mps = 0.035f;
-    float search_omega_rad_s = 0.45f;
-    float align_kp_omega = 1.25f;
-    float align_min_omega_rad_s = 0.05f;       // Gentle floor above deadband to avoid bang-bang oscillation
-    float align_max_omega_rad_s = 0.55f;
+    float bump_cross_speed_mps = 0.165f;
+    float approach_max_speed_mps = 0.15f;
+    float approach_min_speed_mps = 0.052f;
+    float search_omega_rad_s = 0.95f;          // Faster in-place search (~54 deg/s) with IMU yaw-rate PI control
+    float align_kp_omega = 1.60f;
+    float align_min_omega_rad_s = 0.20f;       // Minimum turn floor to break static friction without hunting
+    float align_max_omega_rad_s = 0.95f;
     float align_deadband_rad = 0.07f;          // ~4 deg center deadband to absorb camera/YOLO latency
     float approach_forward_err_rad = 0.18f;    // ~10 deg cone: center target first, then advance while tracking
     uint32_t target_lost_hold_ms = 500U;       // Hold lock across brief YOLO/LAB dropouts before re-searching
@@ -80,7 +80,7 @@ struct Struct_Mission_Config
     float pitch_track_sign = 1.0f;             // +1: target above center -> increase pulse (tilt up)
     uint16_t target_capture_dist_mm = 175U;
     float capture_creep_distance_m = 0.08f;    // Extra forward creep (8 cm) after target hits bottom edge before closing gate
-    float capture_creep_speed_mps = 0.07f;
+    float capture_creep_speed_mps = 0.105f;
     uint16_t home_drop_dist_mm = 190U;
 
     float min_proven_reverse_m = 0.06f;        // Minimum proven swept corridor before reverse is authorized
@@ -89,9 +89,10 @@ struct Struct_Mission_Config
     float separate_backout_m = -0.18f;
     float separate_turn_rad = 0.45f;
     float drop_push_distance_m = 0.34f;
-    float drop_push_speed_mps = 0.11f;
+    float drop_push_speed_mps = 0.165f;
     float drop_backout_distance_m = -0.30f;
-    float drop_backout_speed_mps = 0.09f;
+    float drop_backout_speed_mps = 0.135f;
+    float drop_turn_away_rad = 2.617994f;      // ~150 deg in-place turn away from safe zone after backout
     float escape_backout_m = -0.14f;
     float escape_turn_rad = 0.785398f;         // 45 deg alternating escape turn
 };

@@ -177,11 +177,83 @@ static void Test_Stall_Detection_And_Nan_Safety()
     assert(turn_tq[0] > 0.0f && turn_tq[1] < 0.0f);
 }
 
+static void Test_Velocity_Imu_Yaw_Rate_PI_Tracks_Under_Slip()
+{
+    Struct_Chassis_Config fast_cfg = Default_Config;
+    fast_cfg.max_wheel_rad_s = 7.854f; // 75 rpm
+    fast_cfg.wheel_ramp_rad_s2 = 15.708f;
+
+    // 1. Simulate 50% tracked skid slip (actual yaw_rate = 0.5 * kinematic wheel angular speed):
+    //    IMU PI loop must boost differential wheel speed until true yaw_rate converges to 0.95 rad/s.
+    Class_Chassis_Drive chassis(fast_cfg, 40.0f, 40.0f);
+    std::array<float, 2> angle{};
+    std::array<float, 2> speed{};
+    float yaw_rate = 0.0f;
+    assert(chassis.Set_Velocity(0.0f, 0.95f, speed, 0));
+    for (uint32_t ms = 1; ms <= 2000; ++ms)
+    {
+        const auto torque = chassis.Update(angle, speed, 0.0f, yaw_rate, ms, false);
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            angle[i] += speed[i] * 0.001f;
+            speed[i] += 40.0f * torque[i] * 0.001f;
+        }
+        yaw_rate = 0.50f * chassis.Get_Angular_Speed_Rad_S(speed);
+    }
+    assert(std::fabs(yaw_rate - 0.95f) < 0.08f);
+    assert(chassis.Get_Angular_Speed_Rad_S(speed) > 1.5f);
+
+    // 2. Reversing turn direction resets integral cleanly and tracks -0.95 rad/s under 50% slip.
+    assert(chassis.Set_Velocity(0.0f, -0.95f, speed, 2001));
+    for (uint32_t ms = 2002; ms <= 4500; ++ms)
+    {
+        const auto torque = chassis.Update(angle, speed, 0.0f, yaw_rate, ms, false);
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            angle[i] += speed[i] * 0.001f;
+            speed[i] += 40.0f * torque[i] * 0.001f;
+        }
+        yaw_rate = 0.50f * chassis.Get_Angular_Speed_Rad_S(speed);
+    }
+    assert(std::fabs(yaw_rate - (-0.95f)) < 0.08f);
+
+    // 3. Zero velocity command must hold still despite small gyro bias (never creep).
+    assert(chassis.Set_Velocity(0.0f, 0.0f, speed, 4501));
+    for (uint32_t ms = 4502; ms <= 6000; ++ms)
+    {
+        const auto torque = chassis.Update(angle, speed, 0.0f, 0.02f, ms, false);
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            angle[i] += speed[i] * 0.001f;
+            speed[i] += 40.0f * torque[i] * 0.001f;
+        }
+    }
+    assert(std::fabs(speed[0]) < 0.05f && std::fabs(speed[1]) < 0.05f);
+
+    // 4. Manual remote mode (remote_velocity=true) with chassis lifted off ground (yaw_rate == 0)
+    //    must stay lightly damped without integral runaway to max_wheel_rad_s.
+    Class_Chassis_Drive remote_chassis(fast_cfg, 40.0f, 40.0f);
+    std::array<float, 2> r_angle{};
+    std::array<float, 2> r_speed{};
+    assert(remote_chassis.Set_Velocity(0.0f, 0.40f, r_speed, 0));
+    for (uint32_t ms = 1; ms <= 2000; ++ms)
+    {
+        const auto torque = remote_chassis.Update(r_angle, r_speed, 0.0f, 0.0f, ms, true);
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            r_angle[i] += r_speed[i] * 0.001f;
+            r_speed[i] += 40.0f * torque[i] * 0.001f;
+        }
+    }
+    assert(remote_chassis.Get_Angular_Speed_Rad_S(r_speed) < 0.60f);
+}
+
 int main()
 {
     Test_Twist_Signs_And_Curvature_Scaling();
     Test_Signed_Forward_And_Reverse_Distance();
     Test_Closed_Loop_Turn_Left_And_Right();
     Test_Stall_Detection_And_Nan_Safety();
-    std::puts("PASS: chassis twist, signed distance, closed-loop turn, stall detection, mode-switch reset, NaN guards");
+    Test_Velocity_Imu_Yaw_Rate_PI_Tracks_Under_Slip();
+    std::puts("PASS: chassis twist, IMU yaw-rate PI under slip, signed distance, closed-loop turn, stall detection, mode-switch reset, NaN guards");
 }

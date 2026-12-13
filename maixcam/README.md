@@ -25,7 +25,7 @@
 
 | 模式 | 职责分工 | 适用场景 |
 | --- | --- | --- |
-| `hybrid`（默认推荐） | **YOLO NPU** 检绿/黑/橘/浅蓝块与对手车；**轻量 LAB** 检红/蓝安全区与紫坡边界，并在低头近视 ROI 内保留 **LAB 浅蓝危险块 ∨ 未知障碍兜底** | 陌生赛场光照、黑块阴影干扰、同色物块贴合计数 |
+| `hybrid`（默认推荐） | **YOLO NPU** 检绿/黑/橘/浅蓝块、红/蓝安全区（6 类模型）与对手车；**轻量 LAB** 在安全区内精修 20 mm 黑色分隔条与前缘紫坡条，并在低头近视 ROI 内保留 **LAB 浅蓝危险块兜底**（`hybrid_lab_unknown_backup` 默认 `false` 可按需开启） | 陌生赛场光照、黑块阴影干扰、同色物块贴合计数 |
 | `yolo` | YOLO 主检 + LAB 红/蓝区与紫坡（关闭近视 LAB 浅蓝/未知兜底） | 赛场地板反光严重、LAB 浅蓝/地板误报偏高时 |
 | `lab` | 原始纯 LAB 流程（`extract_blobs_from_maix_image`） | 未部署模型或比赛现场物块外观与训练集偏差较大时的 3 分钟紧急回退 |
 
@@ -39,16 +39,19 @@
 - **`yolo_use_lab_surfaces: false`（当前 `config.json` 默认，适配含 `red_zone` / `blue_zone` 的 6 类模型）**：
   - 保留 YOLO 输出的整框安全区，通过 `refine_yolo_zone_with_lab()` 在安全区内部用 LAB 精确定位 `20 mm` 黑色分隔条 `divider_x`（优先找左右色块间隙，回退查找中部竖直黑条），并在区域底缘 `20%~80%` 宽度内提取前向紫色斜坡条。
   - **绝不对已由 YOLO 模型覆盖的安全区类别回退到整帧 LAB**，避免场地外红墙、蓝凳等误触发虚假安全区；仅对模型未包含的表面类别（例如 6 类模型中未训练的 `purple_ramp`）按需调用 LAB。
-  - 远视时在 `far_lane_roi` 内统计不能由地板、当前目标及己方区域/坡面颜色解释的像素；达到 `far_lane_min_pixels` 就触发停车告警，不要求认识对手车型。现场应在不同光照下用静止纸箱检查正前方和路边；颜色与地板相近的障碍仍可能漏检。
-  - 近视围框/扫杆保留轻量检查。检测到安全区及坡面时，再按实际像素检查卸货区、坡带和推进走廊；发现未知物或浅蓝危险物会阻止开杆推进。YOLO 大框只扩展扫描范围，不能遮掉框内障碍。需在 MaixCAM 实测卸货阶段帧率和通信时效。
+  - **远视安全区物块屏蔽**：`_collect_safe_zone_regions()` 收集红/蓝安全区及关联紫坡区域，`_select_best_target()` 按物块底边接地点 `(cx, y2)` 过滤已送达安全区内的物块，防止卸货后回头复抓；安全区前方的场中物块不会被误过滤。
+  - 近视围框/扫杆保留轻量检查（当前 `config.json` 开启 `hybrid_lab_cyan_backup: true`、关闭 `hybrid_lab_unknown_backup: false`）。`far_lane_roi` / `far_lane_min_pixels` 当前仅保留在配置校验中，尚未接入远视推理流程。
 
 纯 LAB 或模型缺失回退时，如果四边紫框连成一块，只有垫子下缘实测到连续紫色横条才认作前坡。仅剩左右侧边不会授权卸货；两块垫子间形状完整的黑色分隔条不算货物，超出分隔条的附着物仍按障碍处理。
 
 ## 3. 部署与启动
 
-将 `maixcam/` 目录完整拷贝至 MaixCAM（例如 `/root/rescue/maixcam/`，或按 [app.yaml](app.yaml) 通过 MaixVision 打包安装为独立 App `/maixapp/apps/<app_name>/`），模型文件（`.mud` 与 `.cvimodel` 同目录）拷贝至 `/root/models/`，然后任选以下方式启动：
+将 `maixcam/` 目录完整拷贝至 MaixCAM（推荐使用一键脚本 [deploy.sh](deploy.sh)，或按 [app.yaml](app.yaml) 通过 MaixVision 打包安装为独立 App `/maixapp/apps/<app_name>/`），模型文件（`.mud` 与 `.cvimodel` 同目录）拷贝至 `/root/models/`，然后任选以下方式部署或启动：
 
 ```bash
+# 方式 0：PC 端 SSH 一键部署并注册到 MaixCAM 桌面（可选 --autostart 开机自启）
+bash maixcam/deploy.sh <MaixCAM_IP> [--autostart]
+
 # 方式 1：模块方式启动（在 maixcam/ 上一级目录）
 python3 -m maixcam.main
 
@@ -63,7 +66,7 @@ python3 /maixapp/apps/<app_name>/main.py
 - `Z1`~`Z4`：选择抽签出发区。
 - `MODE`（`MATCH` / `BENCH 1M`）：切换正式比赛模式与原版 1 m 直行台架测试模式。
 - `LOAD:1..3`：首单解锁后每趟物资混运上限（默认 `1`，稳定后再开 `2` 或 `3`）。
-- `GATE` / `PITCH`：仅在 `BENCH 1M` 未发车时生效，用于台架核验右倒 L 杆开合和相机远/近俯仰端点。
+- `GATE` / `PITCH`：仅在 `BENCH 1M` 未发车时生效，用于台架核验前杆开合和相机远/近俯仰端点。
 - `VIS:HYB` / `VIS:YOLO` / `VIS:LAB`：赛前切换视觉后端（若模型缺失会显示 `VIS:LAB(FB)`）。
 
 裁判发令后按下 DM-MC02 实体按键 `PA15`，MC02 锁定配置并启动比赛，触屏按钮随之自动锁定。完整通信协议与故障码排查见 [docs/protocol-v1.md](../docs/protocol-v1.md) 与 [docs/calibration-and-bringup.md](../docs/calibration-and-bringup.md)。
@@ -122,12 +125,12 @@ yolo export \
 - 将生成的 `rescue_yolo11n.mud` 与对应 `.cvimodel` 一并上传至 MaixCAM `/root/models/`。
 - 在 `maixcam/config.json` 中确认：
   - `"frame_width": 320, "frame_height": 224`
-  - `"vision_backend": "hybrid"`, `"yolo_arch": "yolo11"`, `"yolo_model_path": "/root/models/rescue_yolo11n.mud"`
-  - `"yolo_dual_buff": false`（默认关闭以保证严格单帧同步；若追求更高帧率可设为 `true`，`main.py` 会自动把俯仰/开合杆到位排空深度 `+1` 并用上一帧图像对齐 LAB 与光流）。
+  - `"vision_backend": "hybrid"`, `"yolo_arch": "yolo11"`, `"yolo_model_path": "/root/models/model_12344.mud"`（按实际部署文件名填写）
+  - `"yolo_dual_buff": true`（当前实机默认开启以提升帧率，`main.py` 自动将俯仰/开合杆到位排空深度 `+1` 并用上一帧图像对齐 LAB 与光流；如需严格单帧延迟可改为 `false`）。
 
 ## 5. 赛场 3 分钟调试标定
 
 在 `maixcam/config.json`（若不存在可调用 `RescueVisionConfig().save(Path("maixcam/config.json"))` 生成）中快速核对：
 1. `lab_thresholds`：混合模式下重点只需核对 **`red_zone`、`blue_zone`、`purple_ramp`**（以及近视兜底的 `cyan` 与 `arena_floor_lab`）；纯 `lab` 回退时才需全量标定。
-2. `near_corral_roi`、`near_sweep_roi`、`near_drop_roi`、`near_ramp_band_y`：在低头近视档位下对齐实际围框、右倒 L 杆扫掠区及紫坡内沿像素区域（触屏预览会直接叠画 ROI 框与检测框）。
+2. `near_corral_roi`、`near_sweep_roi`、`near_drop_roi`、`near_ramp_band_y`：在低头近视档位下对齐实际围框、前杆扫掠区及紫坡内沿像素区域（触屏预览会直接叠画 ROI 框与检测框）。
 3. `material_half_on_left_red` / `material_half_on_left_blue`：核对本场红蓝安全区中“物资区/伤员区”的左右分布。
