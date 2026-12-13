@@ -7,15 +7,24 @@
 
 1. 先执行 `git status --short --branch`、`git diff`、`git diff --cached`，确认当前分支及已有改动。
    若尚未初始化 Git，先完成本地文件工作，按 `CONTRIBUTING.md` 的首次建仓步骤交接给负责人。
-2. 在自己的任务分支工作，命名为 `<type>/<github-login>/<topic>`，例如
+2. 每次开始任务，必读设计文档 [docs/rescue-architecture.md](docs/rescue-architecture.md) 与路线图
+   [docs/roadmap.md](docs/roadmap.md)，对齐当前软硬件方案、场地约束、已知问题与阶段目标。
+   版本迭代文档 [docs/changelog.md](docs/changelog.md) 无需每次开始任务通读，仅在修改代码后按其顶部格式追加记录。
+3. 在自己的任务分支工作，命名为 `<type>/<github-login>/<topic>`，例如
    `feat/railzfh/m2006-can`。type 使用 `feat`、`fix`、`docs`、`chore`、`refactor`、`test`。
    `main`、`master`、`develop`、`release/*` 和远程默认分支用于集成，不能直接开发或推送。
-3. 两个人或并行智能体使用独立 clone/worktree。已有未提交修改要保留；不得为了切分支而自动
+4. 两个人或并行智能体使用独立 clone/worktree。已有未提交修改要保留；不得为了切分支而自动
    stash、覆盖、清理、丢弃或提交归属不明的修改。无法隔离的重叠改动先向任务负责人说明。
 
 ## 修改与验证
 
 - 一个任务只解决一个问题，保持改动可审阅；禁止顺带重构、整库格式化、批量替换或重生成工程。
+- 代码或配置改动若与设计文档 [docs/rescue-architecture.md](docs/rescue-architecture.md) 或路线图
+  [docs/roadmap.md](docs/roadmap.md) 不相符（架构、状态机、协议、硬件引脚/标定参数、视觉管线、
+  已知问题或阶段计划变化），必须先向用户说明变更/冲突点并征求意见，确认后同步更新对应文档，
+  及时删除过时、冗余或冲突的旧内容，保持文档与实现一致。
+- 每次修改代码（固件、视觉、脚本或测试）后，必须将本次改动按 [docs/changelog.md](docs/changelog.md)
+  顶部格式追加到版本迭代文档（含日期、主题、改动要点与验证状态）；仅查看顶部格式与最新小节，无需通读全文。
 - 保留对方的实现。发生冲突时逐块理解并整合，不得整文件使用 ours/theirs 覆盖。
   无法判断硬件配置或业务意图时，继续不冲突的工作并说明待确认点。
 - `.ioc`、时钟、引脚、CAN 参数、DMA/中断、启动文件、链接脚本、供电与电机限幅/停机逻辑属于高风险改动，
