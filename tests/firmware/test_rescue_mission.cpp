@@ -86,7 +86,7 @@ struct Mission_Harness
         assert(m.Get_State() == MISSION_SEARCH_TARGET);
     }
 
-    // Track target down in pitch (1300 -> <=1165 us) at <=175 mm until MISSION_INSPECT_CORRAL Sub_Phase 0.
+    // Track target down in pitch (1310 -> <=1165 us) at <=175 mm until MISSION_INSPECT_CORRAL Sub_Phase 0.
     void approach_to_inspect_creep()
     {
         assert(far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 165U, 0));
@@ -262,7 +262,7 @@ static void Test_Dynamic_Pitch_Tracking_Deadband_And_Lost_Hold()
     assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 450U, 30));
     auto out = h.tick(40U);
     assert(h.m.Get_State() == MISSION_APPROACH_TARGET);
-    assert(out.pitch_track_active && out.pitch_track_us == 1300U);
+    assert(out.pitch_track_active && out.pitch_track_us == 1310U);
 
     assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 450U, 30));
     out = h.tick(40U);
@@ -294,7 +294,7 @@ static void Test_Dynamic_Pitch_Tracking_Deadband_And_Lost_Hold()
     out = h.tick(40U);
     assert(h.m.Get_State() == MISSION_APPROACH_TARGET);
     uint16_t prev_pitch = out.pitch_track_us;
-    assert(prev_pitch == 1300U);
+    assert(prev_pitch == 1310U);
     bool entered_inspect = false;
     for (int k = 0; k < 20; ++k)
     {
@@ -347,12 +347,12 @@ static void Test_Full_First_Green_Delivery_And_PA15_Reset()
     out = h.tick(50U);
     assert(out.drive_action == DRIVE_ACTION_SOFT_STOP);
 
-    // Once gate settles open at standstill -> starts 0.34 m push!
+    // Once gate settles open at standstill -> starts 0.40 m push!
     h.in.gate_settled = true;
     assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 180U, 0));
     out = h.tick(50U);
     assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
-    assert(std::fabs(out.distance_m - 0.34f) < 0.001f);
+    assert(std::fabs(out.distance_m - 0.40f) < 0.001f);
 
     // Complete push -> enters DROP_BACKOUT_VERIFY Sub_Phase 0 (confirm standstill first).
     h.in.chassis_active = true;
@@ -363,14 +363,14 @@ static void Test_Full_First_Green_Delivery_And_PA15_Reset()
     assert(h.m.Get_State() == MISSION_DROP_BACKOUT_VERIFY);
     assert(out.drive_action == DRIVE_ACTION_SOFT_STOP);
 
-    // Standstill confirmed -> starts -0.30 m backout reverse.
+    // Standstill confirmed -> starts -0.35 m backout reverse.
     h.in.chassis_motion_done = false;
     h.in.chassis_active = false;
     h.in.wheels_still = true;
     assert(h.far(TARGET_NONE, 0U, 0U, 0));
     out = h.tick(40U);
     assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
-    assert(std::fabs(out.distance_m + 0.30f) < 0.001f);
+    assert(std::fabs(out.distance_m + 0.35f) < 0.001f);
 
     // Complete backout reverse at standstill -> unlocks first green, credits delivery,
     // and starts ~150 deg turn away from safe zone before resuming SEARCH_TARGET!
@@ -644,7 +644,7 @@ static void Test_Stale_Vision_Uart_Fault_And_Reverse_Standstill_Interlocks()
         assert(out.drive_action == DRIVE_ACTION_EMERGENCY_STOP);
     }
 
-    // 5. Forward motor stall triggers ESCAPE_RECOVERY (stop -> reverse -0.14 m -> turn -> SEARCH_TARGET).
+    // 5. Forward motor stall in SEARCH_TARGET triggers ESCAPE_RECOVERY (stop -> wiggle-reverse -0.18 m -> turn -> SEARCH_TARGET).
     {
         Mission_Harness h;
         h.launch_to_search();
@@ -661,14 +661,35 @@ static void Test_Stale_Vision_Uart_Fault_And_Reverse_Standstill_Interlocks()
         h.in.wheels_still = true;
         assert(h.far(TARGET_NONE, 0U, 500U));
         out = h.tick(40U);
-        assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
-        assert(std::fabs(out.distance_m + 0.14f) < 0.001f);
+        assert(out.drive_action == DRIVE_ACTION_VELOCITY);
+        assert(out.linear_mps < -0.10f);
+        const float first_wiggle = out.angular_rad_s;
+        assert(std::fabs(first_wiggle - 0.45f) < 0.001f);
 
-        h.in.chassis_motion_done = true;
+        // Advance past escape_wiggle_half_period_ms (350 ms) while reversing: angular wiggle flips sign, linear stays reverse.
+        h.in.chassis_active = true;
+        h.in.wheels_still = false;
+        h.in.forward_delta_m = -0.05f;
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        out = h.tick(360U);
+        assert(out.drive_action == DRIVE_ACTION_VELOCITY);
+        assert(out.linear_mps < -0.10f);
+        assert(out.angular_rad_s * first_wiggle < 0.0f);
+
+        // Reaching -0.18 m reverse travel stops cleanly, then turns 45 deg -> SEARCH_TARGET.
+        h.in.forward_delta_m = -0.14f;
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        out = h.tick(40U);
+        assert(out.drive_action == DRIVE_ACTION_SOFT_STOP);
+
+        h.in.forward_delta_m = 0.0f;
+        h.in.chassis_active = false;
+        h.in.wheels_still = true;
         assert(h.far(TARGET_NONE, 0U, 500U));
         out = h.tick(40U);
         assert(out.drive_action == DRIVE_ACTION_START_TURN);
 
+        h.in.chassis_motion_done = true;
         assert(h.far(TARGET_NONE, 0U, 500U));
         out = h.tick(40U);
         assert(h.m.Get_State() == MISSION_SEARCH_TARGET);
@@ -710,14 +731,16 @@ static void Test_Closed_Gate_Find_Home_Turn_Speed_And_Escape_Returns_Find_Home()
         h.in.wheels_still = true;
         assert(h.far(TARGET_NONE, 0U, 500U, 0));
         out = h.tick(40U);
-        assert(out.drive_action == DRIVE_ACTION_START_DISTANCE && out.distance_m < 0.0f);
+        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.linear_mps < -0.10f);
 
-        h.in.chassis_motion_done = true;
+        h.in.forward_delta_m = -0.18f;
         assert(h.far(TARGET_NONE, 0U, 500U, 0));
         out = h.tick(40U);
         assert(out.drive_action == DRIVE_ACTION_START_TURN);
         assert(std::fabs(out.angular_rad_s - 0.95f) < 0.001f);
+        h.in.forward_delta_m = 0.0f;
 
+        h.in.chassis_motion_done = true;
         assert(h.far(TARGET_NONE, 0U, 500U, 0));
         out = h.tick(40U);
         assert(h.m.Get_State() == MISSION_FIND_HOME);
@@ -763,6 +786,160 @@ static void Test_Closed_Gate_Find_Home_Turn_Speed_And_Escape_Returns_Find_Home()
     }
 }
 
+static void Test_Launch_Bump_Resume_And_Drop_Push_Stall_Finishes_Delivery()
+{
+    // 1. LAUNCH_CROSS_BUMPS uses 0.75 m / 0.20 m/s, ignores stall (no ESCAPE_RECOVERY in start zone),
+    //    and resumes remaining distance after heading-drift abort or transient vision stop (up to 2 retries).
+    {
+        Mission_Harness h;
+        assert(h.m.On_Set_Config({RESCUE_TEAM_RED, 1U, RESCUE_MODE_COMPETITION, 1U}));
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        h.in.button_pressed = true;
+        auto out = h.tick(20U);
+        assert(h.m.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+        assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
+        assert(std::fabs(out.distance_m - 0.75f) < 0.001f);
+        assert(std::fabs(out.speed_mps - 0.20f) < 0.001f);
+        h.in.button_pressed = false;
+
+        // Stall on speed bumps MUST NOT jump into ESCAPE_RECOVERY.
+        h.in.chassis_active = true;
+        h.in.wheels_still = false;
+        h.in.chassis_stalled = true;
+        h.in.forward_delta_m = 0.25f;
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+        assert(out.drive_action == DRIVE_ACTION_KEEP);
+        h.in.chassis_stalled = false;
+        h.in.forward_delta_m = 0.0f;
+
+        // Heading-drift abort mid-bumps retries remaining ~0.50 m instead of spinning in start zone.
+        h.in.chassis_motion_aborted = true;
+        h.in.chassis_active = false;
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+        assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
+        assert(std::fabs(out.distance_m - 0.50f) < 0.005f);
+        h.in.chassis_motion_aborted = false;
+
+        // Brief vision outage (> 800 ms) stops chassis, then recovery resumes remaining ~0.30 m (retry #2).
+        h.in.chassis_active = true;
+        h.in.forward_delta_m = 0.20f;
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        h.tick(40U);
+        h.in.forward_delta_m = 0.0f;
+        out = h.tick(850U); // vision stale
+        assert(out.drive_action == DRIVE_ACTION_SOFT_STOP);
+        h.in.chassis_active = false;
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+        assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
+        assert(std::fabs(out.distance_m - 0.30f) < 0.005f);
+
+        // Normal completion transitions cleanly into SEARCH_TARGET.
+        h.in.chassis_active = true;
+        h.in.chassis_motion_done = true;
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_SEARCH_TARGET);
+        assert(out.drive_action == DRIVE_ACTION_SOFT_STOP);
+    }
+
+    // 2. DROP_OPEN_AND_PUSH uses 0.40 m, ignores global ESCAPE_RECOVERY, and treats stall at safe-zone fence
+    //    as push-complete -> DROP_BACKOUT_VERIFY (-0.35 m) -> credits first green delivery & unlocks first green.
+    {
+        Mission_Harness h;
+        h.launch_to_search();
+        h.approach_to_inspect_creep();
+        h.creep_to_inspect_closed();
+        for (int k = 0; k < 3; ++k)
+        {
+            assert(h.near(1U, 0U, 0U, 0U));
+            h.tick(50U);
+        }
+        assert(h.m.Get_State() == MISSION_FIND_HOME);
+
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 180U, 0));
+        h.tick(40U);
+        assert(h.m.Get_State() == MISSION_APPROACH_HOME);
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 180U, 0));
+        h.tick(40U);
+        assert(h.m.Get_State() == MISSION_DROP_OPEN_AND_PUSH);
+
+        // Sub_Phase 0 -> 2 starts 0.40 m push.
+        h.in.chassis_active = false;
+        h.in.wheels_still = true;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 180U, 0));
+        auto out = h.tick(40U);
+        assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
+        assert(std::fabs(out.distance_m - 0.40f) < 0.001f);
+
+        // Stall against safe-zone fence -> directly enters DROP_BACKOUT_VERIFY (NEVER ESCAPE_RECOVERY!).
+        h.in.chassis_active = true;
+        h.in.wheels_still = false;
+        h.in.chassis_stalled = true;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 180U, 0));
+        out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_DROP_BACKOUT_VERIFY);
+        assert(out.drive_action == DRIVE_ACTION_EMERGENCY_STOP);
+
+        // Backout -0.35 m -> credit delivery & unlock first green -> 150-deg turn-away.
+        h.in.chassis_stalled = false;
+        h.in.chassis_active = false;
+        h.in.wheels_still = true;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 180U, 0));
+        out = h.tick(40U);
+        assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
+        assert(std::fabs(out.distance_m + 0.35f) < 0.001f);
+
+        h.in.chassis_motion_done = true;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 220U, 0));
+        h.tick(40U);
+        h.in.chassis_motion_done = false;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 220U, 0));
+        out = h.tick(40U);
+        assert(h.m.Is_First_Green_Unlocked());
+        assert(h.m.Get_Delivered_Green() == 1U);
+        assert(out.drive_action == DRIVE_ACTION_START_TURN);
+    }
+
+    // 3. ESCAPE_RECOVERY wiggle-reverse exits cleanly on timeout if wheels slip with zero odometry progress.
+    {
+        Mission_Harness h;
+        h.launch_to_search();
+        h.in.chassis_active = true;
+        h.in.wheels_still = false;
+        h.in.chassis_stalled = true;
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        h.tick(40U);
+        assert(h.m.Get_State() == MISSION_ESCAPE_RECOVERY);
+
+        h.in.chassis_stalled = false;
+        h.in.chassis_active = false;
+        h.in.wheels_still = true;
+        assert(h.far(TARGET_NONE, 0U, 500U));
+        auto out = h.tick(40U);
+        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.linear_mps < 0.0f);
+
+        // Slip in place (forward_delta_m == 0) until escape_reverse_timeout_ms (2500 ms).
+        bool transitioned_to_turn = false;
+        for (int step = 0; step < 30; ++step)
+        {
+            assert(h.far(TARGET_NONE, 0U, 500U));
+            out = h.tick(100U);
+            if (out.drive_action == DRIVE_ACTION_START_TURN)
+            {
+                transitioned_to_turn = true;
+                break;
+            }
+        }
+        assert(transitioned_to_turn);
+    }
+}
+
 int main()
 {
     Test_Freshness_Nonconsecutive_Replay_Wrap_And_Restart();
@@ -773,6 +950,7 @@ int main()
     Test_Cyan_Backout_Waits_For_Gate_Open_Before_Reversing();
     Test_Stale_Vision_Uart_Fault_And_Reverse_Standstill_Interlocks();
     Test_Closed_Gate_Find_Home_Turn_Speed_And_Escape_Returns_Find_Home();
-    std::puts("PASS: rescue mission replay/restart, pitch track, delivery, backout gate-wait, stale/UART/stall interlocks, PA15 reset, find-home escape");
+    Test_Launch_Bump_Resume_And_Drop_Push_Stall_Finishes_Delivery();
+    std::puts("PASS: rescue mission replay/restart, pitch track, delivery, backout gate-wait, stale/UART/stall interlocks, PA15 reset, find-home escape, bump resume, wiggle escape");
     return 0;
 }

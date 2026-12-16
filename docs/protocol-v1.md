@@ -195,17 +195,17 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | --- | --- | --- | --- |
 | `0` | `MISSION_PRE_MATCH` | `PRE_MATCH` | 赛前配置待命，等待一键发车 |
 | `1` | `MISSION_BENCH_STRAIGHT` | `BENCH_1M` | 台架 1 m 定距直行测试模式 |
-| `2` | `MISSION_LAUNCH_CROSS_BUMPS` | `CROSS_BUMPS` | 发车后抬杆抬头定距航向保持越过 3 根减速带 |
+| `2` | `MISSION_LAUNCH_CROSS_BUMPS` | `CROSS_BUMPS` | 发车后抬杆抬头定距航向保持越过 3 根减速带（`0.75 m / 0.20 m/s`；不触发脱困，被打断按剩余距离续跑） |
 | `3` | `MISSION_SEARCH_TARGET` | `SEARCH` | 远视慢速原地扫描寻找合法目标 |
 | `4` | `MISSION_APPROACH_TARGET` | `APPROACH` | 远视低速视觉伺服逼近目标，同时在 `[1150, 1550] µs` 动态俯仰追踪 |
 | `5` | `MISSION_INSPECT_CORRAL` | `INSPECT` | 先开杆补走 `8 cm` 吞块，再停稳放平前杆并低头近视连续 3 帧核验，合法后直接进入 `FIND_HOME` |
 | `6` | `MISSION_BACK_OUT_SEPARATE` | `SEPARATE` | 检测到浅蓝危险块/超量/非法混装或核验超时，抬杆后退并偏角重进 |
 | `7` | `MISSION_CLOSE_GATE_VERIFY` | `CLOSE_VER` | 旧版关杆复核态（主流程及闭杆脱困/断流恢复路径均已不再跳转，仅保留协议枚举兼容） |
-| `8` | `MISSION_FIND_HOME` | `FIND_HOME` | 保持闭杆，抬头平视 `1300 µs` 原地扫描寻找本方安全区 |
+| `8` | `MISSION_FIND_HOME` | `FIND_HOME` | 保持闭杆，抬头平视 `1310 µs` 原地扫描寻找本方安全区 |
 | `9` | `MISSION_APPROACH_HOME` | `GO_HOME` | 平视对准本趟货型对应的安全区半区逼近至 `<= 190 mm` |
-| `10` | `MISSION_DROP_OPEN_AND_PUSH` | `DROP_PUSH` | 保持平视停稳抬杆到位后，直线推 `0.34 m` 越过 `20 mm` 紫坡 |
-| `11` | `MISSION_DROP_BACKOUT_VERIFY` | `DROP_VER` | 停稳后直线倒车 `0.30 m`（当前 `Available_Reverse_M()` 旁路走廊裁切）→ 计入交付并解锁首单 → 原地掉头 `150°` 离开安全区 |
-| `12` | `MISSION_ESCAPE_RECOVERY` | `ESCAPE` | 底盘真实机械堵转（`>= 600 ms`）后的倒退 `0.14 m` 与交替 `45°` 脱困 |
+| `10` | `MISSION_DROP_OPEN_AND_PUSH` | `DROP_PUSH` | 保持平视停稳抬杆到位后，直线推 `0.40 m` 越过 `20 mm` 紫坡（不触发脱困，顶停直接进入卸货倒车收尾） |
+| `11` | `MISSION_DROP_BACKOUT_VERIFY` | `DROP_VER` | 停稳后直线倒车 `0.35 m`（当前 `Available_Reverse_M()` 旁路走廊裁切）→ 计入交付并解锁首单 → 原地掉头 `150°` 离开安全区 |
+| `12` | `MISSION_ESCAPE_RECOVERY` | `ESCAPE` | 场中寻物/寻区/逼近阶段真实机械堵转（`>= 1200 ms`）后的边左右摆头边倒退 `0.18 m` 与交替 `45°` 脱困 |
 | `13` | `MISSION_MATCH_FINISHED` | `FINISHED` | 运行满 `180 s`（或运行中按下 `PA15`）自动停机完赛 |
 | `14` | `MISSION_FAULT_STOP` | `FAULT` | 严重硬件故障、持续视觉中断（`10 s`）或停稳联锁超时（`1.5 s`）；注：当前 `Start_Escape()` 未启用连续脱困上限锁停 |
 

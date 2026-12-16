@@ -146,6 +146,50 @@ static void Test_Stall_Detection_And_Nan_Safety()
         }
     }
     assert(triggered);
+    // Repeated Set_Velocity while already in CHASSIS_MODE_VELOCITY must preserve the stall latch.
+    assert(chassis.Set_Velocity(0.10f, 0.0f, zero, 1501));
+    assert(chassis.Is_Stalled());
+    // Request_Stop() must clear a latched stall even after a mode has already settled to IDLE.
+    chassis.Request_Stop(1502);
+    assert(!chassis.Is_Stalled());
+    chassis.Emergency_Stop();
+
+    // Stall latched during CHASSIS_MODE_DISTANCE must NOT leak into IDLE->Request_Stop() or CHASSIS_MODE_VELOCITY.
+    {
+        Class_Chassis_Drive leak_chk(Default_Config, 40.0f, 40.0f);
+        std::array<float, 2> ang{};
+        std::array<float, 2> spd{};
+        assert(leak_chk.Start_Distance(0.30f, 0.15f, ang, spd, 0.0f, 0U, 8000U));
+        uint32_t t_end = 1U;
+        for (; t_end <= 1500U && !leak_chk.Is_Stalled(); ++t_end)
+        {
+            leak_chk.Update(ang, zero, 0.0f, 0.0f, t_end);
+        }
+        assert(leak_chk.Is_Stalled());
+        // Complete the distance move after un-stalling -> internal Request_Stop() clears latched stall automatically.
+        for (; t_end < 8000U && leak_chk.Is_Active(); ++t_end)
+        {
+            const auto tq = leak_chk.Update(ang, spd, 0.0f, 0.0f, t_end);
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                ang[i] += spd[i] * 0.001f;
+                spd[i] += 40.0f * tq[i] * 0.001f;
+            }
+        }
+        assert(leak_chk.Is_Motion_Done() && !leak_chk.Is_Active() && !leak_chk.Is_Stalled());
+
+        // Switching directly from stalled DISTANCE to CHASSIS_MODE_VELOCITY must also clear stall via Prepare_Active_Mode().
+        assert(leak_chk.Start_Distance(0.30f, 0.15f, ang, zero, 0.0f, t_end + 1U, 8000U));
+        uint32_t t2 = t_end + 2U;
+        for (; t2 < t_end + 2000U && !leak_chk.Is_Stalled(); ++t2)
+        {
+            leak_chk.Update(ang, zero, 0.0f, 0.0f, t2);
+        }
+        assert(leak_chk.Is_Stalled());
+        assert(leak_chk.Set_Velocity(0.0f, 0.6f, zero, t2 + 1U));
+        assert(!leak_chk.Is_Stalled());
+    }
+
     chassis.Clear_Stall();
     assert(!chassis.Is_Stalled());
 
