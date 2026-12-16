@@ -17,6 +17,11 @@
 
 ## 迭代流水
 
+### 2026-12-16 — 新增只读 2D/2.5D 恶劣扰动 SIL 闭环仿真体检工具 (`feat/railzfh/sil-sim`)
+- **改动**：在不改动任何固件与 MaixCAM 生产逻辑的前提下，新增 `tools/sim/` 只读软件在环（SIL）仿真平台：`sil_bridge.cpp` + `firmware_bridge.py` 直接以 `g++` 编译真实 `Class_Rescue_Mission`、`Class_Chassis_Drive`、`Class_Wheel_LADRC` 与 `Class_Servo_Controller` 并按 `tsk_config_and_callback.cpp` 参数与防撞联锁 1 ms 步进；`arena.py` 实现官方 `3000×3000 mm` 赛场、20 块推挤与前杆围框刚体物理、减速带/紫坡阻力、对手车与独立规则裁判器；`camera_25d.py` 实现随真实俯仰脉宽联动的 2.5D 针孔投影、MaixCAM 排空握手与 `clean / mild_real / dirty_stress / adversarial_opp` 四档恶劣扰动注入，直连真实 `maixcam/vision.py::RescueVisionProcessor`；提供 `run_sim.py` 批量体检 CLI、`visualizer.py` OpenCV 双画面回放与 `tests/test_sil_sim.py` 单测。
+- **涉及模块**：`tools/sim/sil_bridge.cpp`、`tools/sim/firmware_bridge.py`、`tools/sim/config.py`、`tools/sim/arena.py`、`tools/sim/camera_25d.py`、`tools/sim/simulator.py`、`tools/sim/visualizer.py`、`tools/sim/run_sim.py`、`tests/test_sil_sim.py`、`docs/changelog.md`。
+- **验证**：桌面通过 `python -m unittest discover -s tests -v`（63 项全通过，含 7 项 SIL 闭环与裁判器单测）、`python scripts/check_repository.py --staged` 及 10 组 × 4 种子共 40 局 3 分钟全流程压力体检；未改动固件生产代码，不涉及上板烧录。
+
 ### 2026-12-11 — 自动速度模式接入 BMI088 角速度 PI 闭环并整体提速 1.5 倍 (`fix/railzfh/ignore-zone-blocks-after-drop`)
 - **改动**：在 `Class_Chassis_Drive::Update()` 的自动 `CHASSIS_MODE_VELOCITY` 分支接入带条件抗饱和的 BMI088 角速度 PI 闭环（`Kp = 0.55`、`Ki = 1.80`、积分限幅 `±0.90 rad/s`、换向/零指令清零，手动遥控保持轻阻尼防架空积分饱和）；将 `M2006_Forward_Rpm`（`50 -> 75 rpm`）、`M2006_Acceleration_Rpm_Per_S`（`50 -> 75 rpm/s`）、底盘斜坡（`120 -> 150 rpm/s`）及任务各行进/转向速度整体提高 1.5 倍（`search_omega / align_max_omega = 0.95 rad/s`、`align_min_omega = 0.20 rad/s`、`approach_max = 0.15 m/s`、`bump_cross / drop_push = 0.165 m/s` 等）；同步修复闭杆脱困及视觉闪断恢复跳转不再回退已废弃的 `MISSION_CLOSE_GATE_VERIFY`（改保持平视直回 `MISSION_FIND_HOME`）；补充 50% 履带打滑 IMU 角速度闭环与闭杆脱困回归单测，并同步全部文档参数。
 - **涉及模块**：`User_File/3_Robot/Drive/chassis_drive.h/.cpp`、`User_File/3_Robot/Mission/rescue_mission.h/.cpp`、`User_File/4_Task/tsk_config_and_callback.cpp`、`tests/firmware/test_chassis_drive.cpp`、`tests/firmware/test_rescue_mission.cpp`、`docs/rescue-architecture.md`、`docs/calibration-and-bringup.md`、`docs/roadmap.md`。
