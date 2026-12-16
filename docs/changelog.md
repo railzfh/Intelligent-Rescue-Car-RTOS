@@ -17,6 +17,16 @@
 
 ## 迭代流水
 
+### 2026-12-16 — 固化摄像头远/近视与前杆分态抬起标定角度并升级防撞联锁 (`fix/railzfh/bump-wiggle-and-servo-interlock`)
+- **改动**：按 USART10 串口滑块实测结果固化摄像头平视 `Pitch_Far_Us = 1310 µs`（及动态俯仰追踪初始值 `pitch_track_init_us = 1310 µs`）、俯视 `Pitch_Near_Us = 1000 µs` 与前杆低头态抬起上限 `Gate_Open_Near_Us = 1928 µs`（远视态抬杆仍为 `Gate_Open_Us = 2100 µs`，放下统一为 `Gate_Closed_Us = 1513 µs`）；新增 `Desired_Gate_Pulse_Us()`（按相机视角与开合命令分态选择目标脉宽）及 `Gate_Above_Near_Safe` 防撞联锁（前杆处于 `> 1928 µs` 高位或从高位回落未稳住时俯仰钳位在 `[1150, 1550] µs`，回落到位后允许俯仰低至 `1000 µs` 并在 `[1513, 1928] µs` 自由开合；低头态请求切回 `2100 µs` 全抬时先停 `1928 µs` 待相机抬至 `>= 1150 µs` 再续抬）；同步修复视觉中断中止盲关杆时一并复位 `Camera_Near_Cmd = false` 以确保前杆单调退回 `2100 µs`；清理全部临时 `wt-uart10-pitch-tune` 调试代码并同步文档。
+- **涉及模块**：`User_File/4_Task/tsk_config_and_callback.cpp`、`User_File/3_Robot/Mission/rescue_mission.h/.cpp`、`tests/firmware/test_rescue_mission.cpp`、`tests/firmware/run_rtos_drive.py`、`docs/rescue-architecture.md`、`docs/calibration-and-bringup.md`、`docs/roadmap.md`、`docs/protocol-v1.md`、`docs/changelog.md`。
+- **验证**：桌面通过 7/7 C++ 单元测试、22/22 RTOS 集成测试（`run_rtos_drive.py`，新增覆盖低头开杆限高 `1928 µs`、高位降杆稳住再低头、低头抬头再升杆与盲关杆单调退回）、`run_drv_uart.py`、`run_drv_can.py`、56/56 Python 单测，以及干净目录 STM32 交叉编译（`FLASH 122152 B / 11.65%`、`RAM_D1 252008 B / 76.91%`）；已烧录上板并经实车验证视角切换、分态抬杆（`2100 / 1928 µs`）与避让逻辑正常，完整赛场全自动多趟闭环待后续上场联调。
+
+### 2026-12-16 — 修复出发区越减速带误脱困/转圈、保护推坡卸货并升级脱困边摆边退 (`fix/railzfh/bump-wiggle-and-servo-interlock`)
+- **改动**：将发车越减速带（`MISSION_LAUNCH_CROSS_BUMPS`）与推货进安全区（`MISSION_DROP_OPEN_AND_PUSH`）移出堵转脱困触发列表；越减速带距离/速度放宽至 `0.75 m / 0.20 m/s` 并记录累计前进距离，遇短时视觉闪断或压坡偏航中止后按剩余距离自动续跑（最多 2 次）；推坡/卸货倒车距离放宽至 `0.40 m / -0.35 m`，推坡顶住边沿堵转直接转入卸货倒车收尾（不丢计分与首单解锁）；底盘扭矩上限 `M2006_Torque_Limit` 从 `0.9 -> 1.2 Nm`、机械堵转时长 `stall_duration_ms` 从 `600 -> 1200 ms`；场中脱困（`MISSION_ESCAPE_RECOVERY`）倒退距离放宽至 `-0.18 m`，并改为以 `-0.135 m/s` 往后退为主、每 `350 ms` 叠加 `±0.45 rad/s` 左右摆头后再停稳转 `45°`；记录 `USART10` 作为按需临时调试口；同步更新宿主测试与全套设计/路线图/协议/装调文档。
+- **涉及模块**：`User_File/4_Task/tsk_config_and_callback.cpp`、`User_File/3_Robot/Mission/rescue_mission.h/.cpp`、`tests/firmware/test_rescue_mission.cpp`、`tests/firmware/run_rtos_drive.py`、`docs/rescue-architecture.md`、`docs/roadmap.md`、`docs/protocol-v1.md`、`docs/calibration-and-bringup.md`、`docs/changelog.md`。
+- **验证**：桌面通过 7/7 C++ 单元测试、22/22 RTOS 集成测试、`run_drv_uart.py`、`run_drv_can.py`、56/56 Python 单测与干净目录 STM32 交叉编译；已烧录实车验证出发区连过减速带正常，推坡收尾与场中摆头脱困待完整赛场多趟闭环验证。
+
 ### 2026-12-11 — 自动速度模式接入 BMI088 角速度 PI 闭环并整体提速 1.5 倍 (`fix/railzfh/ignore-zone-blocks-after-drop`)
 - **改动**：在 `Class_Chassis_Drive::Update()` 的自动 `CHASSIS_MODE_VELOCITY` 分支接入带条件抗饱和的 BMI088 角速度 PI 闭环（`Kp = 0.55`、`Ki = 1.80`、积分限幅 `±0.90 rad/s`、换向/零指令清零，手动遥控保持轻阻尼防架空积分饱和）；将 `M2006_Forward_Rpm`（`50 -> 75 rpm`）、`M2006_Acceleration_Rpm_Per_S`（`50 -> 75 rpm/s`）、底盘斜坡（`120 -> 150 rpm/s`）及任务各行进/转向速度整体提高 1.5 倍（`search_omega / align_max_omega = 0.95 rad/s`、`align_min_omega = 0.20 rad/s`、`approach_max = 0.15 m/s`、`bump_cross / drop_push = 0.165 m/s` 等）；同步修复闭杆脱困及视觉闪断恢复跳转不再回退已废弃的 `MISSION_CLOSE_GATE_VERIFY`（改保持平视直回 `MISSION_FIND_HOME`）；补充 50% 履带打滑 IMU 角速度闭环与闭杆脱困回归单测，并同步全部文档参数。
 - **涉及模块**：`User_File/3_Robot/Drive/chassis_drive.h/.cpp`、`User_File/3_Robot/Mission/rescue_mission.h/.cpp`、`User_File/4_Task/tsk_config_and_callback.cpp`、`tests/firmware/test_chassis_drive.cpp`、`tests/firmware/test_rescue_mission.cpp`、`docs/rescue-architecture.md`、`docs/calibration-and-bringup.md`、`docs/roadmap.md`。

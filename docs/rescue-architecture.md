@@ -33,7 +33,7 @@
 | 危险目标（浅蓝）严禁进入安全区或出界 | 远视不选浅蓝块并惩罚紧邻浅蓝的候选块；近视 `INSPECT_CORRAL` 中 `Validate_Corral()` 检出 `corral_cyan_cnt > 0` 时立即开杆入 `BACK_OUT_SEPARATE`（`VIS_FLAG_CORRAL_SAFE` / `VIS_FLAG_SWEEP_CLEAR` / `corral_unknown_cnt` 当前在 `Validate_Corral()` 中未做硬拦截，与 `hybrid_lab_unknown_backup: false` 一致） |
 | 严禁抓取或托载目标 | 松散围框贴地推行；前推板无底托，前杆仅开合挡护、不夹紧 |
 | 严禁进入对方安全区 / 对手碰撞避让 | **当前仅局部生效**：`opponent_alert`（`VIS_FLAG_OPPONENT_NEAR` 或 `VIS_FLAG_OPPONENT_ZONE_NEAR`）会清空 `Proven_Rear_Clear_M` 统计、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车，并在倒车停稳阶段选择 `EMERGENCY_STOP`（`BACK_OUT_SEPARATE` / `DROP_BACKOUT_VERIFY` 主动倒车与**前向行驶状态**暂未开启对手触发中止/脱困，待 Phase 4 实车补齐） |
-| 每轮运行 **3 分钟**、堵转脱困 | 计时满 `180 s` 自动进入 `MISSION_MATCH_FINISHED` 停机；底盘前向真实堵转（高扭矩低轮速 `>= 600 ms`）进入 `ESCAPE_RECOVERY`。**当前未启用连续脱困上限锁停**（`Start_Escape()` 仅统计 `Consecutive_Escapes`，未校验 `max_consecutive_escapes` 触发 `FAULT_STOP`；视觉打滑与 10 s 无进展锁停亦已关闭） |
+| 每轮运行 **3 分钟**、堵转脱困 | 计时满 `180 s` 自动进入 `MISSION_MATCH_FINISHED` 停机；仅场中寻物/寻区/逼近阶段（`SEARCH_TARGET` / `APPROACH_TARGET` / `FIND_HOME` / `APPROACH_HOME`）的真实堵转（高扭矩低轮速 `>= 1200 ms`）进入 `ESCAPE_RECOVERY`（发车越减速带与推坡卸货已移出脱困触发）。**当前未启用连续脱困上限锁停**（`Start_Escape()` 仅统计 `Consecutive_Escapes`，未校验 `max_consecutive_escapes` 触发 `FAULT_STOP`；视觉打滑与 10 s 无进展锁停亦已关闭） |
 | 裁判发令后仅按一次键启动，之后禁止触碰车体或屏幕 | 赛前在 MaixCAM 触屏选红/蓝方、`Z1~Z4` 与 `LOAD:1..3`，DM-MC02 用 WS2812 回显；按一次 `PA15` 启动并锁定配置（运行中再按 `PA15` 安全停车完赛） |
 
 ---
@@ -43,11 +43,12 @@
 ### 2.1 机械与执行机构
 
 - **履带底盘**：双 `M2006 + C610`，右轮 `FDCAN1 / ID 0x201`（前进方向 `-1`），左轮 `FDCAN2 / ID 0x202`（前进方向 `+1`）。
-  - 实测标定参数（[tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L51-L97)）：轮径 `58.0 mm`、里程系数 `0.90`、等效轮距 `0.22 m`、输出轴最高转速 `75 rpm`（约 `0.205 m/s`，整体提速 1.5 倍）、扭矩上限 `0.9 Nm`、左右轮 LADRC `b0 = 40.0`；自动 `CHASSIS_MODE_VELOCITY` 使用 BMI088 角速度 PI 闭环（抗饱和限幅、零指令清零，手动遥控保持轻阻尼）。
+  - 实测标定参数（[tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L51-L97)）：轮径 `58.0 mm`、里程系数 `0.90`、等效轮距 `0.22 m`、输出轴最高转速 `75 rpm`（约 `0.205 m/s`，整体提速 1.5 倍）、扭矩上限 `1.2 Nm`（约 `6.7 A`）、左右轮 LADRC `b0 = 40.0`；自动 `CHASSIS_MODE_VELOCITY` 使用 BMI088 角速度 PI 闭环（抗饱和限幅、零指令清零，手动遥控保持轻阻尼）。
 - **姿态传感器**：板载 `BMI088`（`SPI2`），1 kHz 采样 + EKF 解算，Z 轴航向俯视左转为正（`Drive_Yaw_Sign = +1`）。
 - **双 50 Hz 三线 PWM 舵机**（运行时重设 `ARR = 20000-1` 并启用 `OCxPE` 预装，软限位 `[900, 2100] µs`）：
-  - **前杆开合舵机（`PE9 / TIM1_CH1`）**：抬起开框 `Gate_Open_Us = 2100 µs`，水平闭框 `Gate_Closed_Us = 1513 µs`（CH7 `1017` 实测），缓动限速 `2000 µs/s`，开环到位延时 `120 ms`。
-  - **MaixCAM 单轴俯仰舵机（`PA0 / TIM2_CH1`）**：仅俯仰无偏航（偏航靠履带原地转向），平视 `Pitch_Far_Us = 1300 µs`（实测场中可见边上安全区）、俯视 `Pitch_Near_Us = 900 µs`、抬杆追踪区间 `[1150, 1550] µs`（`Pitch_Mid_Us = 1150 µs`），缓动限速 `1800 µs/s`，开环到位延时 `150 ms`。
+  - **前杆开合舵机（`PE9 / TIM1_CH1`）**：远视态抬起开框 `Gate_Open_Us = 2100 µs`，低头态抬起限高 `Gate_Open_Near_Us = 1928 µs`（实测不撞低头相机），水平闭框 `Gate_Closed_Us = 1513 µs`（CH7 `1017` 实测），缓动限速 `2000 µs/s`，开环到位延时 `120 ms`。
+  - **MaixCAM 单轴俯仰舵机（`PA0 / TIM2_CH1`）**：仅俯仰无偏航（偏航靠履带原地转向），平视 `Pitch_Far_Us = 1310 µs`、俯视 `Pitch_Near_Us = 1000 µs`（串口滑块实测标定）、高位抬杆追踪区间 `[1150, 1550] µs`（`Pitch_Mid_Us = 1150 µs`），缓动限速 `1800 µs/s`，开环到位延时 `150 ms`。
+  - **分态防撞联锁（`Gate_Above_Near_Safe`）**：前杆处于 `> 1928 µs` 高位区（含从 `2100 µs` 回落尚未到位稳住期间）时，俯仰限位在 `[1150, 1550] µs`；前杆回落至 `<= 1928 µs` 且到位稳住后，允许俯仰低至 `1000 µs` 并在 `[1513, 1928] µs` 间自由开合；低头态请求切回远视全抬时，前杆先限位在 `1928 µs`，待俯仰抬至 `>= 1150 µs` 后再续抬至 `2100 µs`。
 
 ### 2.2 DM-MC02 关键引脚与供电联锁
 
@@ -58,6 +59,7 @@
 | 前杆舵机 / 俯仰舵机 | `PE9 (TIM1_CH1)` / `PA0 (TIM2_CH1)` | `50 Hz`，`1 tick = 1 µs`，`PE13` / `PA2` 保留未用；电池故障联动永久锁停 |
 | MaixCAM 双串口通信 | `PA11/PA12 (USB_OTG_HS CDC)` 与 `PA9/PA10 (USART1)` | 独立 `256 B` 无锁环缓冲与解析器；活跃链路静默 `200 ms` 允许自动热切；双路广播 `20 Hz` 遥测 |
 | SBUS 遥控接收机 | `PD2 (UART5_RX)` | `100000 bps / 8E2`（HAL `9B` 偶校验）DMA 接收，超时 `50 ms`；仅 `PRE_MATCH + BENCH 1M` 允许手动接管 |
+| 调试串口（按需临时使用） | `PE2 (USART10_RX)` / `PE3 (USART10_TX)` | 通过 DAPLink 虚拟串口连接 PC，`115200 8N1` + `DMA2_Stream1/Stream2` 已初始化且默认空闲；仅在排障联调时按需临时添加非阻塞调试输出，排障完成后及时清理，不长期留在正式固件中 |
 | 一键启动 / 灯 / 蜂鸣器 | `PA15` / `PA7 (WS2812 SPI6)` / `PB15 (TIM12_CH2)` | 低有效 `25 ms` 消抖；WS2812 回显电量/队色/脱困/故障；就绪短鸣 `100 ms`，拒发车长鸣 `220 ms` |
 | 6S 电池与电轨联锁 | `PC4 (ADC1)`、`PC14/PC13 (DC24)`、`PC15 (DC5)` | 有效 6S 上电前不误锁；运行中连续 10 帧 `< 19.8 V` 或 ADC 超时 `>= 100 ms` 锁死停机并断 `DC24/DC5`/PWM；MaixCAM 由独立 BEC 供电，共地不共正 |
 
@@ -72,7 +74,7 @@
 | **1_Middleware** | `Driver/{ADC,CAN,SPI,UART,USB,WDG}`、`System/Timestamp`、`Algorithm/*` | HAL 外设封装（含 `USART1/UART5` DMA 错误非阻塞 DeInit/Init 恢复与 `FDCAN` Bus-Off 检测）、微秒时间戳、基础数学/滤波库 |
 | **1_Middleware / Protocol** | [rescue_protocol.h/.cpp](../User_File/1_Middleware/Protocol/rescue_protocol.h) | 小端二进制协议 v1 编解码、`CRC16-CCITT` 与流式重同步解析器 `Class_Rescue_Protocol_Parser` |
 | **2_Device** | `Battery/dvc_battery.h`、`IMU/BMI088/{dvc,alg}_bmi088.c`、`Motor/Motor_DJI/dvc_motor_dji.*`、`Servo/dvc_servo.*`、`Remote/dvc_sbus*`、`BSP/{Buzzer,Key,Power,WS2812}` | 6S 电压监测（冷启动不误锁 + 10 帧欠压消抖）、BMI088+EKF、C610+M2006、50 Hz 缓动舵机 `Class_Servo_Controller` / `Class_PWM_Servo`、25 字节 SBUS 解码与 UART5 绑定、板载声光电源驱动 |
-| **3_Robot / Drive** | [straight_drive.h/.cpp](../User_File/3_Robot/Drive/straight_drive.h)、[chassis_drive.h/.cpp](../User_File/3_Robot/Drive/chassis_drive.h) | 单轮 `Class_Wheel_LADRC` 速度环；台架 1 m 定距直行 `Class_Straight_Drive`；差速运动学与 `VELOCITY / DISTANCE / TURN / STOPPING` 四模式控制器 `Class_Chassis_Drive`（含机械堵转检测：输出扭矩 `>= 78%` 上限且轮速 `< 0.35 rad/s` 持续 `>= 600 ms`，手动模式独立爬升率 `120 rpm/s`） |
+| **3_Robot / Drive** | [straight_drive.h/.cpp](../User_File/3_Robot/Drive/straight_drive.h)、[chassis_drive.h/.cpp](../User_File/3_Robot/Drive/chassis_drive.h) | 单轮 `Class_Wheel_LADRC` 速度环；台架 1 m 定距直行 `Class_Straight_Drive`；差速运动学与 `VELOCITY / DISTANCE / TURN / STOPPING` 四模式控制器 `Class_Chassis_Drive`（含机械堵转检测：输出扭矩 `>= 78%` 上限且轮速 `< 0.35 rad/s` 持续 `>= 1200 ms`，手动模式独立爬升率 `120 rpm/s`） |
 | **3_Robot / Mission** | [rescue_mission.h/.cpp](../User_File/3_Robot/Mission/rescue_mission.h)、[remote_drive.h/.cpp](../User_File/3_Robot/Mission/remote_drive.h) | 自主救援任务状态机 `Class_Rescue_Mission`（含红线校验、安全联锁、脱困与超时管理）；SBUS 手动驾驶仲裁器 `Class_Remote_Drive`（`Mission / Disarmed / Awaiting_Neutral / Manual` 四态，线速上限 `0.15 m/s`、角速上限 `0.60 rad/s`） |
 | **4_Task** | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp) | FreeRTOS 三任务编排、双串口无锁环缓冲与热切、舵机与底盘硬件联锁、SBUS 遥控与自动任务仲裁、遥测发布 |
 
@@ -108,7 +110,7 @@
 PRE_MATCH (触屏选队色/出发区/模式；BENCH 1M 支持 SBUS 手动驾驶与舵机端点标定)
    │  [PA15 一键启动 + 硬件就绪 + 队色已选 + 赛前到位远视帧确认]
    ▼
-LAUNCH_CROSS_BUMPS (开杆 2100 us / 平视 1300 us，定距直行 0.55 m 越过 3 根 10 mm 减速带)
+LAUNCH_CROSS_BUMPS (开杆 2100 us / 平视 1310 us，定距直行 0.75 m / 0.20 m/s 越过 3 根 10 mm 减速带；不触发堵转脱困，遇短时视觉闪断或偏航中止按剩余距离自动续跑至多 2 次)
    ▼
 SEARCH_TARGET (开杆/平视原地扫描；远视自动屏蔽红/蓝安全区及紫坡内已送达物块)
    │  [发现合法目标；追丢时优先朝最后误差方向回扫]
@@ -118,40 +120,40 @@ APPROACH_TARGET (水平连续比例居中 ±4° 死区 + ±10° 边调边进；�
    ▼
 INSPECT_CORRAL
    ├─ Sub 0: 开杆补走 0.08 m (0.105 m/s) 将物块彻底吞入围框
-   └─ Sub 1: 停稳放平前杆 (1513 us) + 俯视 (900 us) 连续 3 帧核验 Validate_Corral()
+   └─ Sub 1: 停稳放平前杆 (1513 us) + 俯视 (1000 us) 连续 3 帧核验 Validate_Corral()
         ├─ 含浅蓝/超量/非法混装/超时 ──► BACK_OUT_SEPARATE (开杆停稳 → 倒退 0.18 m + 偏转 0.45 rad → SEARCH_TARGET)
         ▼ 合法锁货（主流程跳过旧版 CLOSE_GATE_VERIFY）
-FIND_HOME (保持闭杆，抬头平视 1300 us 原地搜索本方安全区)
+FIND_HOME (保持闭杆，抬头平视 1310 us 原地搜索本方安全区)
    │  [VIS_FLAG_HOME_VALID]
    ▼
 APPROACH_HOME (平视视觉伺服对准本方目标半区中心；<=190 mm 且 |err|<=10° 触发卸货)
    ▼
-DROP_OPEN_AND_PUSH (保持平视，停稳抬杆到位 → 直线推 0.34 m 越过 20 mm 紫坡)
+DROP_OPEN_AND_PUSH (保持平视，停稳抬杆到位 → 直线推 0.40 m 越过 20 mm 紫坡；不触发堵转脱困，顶停后直接转入卸货倒车收尾)
    ▼
 DROP_BACKOUT_VERIFY
-   ├─ Sub 0..1: 停稳后直线倒车 0.30 m（当前 `Available_Reverse_M()` 旁路走廊裁切，直接按请求距离执行）
+   ├─ Sub 0..1: 停稳后直线倒车 0.35 m（当前 `Available_Reverse_M()` 旁路走廊裁切，直接按请求距离执行）
    ├─ Sub 2:    停稳即计入交付计数、首单单绿解锁 first_green_unlocked = true
    └─ Sub 3:    原地掉头 ~150° (drop_turn_away_rad) 离开安全区 → 返回 SEARCH_TARGET
 
-任意前向运行状态若底盘真实堵转 >=600 ms：
-   ──► ESCAPE_RECOVERY (受控停稳 → 倒退 0.14 m → 交替转 45°；当前未启用连续脱困次数锁停)
+场中寻物/寻区/逼近状态（SEARCH/APPROACH_TARGET、FIND/APPROACH_HOME）若底盘真实堵转 >=1200 ms：
+   ──► ESCAPE_RECOVERY (受控停稳 → 边小幅左右摆头 ±0.45 rad/s 边主方向倒退 0.18 m → 停稳后交替转 45°；当前未启用连续脱困次数锁停)
 ```
 
-> 注：旧状态 `MISSION_CLOSE_GATE_VERIFY` 已退出主流程及闭杆脱困/视觉闪断恢复路径（闭杆脱困与视觉恢复均保持平视 `1300 µs` 直接返回 `MISSION_FIND_HOME`），目前仅保留枚举定义兼容协议。
+> 注：旧状态 `MISSION_CLOSE_GATE_VERIFY` 已退出主流程及闭杆脱困/视觉闪断恢复路径（闭杆脱困与视觉恢复均保持平视 `1310 µs` 直接返回 `MISSION_FIND_HOME`），目前仅保留枚举定义兼容协议。
 
 ### 4.2 已实现的关键安全联锁
 
 1. **视觉新鲜度与重启重同步**：心跳（超时 `1500 ms`）仅维护链路存活，绝不刷新视觉新鲜度；视觉超时 `vision_timeout_ms = 800 ms` 立即停轮并禁止盲关杆，持续断流 `>= 10 s`（`vision_abort_ms`）锁停 `FAULT_STOP`；相机重启导致 `frame_seq` 倒退需按节奏递增 3 帧方重同步。
 2. **`SETTLE_GEN` 排空握手与赛前 RX 栅栏**：2 位非零代号（`1..3`）配合 `maixcam/main.py` 真实 `cam.read()` 排空 `buff_num + 1`（`yolo_dual_buff=true` 时 `+2`）帧，防止视角/舵机切换前的缓存旧帧误授权发车或核验。
-3. **倒车安全走廊统计（`Proven_Rear_Clear_M`，当前旁路裁切）**：`Update()` 仍实时累计视觉新鲜、无堵转、无对手告警且累计偏航 `< ~5.7°` 的直线前进距离（上限 `0.26 m`），但现行 `Available_Reverse_M()` 直接返回 `requested_abs_m` 且 `Is_Reverse_Clearance_Lost()` 恒返回 `false`，以便在无后视传感器时允许完成固定距离倒退（如卸货倒车 `0.30 m`、分离 `0.18 m`、脱困 `0.14 m`）；后续若启用硬走廊门控需恢复两函数实现。
+3. **倒车安全走廊统计（`Proven_Rear_Clear_M`，当前旁路裁切）**：`Update()` 仍实时累计视觉新鲜、无堵转、无对手告警且累计偏航 `< ~5.7°` 的直线前进距离（上限 `0.26 m`），但现行 `Available_Reverse_M()` 直接返回 `requested_abs_m` 且 `Is_Reverse_Clearance_Lost()` 恒返回 `false`，以便在无后视传感器时允许完成固定距离倒退（如卸货倒车 `0.35 m`、分离 `0.18 m`、脱困摆退 `0.18 m`）；后续若启用硬走廊门控需恢复两函数实现。
 4. **倒车停稳硬件边界联锁（`Require_Standstill_Gate`）**：倒车中止或结束后，要求左右 FDCAN 零扭矩帧完成硬件发送（`TXBTO == 1`、`TXBRP == 0`、`TXBCF == 0`）且 `RX FIFO0` 为空后锁存边界，并等待左右电机各自回报新静止样本后才释放转向，超时 `1500 ms` 锁停。
 
 ### 4.3 关键设计取舍（Why）
 
-1. **视觉超时放宽至 `800 ms`，关闭视觉打滑与 10 s 进度锁停**：实车 NPU 帧率波动和低纹理地面易引发旧版 `300 ms` / 视觉打滑误锁停；保留真实电机堵转（`>= 600 ms`）作为脱困触发源。
+1. **视觉超时放宽至 `800 ms`，关闭视觉打滑与 10 s 进度锁停**：实车 NPU 帧率波动和低纹理地面易引发旧版 `300 ms` / 视觉打滑误锁停；仅在场中寻物/寻区/逼近阶段保留真实电机堵转（`>= 1200 ms`）触发摆头倒退脱困，发车越减速带与推坡卸货由各自状态独立收尾。
 2. **动态俯仰追踪 + 吞块补走 `8 cm` + `INSPECT_CORRAL` 直跳 `FIND_HOME`**：单轴相机逼近近处物块时在 `[1150, 1550] µs` 内平滑压低防止丢框，到底边后补走 `8 cm` 确保吞入，放平前杆并低头 3 帧核验合法后直跳 `FIND_HOME`。
 3. **远视直推卸货与倒车掉头**：去掉 `DROP_OPEN_AND_PUSH` / `DROP_BACKOUT_VERIFY` 对低头 `baseline / assoc_ramp / half_ok` 的硬阻塞，消除紫坡遮挡导致的死循环；倒车后原地转身 `150°` 并由远视屏蔽安全区及紫坡内物块，避免回头复抓已送达物块。
-4. **维持平视 `1300 µs` 不盲改**：实车验证场中 `1300 µs` 已能看到场地边缘安全区，优先解决原地转向流畅度与脱困状态流问题（见 [roadmap.md](roadmap.md)）。
+4. **分态抬杆限高与防撞联锁**：实车通过 `USART10` 串口滑块标定确认平视 `1310 µs`、近视 `1000 µs` 与低头态安全抬杆上限 `1928 µs`；远视态继续满幅抬杆 `2100 µs` 保证开阔视野，低头态自动限高 `1928 µs` 避免碰撞，跨区切换由 `Gate_Above_Near_Safe` 自动按序避让。
 
 ---
 
@@ -161,11 +163,11 @@ DROP_BACKOUT_VERIFY
 
 | 类别 | 参数 | 当前值 | 源码位置 |
 | --- | --- | --- | --- |
-| 底盘与堵转 | 轮径 / 里程系数 / 轮距 / 最高转速 / 扭矩上限 | `58.0 mm` / `0.90` / `0.22 m` / `75 rpm` / `0.9 Nm` | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L55-L96) |
-| 舵机端点 | 前杆开/闭；相机平视/俯视/追踪范围 | `2100 / 1513 µs`；`1300 / 900 / [1150, 1550] µs` | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L114-L122) |
+| 底盘与堵转 | 轮径 / 里程系数 / 轮距 / 最高转速 / 扭矩上限 / 堵转时长 | `58.0 mm` / `0.90` / `0.22 m` / `75 rpm` / `1.2 Nm` / `1200 ms` | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L55-L96) |
+| 舵机端点 | 前杆远视开/低头开/闭；相机平视/俯视/追踪范围 | `2100 / 1928 / 1513 µs`；`1310 / 1000 / [1150, 1550] µs` | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L114-L125) |
 | 任务超时 | 赛时 / 视觉新鲜 / 视觉锁停 / 心跳 / 核验超时 | `180 s` / `800 ms` / `10 s` / `1500 ms` / `2500 ms` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L49-L59) |
 | 寻物与转向 | 巡扫角速 / 对准最小·最大角速 / 死区 / 前进锥角 / 丢帧保持 | `0.95 rad/s` / `0.20..0.95 rad/s` / `0.07 rad` / `0.18 rad` / `500 ms` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L65-L71) |
-| 关键距离 | 越减速带 / 吞块补走 / 抓货触发 / 卸货触发 / 推坡 / 倒车 / 掉头 | `0.55 m` / `0.08 m` / `175 mm` / `190 mm` / `0.34 m` / `-0.30 m` / `150°` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L97) |
+| 关键距离 | 越减速带 / 吞块补走 / 抓货触发 / 卸货触发 / 推坡 / 倒车 / 脱困摆退 / 掉头 | `0.75 m` / `0.08 m` / `175 mm` / `190 mm` / `0.40 m` / `-0.35 m` / `-0.18 m` / `150°` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L102) |
 | 视觉配置 | 分辨率 / HFOV / 后端 / 模型 / `dual_buff` / 表面模式 / 近视兜底 | `320×224` / `68°` / `hybrid` / `model_12344.mud` / `true` / `yolo_use_lab_surfaces=false` / `cyan=true, unknown=false` | [maixcam/config.json](../maixcam/config.json) |
 
 > 注：`maixcam/config.json` 中保留的 `far_lane_roi` / `far_lane_min_pixels` 字段当前仅参与配置合法性校验，尚未接入 `vision.py` / `yolo.py` 推理流程。

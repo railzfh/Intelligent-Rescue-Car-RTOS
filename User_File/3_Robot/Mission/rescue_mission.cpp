@@ -439,6 +439,9 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     Reset_Confirm_Streak();
     Visual_Stall_Counter_Ms = 0U;
     Pending_Escape_Reverse_M = 0.0f;
+    Escape_Reversed_M = 0.0f;
+    Launch_Travelled_M = 0.0f;
+    Launch_Retry_Count = 0U;
     Standstill_Abrupt_Stop = false;
     Gate_Close_Settled_Latched = false;
     Gate_Close_Settle_Gen = 0U;
@@ -561,6 +564,17 @@ void Class_Rescue_Mission::Engage_Standstill_Gate(uint32_t now_ms, const Struct_
     }
 }
 
+void Class_Rescue_Mission::Output_Escape_Wiggle_Reverse(uint32_t elapsed_ms,
+                                                        Struct_Mission_Output &out) const
+{
+    const uint32_t half_period = std::max<uint32_t>(100U, Config.escape_wiggle_half_period_ms);
+    const bool flip = ((elapsed_ms / half_period) % 2U) != 0U;
+    const float wiggle_sign = flip ? -Escape_Sign : Escape_Sign;
+    out.drive_action = DRIVE_ACTION_VELOCITY;
+    out.linear_mps = -std::fabs(Config.drop_backout_speed_mps);
+    out.angular_rad_s = wiggle_sign * Config.escape_wiggle_omega_rad_s;
+}
+
 void Class_Rescue_Mission::Start_Escape(const Struct_Mission_Inputs &in, float reverse_abs_m,
                                         Struct_Mission_Output &out)
 {
@@ -588,10 +602,8 @@ void Class_Rescue_Mission::Start_Escape(const Struct_Mission_Inputs &in, float r
     if (Pending_Escape_Reverse_M >= Config.min_proven_reverse_m)
     {
         Sub_Phase = 0U;
-        out.drive_action = DRIVE_ACTION_START_DISTANCE;
-        out.distance_m = -Pending_Escape_Reverse_M;
-        out.speed_mps = Config.drop_backout_speed_mps;
-        out.motion_timeout_ms = 3500U;
+        Escape_Reversed_M = 0.0f;
+        Output_Escape_Wiggle_Reverse(0U, out);
     }
     else
     {
@@ -739,11 +751,12 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         vision_fresh && (opponent_alert_event ||
                          ((Latest_Vision.flags & (VIS_FLAG_OPPONENT_NEAR | VIS_FLAG_OPPONENT_ZONE_NEAR)) != 0U));
 
+    const float fwd_d = std::isfinite(in.forward_delta_m) ? in.forward_delta_m : 0.0f;
+    const float yaw_d = std::isfinite(in.yaw_delta_rad) ? in.yaw_delta_rad : 0.0f;
+
     // Update proven rear swept corridor and cumulative progress watchdog during active competition.
     if (is_competition_active)
     {
-        const float fwd_d = std::isfinite(in.forward_delta_m) ? in.forward_delta_m : 0.0f;
-        const float yaw_d = std::isfinite(in.yaw_delta_rad) ? in.yaw_delta_rad : 0.0f;
 
         if (!vision_fresh || opponent_alert || in.chassis_stalled)
         {
@@ -821,9 +834,9 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             {
                 Clear_Cargo();
                 Gate_Closed_Cmd = false;
+                Camera_Near_Cmd = false;
                 if (State == MISSION_CLOSE_GATE_VERIFY)
                 {
-                    Camera_Near_Cmd = false;
                     Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
                 }
             }
@@ -909,11 +922,11 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
         }
 
-        // Only trigger escape on actual motor stall during forward motion; ignore visual slip and false opponent alerts.
+        // 仅在场中寻物/寻区/逼近阶段触发堵转脱困；发车越减速带与推坡卸货由各自状态处理，
+        // 避免压减速带被退回出发区或推坡顶边沿跳过卸货收尾与首单解锁。
         const bool forward_motion_state =
-            State == MISSION_LAUNCH_CROSS_BUMPS || State == MISSION_SEARCH_TARGET ||
-            State == MISSION_APPROACH_TARGET || State == MISSION_FIND_HOME ||
-            State == MISSION_APPROACH_HOME || State == MISSION_DROP_OPEN_AND_PUSH;
+            State == MISSION_SEARCH_TARGET || State == MISSION_APPROACH_TARGET ||
+            State == MISSION_FIND_HOME || State == MISSION_APPROACH_HOME;
         if (forward_motion_state && in.chassis_stalled)
         {
             const float rev_m = Available_Reverse_M(
@@ -1037,6 +1050,10 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
     case MISSION_LAUNCH_CROSS_BUMPS:
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = false;
+        if (fwd_d > 0.0f)
+        {
+            Launch_Travelled_M += fwd_d;
+        }
         if (in.chassis_motion_done)
         {
             Record_Progress(in.now_ms, true);
@@ -1045,8 +1062,21 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         else if (in.chassis_motion_aborted || (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U))
         {
-            Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            const uint32_t elapsed_ms = static_cast<uint32_t>(in.now_ms - State_Enter_Ms);
+            const float remaining_m = Config.bump_cross_distance_m - Launch_Travelled_M;
+            if (remaining_m > 0.12f && Launch_Retry_Count < Config.launch_bump_max_retries && elapsed_ms < 9000U)
+            {
+                ++Launch_Retry_Count;
+                out.drive_action = DRIVE_ACTION_START_DISTANCE;
+                out.distance_m = remaining_m;
+                out.speed_mps = Config.bump_cross_speed_mps;
+                out.motion_timeout_ms = 10000U - elapsed_ms;
+            }
+            else
+            {
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
         }
         else
         {
@@ -1673,12 +1703,12 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         else
         {
-            if (in.chassis_motion_done || in.chassis_motion_aborted ||
+            if (in.chassis_motion_done || in.chassis_motion_aborted || in.chassis_stalled ||
                 (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U))
             {
                 Enter_State(MISSION_DROP_BACKOUT_VERIFY, in.now_ms);
                 Sub_Phase = 0U;
-                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                out.drive_action = in.chassis_stalled ? DRIVE_ACTION_EMERGENCY_STOP : DRIVE_ACTION_SOFT_STOP;
             }
             else
             {
@@ -1845,10 +1875,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 {
                     Sub_Phase = 0U;
                     State_Enter_Ms = in.now_ms;
-                    out.drive_action = DRIVE_ACTION_START_DISTANCE;
-                    out.distance_m = -rev_m;
-                    out.speed_mps = Config.drop_backout_speed_mps;
-                    out.motion_timeout_ms = 3500U;
+                    Escape_Reversed_M = 0.0f;
+                    Output_Escape_Wiggle_Reverse(0U, out);
                 }
                 else
                 {
@@ -1865,6 +1893,14 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         else if (Sub_Phase == 0U)
         {
             const bool reverse_clearance_lost = Is_Reverse_Clearance_Lost(rear_sensor_clear);
+            if (fwd_d < 0.0f)
+            {
+                Escape_Reversed_M += -fwd_d;
+            }
+            const uint32_t rev_elapsed_ms = static_cast<uint32_t>(in.now_ms - State_Enter_Ms);
+            const bool reverse_done =
+                (Escape_Reversed_M >= Pending_Escape_Reverse_M) ||
+                (rev_elapsed_ms >= Config.escape_reverse_timeout_ms);
             if (opponent_alert || in.chassis_stalled || in.chassis_motion_aborted || reverse_clearance_lost)
             {
                 // Cancel reverse immediately and engage global standstill gate before turning.
@@ -1874,7 +1910,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 Engage_Standstill_Gate(in.now_ms, in);
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
             }
-            else if (in.chassis_motion_done || !in.chassis_active)
+            else if (reverse_done)
             {
                 if (!in.use_motor_feedback_seq && !in.chassis_active && in.wheels_still)
                 {
@@ -1901,7 +1937,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
             else
             {
-                out.drive_action = DRIVE_ACTION_KEEP;
+                Output_Escape_Wiggle_Reverse(rev_elapsed_ms, out);
             }
         }
         else if (Sub_Phase == 1U)
@@ -1992,7 +2028,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         break;
     }
 
-    if (out.drive_action == DRIVE_ACTION_START_DISTANCE && out.distance_m < 0.0f)
+    if ((out.drive_action == DRIVE_ACTION_START_DISTANCE && out.distance_m < 0.0f) ||
+        (out.drive_action == DRIVE_ACTION_VELOCITY && out.linear_mps < 0.0f))
     {
         Reverse_Motion_In_Flight = true;
     }

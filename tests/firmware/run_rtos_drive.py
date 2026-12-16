@@ -477,7 +477,7 @@ void Drive_Until_Pre_Stall(uint32_t &tm, uint16_t &fseq) {
     // Advance blocked reverse with healthy CAN feedback until 1 tick before Chassis_Drive latches stall,
     // keeping CAN feedback fresh so the subsequent no-CAN window stays within M2006_Feedback_Timeout_Ms.
     M2006[0].omega = M2006[1].omega = 0.0f;
-    for (int k = 0; k < 900 && !Chassis_Drive.Is_Stalled(); ++k) {
+    for (int k = 0; k < 1800 && !Chassis_Drive.Is_Stalled(); ++k) {
         ++tm;
         if ((k % 100) == 0) { Feed_Vision(fseq++, VIS_FLAG_REAR_CLEAR); }
         Step(tm, false);
@@ -516,24 +516,49 @@ int main(int argc, char **argv) {
         assert(Gate_Servo.Get_Target_Us() == 1513U && Pitch_Servo.Get_Target_Us() == 1150U);
         for (unsigned i = 0; i < 450U; ++i) { Step(++t, false); }
         assert(Gate_Servo.Get_Current_Us() == 1513U && Gate_Servo.Is_Settled());
-        assert(Pitch_Servo.Get_Target_Us() == 900U);
+        assert(Pitch_Servo.Get_Target_Us() == 1000U);
         for (unsigned i = 0; i < 300U; ++i) { Step(++t, false); }
-        assert(Pitch_Servo.Get_Current_Us() == 900U && Pitch_Servo.Is_Settled());
+        assert(Pitch_Servo.Get_Current_Us() == 1000U && Pitch_Servo.Is_Settled());
 
-        // Raising gate from 900 us pitch must lift pitch >= 1150 us first before switching gate target to 2100 us.
+        // Raising gate while pitch stays at 1000 us (NEAR) caps gate at Gate_Open_Near_Us (1928 us) with zero pitch bobble.
         sbus_input.left_switch = 1000U;
+        Step(++t, false);
+        assert(Remote_Drive.Is_Manual());
+        Stopped();
+        assert(Gate_Servo.Get_Target_Us() == 1928U && Pitch_Servo.Get_Target_Us() == 1000U);
+        for (unsigned i = 0; i < 360U; ++i) { Step(++t, false); }
+        assert(Gate_Servo.Get_Current_Us() == 1928U && Gate_Servo.Is_Settled());
+        assert(Pitch_Servo.Get_Current_Us() == 1000U && Pitch_Servo.Is_Settled());
+
+        // Switching pitch from 1000 us to 1150 us with gate open holds gate at 1928 us until pitch >= 1150 us, then lifts to 2100 us.
         sbus_input.right_switch = 1000U;
         Step(++t, false);
         assert(Remote_Drive.Is_Manual());
         Stopped();
-        assert(Gate_Servo.Get_Target_Us() == 1513U && Pitch_Servo.Get_Target_Us() == 1150U);
+        assert(Gate_Servo.Get_Target_Us() == 1928U && Pitch_Servo.Get_Target_Us() == 1150U);
         for (unsigned i = 0; i < 200U && Gate_Servo.Get_Target_Us() != 2100U; ++i) { Step(++t, false); }
         assert(Pitch_Servo.Get_Current_Us() >= 1150U);
         assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1150U);
+        for (unsigned i = 0; i < 250U; ++i) { Step(++t, false); }
+        assert(Gate_Servo.Get_Current_Us() == 2100U && Gate_Servo.Is_Settled());
+
+        // Switching back to NEAR (1000 us) while gate is at 2100 us must drop and settle gate at 1928 us before pitch dips < 1150 us.
+        sbus_input.right_switch = 200U;
+        Step(++t, false);
+        assert(Gate_Servo.Get_Target_Us() == 1928U && Pitch_Servo.Get_Target_Us() == 1150U);
+        for (unsigned i = 0; i < 250U; ++i) { Step(++t, false); }
+        assert(Gate_Servo.Get_Current_Us() == 1928U && Gate_Servo.Is_Settled());
+        assert(Pitch_Servo.Get_Target_Us() == 1000U);
+        for (unsigned i = 0; i < 250U; ++i) { Step(++t, false); }
+        assert(Pitch_Servo.Get_Current_Us() == 1000U && Pitch_Servo.Is_Settled());
+
+        // Lift pitch to FAR (1310 us) and settle gate back to 2100 us before forward stick test.
         sbus_input.right_switch = 1800U;
+        for (unsigned i = 0; i < 350U; ++i) { Step(++t, false); }
+        assert(Gate_Servo.Get_Current_Us() == 2100U && Pitch_Servo.Get_Current_Us() == 1310U);
         sbus_input.left_stick_y = 1800U;
         Step(++t, false);
-        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1300U);
+        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1310U);
         // Full-stick first tick produces the torque from the 120 rpm/s ramp.
         assert(M2006[0].torque < -0.0015f && M2006[1].torque > 0.0015f);
 
@@ -547,14 +572,14 @@ int main(int argc, char **argv) {
         assert(M2006[0].torque > 0 && M2006[1].torque > 0);
         for (unsigned i = 0; i < 450U; ++i) { Step(++t, false); }
         assert(Gate_Servo.Get_Current_Us() == 1513U && Gate_Servo.Is_Settled());
-        assert(Pitch_Servo.Get_Target_Us() == 900U);
+        assert(Pitch_Servo.Get_Target_Us() == 1000U);
 
         sbus_input.left_switch = 1800U;
         Step(++t, false);
         assert(!Remote_Drive.Is_Manual() && Chassis_Drive.Get_Mode() == CHASSIS_MODE_STOPPING);
-        assert(Pitch_Servo.Get_Target_Us() == 1300U);
+        assert(Pitch_Servo.Get_Target_Us() == 1310U);
         for (unsigned i = 0; i < 600U; ++i) { Step(++t, false); }
-        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1300U);
+        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1310U);
         Stopped();
 
         sbus_input.left_stick_x = 1000U;
@@ -770,19 +795,24 @@ int main(int argc, char **argv) {
         }
         Stopped();
 
-        // New post-epoch frame restores VISION_FRESH cleanly.
+        // New post-epoch frame restores VISION_FRESH cleanly and resumes LAUNCH_CROSS_BUMPS.
         Feed_Vision(fseq++);
         Step(t += 5U, false);
         assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) != 0U);
+        assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
 
         // RX becomes transiently unhealthy mid-run -> motion MUST inhibit immediately (even while latest frame is < 50 ms old)!
         huart1.rx_healthy = false;
         Step(t += 5U, false);
         assert((Telemetry_Snapshot.fault_flags & FAULT_FLAG_UART_RX) != 0U);
         assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) == 0U);
-        // Even after restoring rx_healthy=true with NO new frame, VISION_FRESH MUST stay 0 and motion stopped!
+        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_STOPPING || Chassis_Drive.Get_Mode() == CHASSIS_MODE_IDLE);
+        // Even after restoring rx_healthy=true with NO new frame, VISION_FRESH MUST stay 0 and motion settle to stopped!
         huart1.rx_healthy = true;
-        Step(t += 5U, false);
+        for (int k = 0; k < 100 && Chassis_Drive.Is_Active(); ++k) {
+            Step(++t, false);
+        }
         assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) == 0U);
         Stopped();
 
@@ -1602,7 +1632,7 @@ int main(int argc, char **argv) {
         assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
         assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
 
-        // Recover UART + deliver fresh NEAR frames -> gate closes flat, camera lowers to 900 us, and confirms cargo!
+        // Recover UART + deliver fresh NEAR frames -> gate closes flat, camera lowers to 1000 us, and confirms cargo!
         huart1.rx_healthy = true;
         for (int k = 0; k < 1500 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
             ++tm;
@@ -1976,10 +2006,36 @@ int main(int argc, char **argv) {
         Step(ft += 10U, true); Step(ft += 30U, true);
         assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
 
-        // Frozen wheels trigger motor stall detection and transition into MISSION_ESCAPE_RECOVERY.
-        bool saw_escape = false;
+        // 1. Frozen wheels during LAUNCH_CROSS_BUMPS MUST NOT trigger premature ESCAPE_RECOVERY in start zone.
         const uint32_t launch_ms = ft;
-        for (uint32_t t = launch_ms + 1U; t <= launch_ms + 2500U; ++t) {
+        for (uint32_t t = launch_ms + 1U; t <= launch_ms + 1600U; ++t) {
+            if ((t % 50U) == 0U) {
+                Feed_Vision(fseq++);
+            }
+            Step(t, false);
+            assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+            ft = t;
+        }
+
+        // 2. Integrate wheels cleanly out of start zone into MISSION_SEARCH_TARGET, then freeze wheels:
+        //    stall detection (>= 1200 ms) must trigger MISSION_ESCAPE_RECOVERY with wiggle-reverse.
+        for (uint32_t step = 0U; step < 9000U && Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS; ++step) {
+            ++ft;
+            if ((ft % 50U) == 0U) {
+                Feed_Vision(fseq++);
+            }
+            Step(ft, false);
+            for (int i = 0; i < 2; ++i) {
+                M2006[i].angle += M2006[i].omega * 0.001f;
+                M2006[i].omega += 40.0f * M2006[i].torque * 0.001f;
+            }
+        }
+        assert(Rescue_Mission.Get_State() == MISSION_SEARCH_TARGET);
+
+        M2006[0].omega = M2006[1].omega = 0.0f;
+        bool saw_escape = false;
+        const uint32_t search_stall_start = ft;
+        for (uint32_t t = search_stall_start + 1U; t <= search_stall_start + 3000U; ++t) {
             if ((t % 50U) == 0U) {
                 Feed_Vision(fseq++);
             }

@@ -12,9 +12,9 @@
 | --- | --- | --- | --- |
 | 6S 电池监测与欠压联锁 | 通过 | 已上板验证 | 连续 10 帧 `< 19.8 V` 锁死断电轨 |
 | FreeRTOS 三任务 + 双 M2006 LADRC + BMI088 | 通过 | 已上板验证 | `1 m` 定距直行已标定（轮径 `58 mm`、系数 `0.90`） |
-| 双舵机 50 Hz 端点与 SBUS 手动调试 | 通过 | 已上板验证 | 前杆 `1513/2100 µs`、俯仰 `900/1150/1300 µs` |
+| 双舵机 50 Hz 端点与 SBUS 手动调试 | 通过 | 已上板验证 | 前杆 `1513 / 1928(低头开) / 2100(远视开) µs`、俯仰 `1000 / 1150 / 1310 µs`（串口滑块实测） |
 | MaixCAM 触屏选边 + 双串口（USB/UART1） | 通过 | 已上板验证 | 6 类 YOLO `model_12344.mud`、`dual_buff=true` |
-| 远视追踪、补走吞块与抓绿块入框 | 通过 | 已上板验证 | 场中 `1300 µs` 可见边上安全区 |
+| 远视追踪、补走吞块与抓绿块入框 | 通过 | 已上板验证 | 场中 `1310 µs` 远视可见边上安全区，`1000 µs` 近视框内覆盖完整 |
 | 抓绿后找区 → 推坡卸货 → 倒车掉头 `150°` 闭环 | 通过（`5cfbb0d`） | **调试中（未稳定闭环）** | 见下方 P0 已知问题 |
 | 橘色伤员 / 黑色核心 / 多块混运 / 对手避让 | 部分宿主覆盖 | 未实车验证 | 排在 Phase 3–4 |
 
@@ -24,9 +24,9 @@
 
 | 优先级 | 问题 / 待定项 | 现象与代码位置 | 计划方向 |
 | --- | --- | --- | --- |
-| **P0** | 原地搜索与微调角速度偏慢，履带易卡住（**原地旋转已落地实测，完整闭环待测**） | 已在 [chassis_drive.cpp](../User_File/3_Robot/Drive/chassis_drive.cpp#L273-L318) 将自动速度模式升级为 BMI088 角速度 PI 闭环，并将底盘最高转速与任务行进/转向速度整体提速 1.5 倍（`75 rpm`，`search_omega = 0.95 rad/s`、`align_min_omega = 0.20 rad/s`、`align_max_omega = 0.95 rad/s`） | 独立 8 s 原地旋转测试固件已实车落地验证通过（`±0.95 rad/s` 旋转顺畅、略微偏移属履带滑移正常范围）；烧录正式完整固件后继续实测比赛整趟闭环 |
+| **P0** | 出发区越减速带易误判堵转/闪断原地转圈，推坡顶边沿易误入脱困（**越减速带已实车验证通过，推坡/脱困待整轮闭环验证**） | 已在 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp) 与 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp) 将 `LAUNCH_CROSS_BUMPS` 与 `DROP_OPEN_AND_PUSH` 移出堵转脱困触发、越障距离放宽至 `0.75 m / 0.20 m/s` 并支持打断后按剩余距离续跑、推坡/倒车放宽至 `0.40 m / -0.35 m` 且顶停直入卸货倒车收尾、场中堵转时长放宽至 `1200 ms`、推力上限提至 `1.2 Nm`，并将 `ESCAPE_RECOVERY` 倒退升级为主方向 `-0.135 m/s` 叠加 `±0.45 rad/s` 左右摆退 `0.18 m` | 实车已完成出发区连过减速带及双舵机分态抬杆验证，后续上场跑完整推 `20 mm` 紫坡收尾与场中摆头倒退脱困闭环 |
 | **P0** | 闭杆脱困/视觉恢复误跳回旧态 `CLOSE_GATE_VERIFY`（**代码已修，待实车验证**） | 已在 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L854-L860) 与 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L1938-L1944) 将闭杆分支改为保持平视直接返回 `MISSION_FIND_HOME` | 实车验证带货堵转脱困后能继续平视寻区 |
-| **P1** | 找安全区定位策略待定 | `start_zone (Z1~Z4)` 当前仅保存回显，未参与航向先验；实车已确认场中 `1300 µs` 可见安全区 | 二选一实测敲定：① 纯视觉高速原地搜区（零摆放约束）；② 约定 `Z1/Z2` 朝南、`Z3/Z4` 朝北纵深发车，用 BMI088 锁死南北主轴先验 + 视觉接管（禁止使用“看到对方区硬加 180°”的侧偏误算） |
+| **P1** | 找安全区定位策略待定 | `start_zone (Z1~Z4)` 当前仅保存回显，未参与航向先验；实车已确认场中平视（`1310 µs`）可见安全区 | 二选一实测敲定：① 纯视觉高速原地搜区（零摆放约束）；② 约定 `Z1/Z2` 朝南、`Z3/Z4` 朝北纵深发车，用 BMI088 锁死南北主轴先验 + 视觉接管（禁止使用“看到对方区硬加 180°”的侧偏误算） |
 | **P2** | 卸货后实测入区确认与老协议字段收敛 | `DROP_OPEN_AND_PUSH` / `DROP_BACKOUT_VERIFY` 已简化为远视直推与倒车即计分，协议与 `vision.py` 中仍保留 `DROP_BASELINE_READY` / `GATE_OPEN_SETTLED_ACK` 等旧字段 | Phase 2 根据实车推坡表现，评估是否需要轻量入区复核，并收敛协议冗余位 |
 | **P2** | 前向对手避让、后向走廊门控与脱困锁停均处于旁路/待恢复状态 | 当前 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L504-L570) 中 `Available_Reverse_M()` 旁路了 `Proven_Rear_Clear_M`、`Is_Reverse_Clearance_Lost()` 恒假、`Start_Escape()` 未启用 `max_consecutive_escapes` 锁停，`Validate_Corral()` 仅检 `corral_cyan_cnt` 不校验 `VIS_FLAG_CORRAL_SAFE`，`opponent_alert` 仅在 `ESCAPE_RECOVERY` Sub 0 中止倒车与停稳选急停；`far_lane_roi` 未接入推理 | Phase 4 结合实车场地表现，评估并补齐对方安全区/对手车前向避让，以及是否恢复连续脱困上限或后向安全走廊约束 |
 
@@ -38,9 +38,9 @@
 
 - **目标**：打通完整单趟及连续多趟绿色物资自动转运。
 - **关键任务**：
-  1. 上板实测 BMI088 角速度 PI 闭环、1.5 倍提速（`75 rpm` / `0.95 rad/s`）与闭杆脱困直回 `FIND_HOME` 表现；
-  2. 实车验证 `5cfbb0d` 的“远视屏蔽安全区内物块 + 卸货倒车后原地掉头 `150°`”；
-  3. 调稳 `drop_push_distance_m (0.34 m)` 与 `drop_backout_distance_m (-0.30 m)`，确认能把绿块完整推过 `20 mm` 紫坡并干净脱离。
+  1. 上板实测出发区 `0.75 m / 0.20 m/s / 1.2 Nm` 越减速带、BMI088 角速度 PI 闭环、`1200 ms` 场中摆头倒退脱困与闭杆脱困直回 `FIND_HOME` 表现；
+  2. 实车验证“远视屏蔽安全区内物块 + 卸货倒车后原地掉头 `150°`”；
+  3. 调稳 `drop_push_distance_m (0.40 m)` 与 `drop_backout_distance_m (-0.35 m)`，确认能把绿块完整推过 `20 mm` 紫坡并干净脱离（含顶边沿直接收尾）。
 - **验收标准**：实车在 `LOAD:1` 下连续 3 次完成“发车越减速带 → 抓单绿 → 找本方安全区 → 推入物资半区 → 倒车掉头 → 搜索下一块”，无原地卡死、无回头抓已送达物块。
 
 ### Phase 2：找区效率与卸货稳定性提升
