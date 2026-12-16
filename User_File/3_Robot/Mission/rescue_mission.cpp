@@ -727,9 +727,9 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 {
                     Clear_Cargo();
                     Gate_Closed_Cmd = false;
+                    Camera_Near_Cmd = false;
                     if (State == MISSION_CLOSE_GATE_VERIFY)
                     {
-                        Camera_Near_Cmd = false;
                         Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
                     }
                 }

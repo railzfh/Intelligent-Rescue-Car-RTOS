@@ -2,7 +2,7 @@
 
 本指南面向实车装调与比赛现场操作，覆盖接线安全红线、首次上电自检、舵机与底盘参数标定、视觉几何/阈值调整，以及灯光/遥测故障码速查。
 
-> 固件源码中的当前标定常量位于 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L51-L125) 与 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L47-L98)；视觉端参数位于 [maixcam/config.json](../maixcam/config.json)。
+> 固件源码中的当前标定常量位于 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L51-L128) 与 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L47-L102)；视觉端参数位于 [maixcam/config.json](../maixcam/config.json)。
 
 ---
 
@@ -63,7 +63,7 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 
 1. 在 MaixCAM 触屏点击 `MODE` 切换至 `BENCH 1M`（`RESCUE_MODE_BENCH_STRAIGHT`），**不要按 `PA15`**。
 2. 点击 `GATE` 与 `PITCH` 按钮，分别切换前杆的 `OPEN / CLOSED` 与俯仰舵机的 `FAR / NEAR` 端点，观察舵机转向、行程与排针 5 V 压降。
-3. 装上连杆后检查两端不会顶死。用 CH7、CH8 调到目标位置，确认行程后将读数填入 [舵机标定参数](../User_File/4_Task/tsk_config_and_callback.cpp#L102-L122)（自动任务、MaixCAM 台架切换与遥控共用端点）。程序将 `200–1800` 线性映射到 `900–2100 µs`，并四舍五入到整数微秒；两路软件脉宽限位为 `[900, 2100] µs`。
+3. 装上连杆后检查两端不会顶死。用 CH7、CH8 调到目标位置，确认行程后将读数填入 [舵机标定参数](../User_File/4_Task/tsk_config_and_callback.cpp#L102-L128)（自动任务、MaixCAM 台架切换与遥控共用端点）。程序将 `200–1800` 线性映射到 `900–2100 µs`，并四舍五入到整数微秒；两路软件脉宽限位为 `[900, 2100] µs`。
 
 | 舵机位置 | 实测标定方式 | 目标脉宽 |
 |---|---:|---:|

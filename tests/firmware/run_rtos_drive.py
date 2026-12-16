@@ -2016,13 +2016,14 @@ int main(int argc, char **argv) {
             assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
             ft = t;
         }
+        assert(Chassis_Drive.Is_Stalled());
 
-        // 2. Integrate wheels cleanly out of start zone into MISSION_SEARCH_TARGET, then freeze wheels:
-        //    stall detection (>= 1200 ms) must trigger MISSION_ESCAPE_RECOVERY with wiggle-reverse.
+        // 2. Integrate wheels cleanly out of start zone into MISSION_SEARCH_TARGET:
+        //    latched bump stall MUST be cleared and MUST NOT trigger spurious ESCAPE_RECOVERY while wheels spin freely.
         for (uint32_t step = 0U; step < 9000U && Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS; ++step) {
             ++ft;
             if ((ft % 50U) == 0U) {
-                Feed_Vision(fseq++);
+                Feed_Vision(fseq++, 0U);
             }
             Step(ft, false);
             for (int i = 0; i < 2; ++i) {
@@ -2031,16 +2032,32 @@ int main(int argc, char **argv) {
             }
         }
         assert(Rescue_Mission.Get_State() == MISSION_SEARCH_TARGET);
+        assert(!Chassis_Drive.Is_Stalled());
+        for (uint32_t step = 0U; step < 400U; ++step) {
+            ++ft;
+            if ((ft % 50U) == 0U) {
+                Feed_Vision(fseq++, 0U);
+            }
+            Step(ft, false);
+            assert(Rescue_Mission.Get_State() == MISSION_SEARCH_TARGET);
+            assert(!Chassis_Drive.Is_Stalled());
+            for (int i = 0; i < 2; ++i) {
+                M2006[i].angle += M2006[i].omega * 0.001f;
+                M2006[i].omega += 40.0f * M2006[i].torque * 0.001f;
+            }
+        }
 
+        // 3. Freeze wheels inside MISSION_SEARCH_TARGET: stall detection must wait >= 1200 ms before ESCAPE_RECOVERY.
         M2006[0].omega = M2006[1].omega = 0.0f;
         bool saw_escape = false;
         const uint32_t search_stall_start = ft;
         for (uint32_t t = search_stall_start + 1U; t <= search_stall_start + 3000U; ++t) {
             if ((t % 50U) == 0U) {
-                Feed_Vision(fseq++);
+                Feed_Vision(fseq++, 0U);
             }
             Step(t, false);
             if (Rescue_Mission.Get_State() == MISSION_ESCAPE_RECOVERY) {
+                assert((t - search_stall_start) >= 1200U);
                 saw_escape = true;
                 ft = t;
                 break;

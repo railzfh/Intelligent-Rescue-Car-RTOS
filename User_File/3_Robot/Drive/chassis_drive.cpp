@@ -44,6 +44,7 @@ void Class_Chassis_Drive::Prepare_Active_Mode(const std::array<float, 2> &measur
         }
         Forward_Profile_Rad_S = 0.5f * (Wheel_Target_Rad_S[0] + Wheel_Target_Rad_S[1]);
         Yaw_Rate_Int_Omega = 0.0f;
+        Clear_Stall();
     }
     Motion_Done = false;
     Motion_Aborted = false;
@@ -209,6 +210,7 @@ bool Class_Chassis_Drive::Start_Turn(float delta_yaw_rad, float max_omega_rad_s,
 
 void Class_Chassis_Drive::Request_Stop(uint32_t now_ms)
 {
+    Clear_Stall();
     if (Mode == CHASSIS_MODE_IDLE)
     {
         return;
