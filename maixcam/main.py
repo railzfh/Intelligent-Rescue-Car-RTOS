@@ -275,12 +275,16 @@ def _apply_debug_command(
         return light_mode
 
     if action == "set_zone":
-        try:
-            zone = int(cmd.payload.get("zone", 0))
-        except (TypeError, ValueError):
-            zone = 0
-        if zone not in (1, 2, 3, 4):
-            cmd.resolve(400, {"ok": False, "error": f"zone must be 1..4, got {zone}"})
+        raw_zone = cmd.payload.get("zone", None)
+        if isinstance(raw_zone, (bool, float)) or raw_zone is None:
+            zone = -1
+        else:
+            try:
+                zone = int(raw_zone)
+            except (TypeError, ValueError):
+                zone = -1
+        if zone not in (0, 1, 2, 3, 4):
+            cmd.resolve(400, {"ok": False, "error": f"zone must be 0..4, got {raw_zone!r}"})
             return light_mode
         ui.config.start_zone = zone
         ui.config_dirty = True

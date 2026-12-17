@@ -726,6 +726,33 @@ print("GUI_SMOKE_OK")
                     fill_light=dummy_light,
                     auto_light_desired=False,
                 )
+            cmd_z0 = PendingCommand(kind="control", payload={"action": "set_zone", "zone": 0})
+            maix_main._apply_debug_command(
+                cmd_z0,
+                ui=ui,
+                telemetry=Telemetry(),
+                cfg=cfg,
+                cfg_file=cfg_path,
+                light_mode="auto",
+                fill_light=dummy_light,
+                auto_light_desired=False,
+            )
+            self.assertEqual(cmd_z0.status_code, 200)
+            self.assertEqual(ui.config.start_zone, 0)
+            for bad_z in (True, 1.5, 5, -1, None):
+                cmd_zb = PendingCommand(kind="control", payload={"action": "set_zone", "zone": bad_z})
+                maix_main._apply_debug_command(
+                    cmd_zb,
+                    ui=ui,
+                    telemetry=Telemetry(),
+                    cfg=cfg,
+                    cfg_file=cfg_path,
+                    light_mode="auto",
+                    fill_light=dummy_light,
+                    auto_light_desired=False,
+                )
+                self.assertEqual(cmd_zb.status_code, 400)
+
             self.assertEqual(cmd_err.status_code, 500)
             self.assertEqual(cfg.opponent_near_y, before_fail_opp)
 

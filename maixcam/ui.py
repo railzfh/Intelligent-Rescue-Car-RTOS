@@ -134,7 +134,8 @@ class TouchUIController:
                 self.config_dirty = True
                 return btn.button_id
             if btn.button_id.startswith("zone_"):
-                self.config.start_zone = int(btn.button_id[-1])
+                clicked = int(btn.button_id[-1])
+                self.config.start_zone = 0 if self.config.start_zone == clicked else clicked
                 self.config_dirty = True
                 return btn.button_id
             if btn.button_id == "mode_toggle":

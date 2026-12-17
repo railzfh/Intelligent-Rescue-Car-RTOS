@@ -53,7 +53,7 @@ def _validate_lab_band(name: str, band: Any) -> None:
 class RescueVisionConfig:
     frame_width: int = 320
     frame_height: int = 240
-    camera_hfov_deg: float = 68.0
+    camera_hfov_deg: float = 57.0
 
     serial_mode: str = "auto"  # "auto" (prefer USB CDC, fallback UART1), "usb", or "uart"
     usb_serial_device: str = ""  # Optional explicit path (e.g. "/dev/ttyACM0"); empty auto-scans /dev/ttyACM*
