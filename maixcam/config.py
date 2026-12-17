@@ -1,7 +1,7 @@
 """Calibration and runtime configuration for MaixCAM touchscreen vision."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 import json
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -49,6 +49,13 @@ class RescueVisionConfig:
     min_zone_pixels: int = 1600
     min_ramp_pixels: int = 350
     min_opponent_pixels: int = 2200
+
+    # A grabbable block lying on a red/blue safe zone (safe1/safe2) is not judged in FAR view:
+    # it is not drawn, not chosen as the target, not measured and not reported over UART.
+    # NEAR view keeps them, because corral counting and the drop baseline verify the blocks that
+    # do end up on the mat.
+    ignore_targets_in_zones: bool = True
+    zone_exclusion_strict: bool = True  # True: block centre inside the mat; False: any overlap
 
     # Pinhole ground-distance calibration: dist_mm = far_dist_k / max(8, bottom_y - far_horizon_y).
     # At bottom_y=240, dy=200 -> 150 mm, comfortably reaching target_capture_dist_mm=210 and home_drop_dist_mm=230.
@@ -136,6 +143,10 @@ class RescueVisionConfig:
     def validate(self, target_capture_dist_mm: int = 210, home_drop_dist_mm: int = 230) -> None:
         if self.frame_width <= 0 or self.frame_height <= 0:
             raise ValueError("frame dimensions must be positive")
+        # camera_hfov_deg is the only pixel->angle scale; 0 makes every target look dead-centered
+        # (the car drives straight at it without turning), so reject nonsensical values up front.
+        if not 0.0 < float(self.camera_hfov_deg) < 170.0:
+            raise ValueError(f"camera_hfov_deg must be in (0, 170) degrees, got {self.camera_hfov_deg}")
         if self.far_horizon_y < 0 or self.far_horizon_y >= self.frame_height - 16:
             raise ValueError("far_horizon_y must leave at least 16 vertical pixels below horizon")
         if self.far_dist_k <= 0.0:
@@ -178,6 +189,25 @@ class RescueVisionConfig:
             raise ValueError("yolo_ambiguous_score_margin must be non-negative")
         if self.yolo_min_box_pixels <= 0 or self.yolo_max_box_pixels < self.yolo_min_box_pixels:
             raise ValueError("yolo box pixel bounds must satisfy 0 < min <= max")
+        # "lab" callers index lab_thresholds directly (vision.py), so a missing class would only
+        # surface as a KeyError mid-match; check the structure here instead.
+        missing = [lbl for lbl in ("green", "black", "orange", "cyan", "red_zone", "blue_zone",
+                                   "purple_ramp", "opponent") if lbl not in self.lab_thresholds]
+        if missing:
+            raise ValueError(f"lab_thresholds is missing required classes: {missing}")
+        for name, band in [("arena_floor_lab", self.arena_floor_lab)] + sorted(self.lab_thresholds.items()):
+            if len(band) != 6:
+                raise ValueError(
+                    f"{name} must be [L_min, L_max, A_min, A_max, B_min, B_max], got {list(band)!r}"
+                )
+            for value in band:
+                # A 6-character string satisfies the length check but would only break later in
+                # the LAB extraction path, so reject non-numbers here.
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"{name} must contain only numbers, got {value!r}")
+            for lo, hi in ((band[0], band[1]), (band[2], band[3]), (band[4], band[5])):
+                if lo > hi:
+                    raise ValueError(f"{name} has reversed min/max bounds: {list(band)!r}")
 
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")
@@ -187,8 +217,16 @@ class RescueVisionConfig:
         if not path.exists():
             return cls()
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"{path} must contain a JSON object at the top level")
         cfg = cls()
+        # Whitelist real dataclass fields: a misspelt key used to be dropped silently (so a
+        # renamed/tuned threshold looked like it "did nothing"), and hasattr() would also let a
+        # key named after a method overwrite it on the instance.
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(raw) - known)
+        if unknown:
+            raise ValueError(f"unknown config keys in {path}: {unknown}")
         for key, value in raw.items():
-            if hasattr(cfg, key):
-                setattr(cfg, key, value)
+            setattr(cfg, key, value)
         return cfg

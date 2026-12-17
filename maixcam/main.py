@@ -53,7 +53,12 @@ from .protocol import (
 )
 from .serial_link import DualSerialTransport, open_serial_link
 from .ui import TouchUIController, render_touch_overlay
-from .vision import RescueVisionProcessor, SpatialMotionEstimator, extract_blobs_from_maix_image
+from .vision import (
+    RescueVisionProcessor,
+    SpatialMotionEstimator,
+    exclude_blocks_on_safe_zones,
+    extract_blobs_from_maix_image,
+)
 from .yolo import HybridVisionExtractor, build_hybrid_extractor
 
 
@@ -370,6 +375,14 @@ def run_maixcam(config_path: Path | None = None) -> None:
         if not frame_ready:
             # Cold-start priming frame under YOLO dual_buff=True; wait for aligned frame.
             continue
+
+        # FAR view: a block lying on a red/blue safe zone (safe1/safe2) is already on a mat, so it
+        # must not be judged. Dropping it here removes it from the overlay, from target selection,
+        # from the distance report and from the UART frame in one place. NEAR view keeps every
+        # block on purpose: corral cargo counts and the drop baseline verify the blocks that end up
+        # on the mat, so filtering there would make a good delivery look like a failed one.
+        if cfg.ignore_targets_in_zones and not camera_near:
+            blobs = exclude_blocks_on_safe_zones(blobs, cfg)
 
         loop_dt = max(1e-3, now_s - last_loop_s)
         last_loop_s = now_s
