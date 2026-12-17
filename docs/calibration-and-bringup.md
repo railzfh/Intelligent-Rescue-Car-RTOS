@@ -99,7 +99,7 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
    - 左右轮 `b0` 模型增益（默认均为 `40.0f`）可在 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L84-L97) 分别微调。
 3. **赛场关键距离参数**（位于 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L102)）：
    - `bump_cross_distance_m`（`0.75 m`、`0.20 m/s`）：越过出发区前 3 根 `300×60×10 mm` 减速带距离（含履带打滑裕量，且打断后自动按剩余距离续跑）。
-   - `target_capture_dist_mm`（`175 mm`）、`capture_creep_distance_m`（`0.08 m`）与 `home_drop_dist_mm`（`190 mm`）：进入抓货补蹭/安全区推货的触发距离（须大于 `config.json` 中 `min_reachable_far_distance_mm()`，否则 `cfg.validate()` 会拒绝启动）。
+   - `target_capture_bottom_y`（`211 px`）、`capture_creep_distance_m`（`0.08 m`）与 `home_drop_bottom_y`（`198 px`）：进入抓货补蹭/安全区推货的触发底边像素线（`320×224` 下须位于 `1..frame_height`，否则 `cfg.validate()` 会拒绝启动；已移除旧版 `far_dist_k` / `far_horizon_y`）。
    - `drop_push_distance_m`（`0.40 m`）、`drop_backout_distance_m`（`-0.35 m`）与 `drop_turn_away_rad`（`~150°`）：越过 `20 mm` 紫色三角斜坡推距、卸货后倒车脱离距离与转身脱离角。
 
 ---
@@ -114,14 +114,14 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
    - 从场地中央正对本方安全区观察：若“物资半区”在中间 `20 mm` 黑色分隔条**左侧**、“伤员半区”在**右侧**，则保持 `material_half_on_left_red = true` / `material_half_on_left_blue = true`；若镜像相反则改为 `false`。
 3. **核对近视 ROI 像素框（低头 NEAR 档）**：
    - 切至 `BENCH 1M` 并点击 `PITCH` 低头，通过屏幕叠画的 ROI 框肉眼对齐：
-     - `near_corral_roi`（默认 `[88, 128, 144, 96]`）：覆盖前推板 + 左挡杆 + 前杆合围后的围框内腔。
+     - `near_corral_roi`（实机 `config.json` 为 `[30, 108, 236, 116]`）：覆盖前推板 + 左挡杆 + 前杆合围后的围框内腔。
      - `near_sweep_roi`（默认 `[232, 118, 64, 106]`）：覆盖前杆放下时的扫掠路径，确保有异物/浅蓝块时禁止关杆。
-     - `near_drop_roi`（默认 `[40, 20, 240, 108]`）与 `near_ramp_band_y`（默认 `[95, 145]`）：覆盖车前紫坡内沿及卸货确认视野。
+     - `near_drop_roi`（实机 `config.json` 为 `[24, 0, 256, 66]`）与 `near_ramp_band_y`（默认 `[95, 145]`）：覆盖前横杆外侧杆前浅蓝检测及紫坡前缘视野。
 4. **现场光照 LAB 阈值快速校准**：
    - `hybrid` 模式下重点核对 `red_zone`、`blue_zone`、`purple_ramp`、`cyan` 与 `arena_floor_lab`；若开启 6 类 YOLO（`yolo_use_lab_surfaces: false`），也需确保 `black`（用于 20 mm 黑色中线回退定位）与 `purple_ramp`（用于前缘紫坡条提取）在现场光下有效。
    - 若现场反光导致近视 LAB 未知障碍误报偏多，可通过触屏切至 `VIS:YOLO` 临时关闭近视 LAB 兜底；若模型表现异常，一键切至 `VIS:LAB` 回退纯 LAB。
 5. **发车前最终检查（切回 `MATCH` 模式）**：
-   - 触屏选中本轮抽签队色（`RED` / `BLUE`）与出发区（`Z1`~`Z4`）。
+   - 触屏选中本轮抽签队色（`RED` / `BLUE`）与出发区（`Z1`~`Z4`），并按纵深出区摆正车头（`Z1/Z2` 朝场地俯视图下方/南、`Z3/Z4` 朝俯视图上方/北，允许约 `±10°` 摆放误差），供 `BMI088` 在发车瞬间锁存己方安全区垂直入坡航向用于逼近对正；若 `Z` 未选或反摆 `180°`，对正偏置会自动退回 `0` 保持纯视觉逼近。
    - 首轮求稳建议保持 `LOAD:1`（`max_materials_per_trip = 1`），首单与混运稳定后再开 `2` 或 `3`。
    - 确认 DM-MC02 板载 WS2812 **常亮**（非闪烁）本方队色，HUD 无故障码且显示 `SETUP`。
    - 裁判发令后，**仅按一次 `PA15 USER KEY`** 启动比赛，随后切勿再触碰车体或屏幕。

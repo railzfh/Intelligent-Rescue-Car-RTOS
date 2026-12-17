@@ -460,11 +460,6 @@ class RescueVisionProcessor:
         hfov_rad = math.radians(self.cfg.camera_hfov_deg)
         return int(round(norm * 0.5 * hfov_rad * 1000.0))
 
-    def estimate_far_distance_mm(self, bottom_y: int) -> int:
-        dy = max(8, bottom_y - self.cfg.far_horizon_y)
-        dist = int(round(self.cfg.far_dist_k / dy))
-        return max(80, min(3000, dist))
-
     def _is_valid_target_block(self, blob: Blob) -> bool:
         return blob.label in ("green", "black", "orange") and _is_verified_object_blob(
             blob, self.cfg.min_block_pixels, self.cfg
@@ -519,12 +514,13 @@ class RescueVisionProcessor:
                 if abs(b.cx - hz.cx) < 42 and abs(b.cy - hz.cy) < 36:
                     hazard_penalty = 1
                     break
-            dist_mm = self.estimate_far_distance_mm(b.y2)
+            y_dist_px = max(0, int(self.cfg.frame_height) - int(b.y2))
+            x_off_px = abs(b.cx - 0.5 * self.cfg.frame_width)
             candidates.append(
                 (
                     -priority[b.label],
                     hazard_penalty,
-                    dist_mm + 0.4 * abs(self.bearing_mrad(b.cx)),
+                    y_dist_px + 0.5 * x_off_px,
                     b,
                 )
             )
@@ -774,7 +770,7 @@ class RescueVisionProcessor:
             ]
         assoc_ramp = assoc_ramps[0] if len(assoc_ramps) == 1 else None
         ramp_y = assoc_ramp.y2 if assoc_ramp is not None else home.y2
-        home_dist_mm = self.estimate_far_distance_mm(ramp_y)
+        home_bottom_y = max(0, min(int(self.cfg.frame_height), int(ramp_y)))
 
         center_x = 0.5 * self.cfg.frame_width
         half_corral = float(self.cfg.corral_align_half_w_px)
@@ -784,7 +780,7 @@ class RescueVisionProcessor:
             and (center_x + half_corral) <= half_x2
         )
 
-        return home, assoc_ramp, half_matches, opp_near, home_err_mrad, home_dist_mm
+        return home, assoc_ramp, half_matches, opp_near, home_err_mrad, home_bottom_y
 
     def _is_drop_path_hazards_clear(
         self,
@@ -793,18 +789,29 @@ class RescueVisionProcessor:
         hazards: List[Blob],
         unknowns: List[Blob],
     ) -> bool:
-        if home is None or assoc_ramp is None:
-            return False
+        # 冲坡前低头复核仅检查框前 near_drop_roi 及可见时的安全区/紫坡/衔接走廊无危险块，
+        # 不因低头视角过近导致 home 或 assoc_ramp 出画/漏检而误将 VIS_FLAG_DROP_PATH_CLEAR 置 0。
         corral_roi = self.cfg.near_corral_roi
         drop_roi = self.cfg.near_drop_roi
-        top_y = min(home.y, corral_roi[1])
-        bot_y = max(home.y2, corral_roi[1] + corral_roi[3])
+        top_y = min(drop_roi[1], corral_roi[1])
+        bot_y = max(drop_roi[1] + drop_roi[3], corral_roi[1] + corral_roi[3])
+        if home is not None:
+            top_y = min(top_y, home.y)
+            bot_y = max(bot_y, home.y2)
         corridor_roi = [corral_roi[0], top_y, corral_roi[2], max(1, bot_y - top_y)]
-        ramp_inner_y = min(home.y2, assoc_ramp.y)
-        ramp_bot_y = assoc_ramp.y2
-        for bad in hazards + unknowns:
-            in_home = _rects_intersect(bad.x, bad.y, bad.w, bad.h, home.x, home.y, home.w, home.h)
-            on_ramp = bad.y < ramp_bot_y and bad.y2 > ramp_inner_y
+        ramp_inner_y = (
+            min(home.y2, assoc_ramp.y)
+            if (home is not None and assoc_ramp is not None)
+            else (assoc_ramp.y if assoc_ramp is not None else 0)
+        )
+        ramp_bot_y = assoc_ramp.y2 if assoc_ramp is not None else 0
+        include_unknowns = self.cfg.vision_backend == "lab" or (
+            self.cfg.vision_backend == "hybrid" and self.cfg.hybrid_lab_unknown_backup
+        )
+        check_blobs = (hazards + unknowns) if include_unknowns else hazards
+        for bad in check_blobs:
+            in_home = home is not None and _rects_intersect(bad.x, bad.y, bad.w, bad.h, home.x, home.y, home.w, home.h)
+            on_ramp = assoc_ramp is not None and bad.y < ramp_bot_y and bad.y2 > ramp_inner_y
             if in_home or on_ramp or _blob_in_roi(bad, drop_roi) or _blob_in_roi(bad, corridor_roi):
                 return False
         return True
@@ -1027,7 +1034,7 @@ class RescueVisionProcessor:
 
         state = VisionState(frame_seq=self._frame_seq, camera_view=view, confidence=0)
 
-        home, assoc_ramp, half_match, opp_zone_near, home_err, home_dist = self._evaluate_home_zone(
+        home, assoc_ramp, half_match, opp_zone_near, home_err, home_bottom_y = self._evaluate_home_zone(
             zones, ramps, team, carrying_casualty, aligned_img
         )
         if opp_zone_near:
@@ -1035,7 +1042,7 @@ class RescueVisionProcessor:
         if home is not None:
             flags |= VIS_FLAG_HOME_VALID
             state.home_err_x_mrad = home_err
-            state.home_dist_mm = home_dist
+            state.home_bottom_y = home_bottom_y
             if half_match:
                 flags |= VIS_FLAG_HOME_HALF_MATCH
             if not home.from_yolo and home.divider_x is not None and assoc_ramp is not None:
@@ -1077,7 +1084,7 @@ class RescueVisionProcessor:
                 flags |= VIS_FLAG_TARGET_VALID
                 state.target_type = _label_to_target_type(best.label)
                 state.target_err_x_mrad = self.bearing_mrad(best.cx)
-                state.target_dist_mm = self.estimate_far_distance_mm(best.y2)
+                state.target_bottom_y = max(0, min(int(self.cfg.frame_height), int(best.y2)))
                 state.confidence = (
                     max(1, min(100, int(round(best.score * 100.0))))
                     if best.score is not None

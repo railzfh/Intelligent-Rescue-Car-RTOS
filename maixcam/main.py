@@ -447,8 +447,8 @@ def run_maixcam(config_path: Path | None = None) -> None:
                 print(
                     f"[vis] {extractor.status_tag} {fps_ema:.1f}fps {serial.link_tag} | "
                     f"view={vname} tgt={tname} err={vision_state.target_err_x_mrad}mrad "
-                    f"dist={vision_state.target_dist_mm}mm conf={vision_state.confidence} | "
-                    f"home={vision_state.home_err_x_mrad}mrad/{vision_state.home_dist_mm}mm | "
+                    f"y2={vision_state.target_bottom_y} conf={vision_state.confidence} | "
+                    f"home={vision_state.home_err_x_mrad}mrad/y2={vision_state.home_bottom_y} | "
                     f"corral G{vision_state.corral_green_cnt} B{vision_state.corral_black_cnt} "
                     f"O{vision_state.corral_orange_cnt} C{vision_state.corral_cyan_cnt} "
                     f"U{vision_state.corral_unknown_cnt} | flags=0x{vision_state.flags:04x} | "

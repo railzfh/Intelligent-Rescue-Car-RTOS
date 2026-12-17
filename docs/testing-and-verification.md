@@ -45,8 +45,8 @@ python -m unittest discover -s tests -v
 ### 3.1 Python 驱动的集成测试运行器
 
 ```powershell
-# 1. FreeRTOS 控制任务集成测试（22 个子场景：按键消抖、冷启动舵机、CAN Bus-Off、
-#    倒车停稳 TXBTO+FIFO 边界、UART/USB 双通道隔离与切换、溢出与竞态栅栏等）
+# 1. FreeRTOS 控制任务集成测试（23 个子场景：按键消抖、冷启动舵机、CAN Bus-Off、
+#    倒车停稳 TXBTO+FIFO 边界、UART/USB 双通道隔离与切换、溢出与竞态栅栏、BMI088 跑道对正等）
 python tests/firmware/run_rtos_drive.py
 
 # 2. drv_uart 真实源码测试（HT 保护、HAL DMA ERROR DeInit/Init 恢复、卡死锁存与 TX 门控）

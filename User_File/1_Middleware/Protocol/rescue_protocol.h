@@ -6,7 +6,7 @@
 
 static constexpr uint8_t RESCUE_PROTO_SOF0 = 0xAAU;
 static constexpr uint8_t RESCUE_PROTO_SOF1 = 0x55U;
-static constexpr uint8_t RESCUE_PROTO_VERSION = 0x01U;
+static constexpr uint8_t RESCUE_PROTO_VERSION = 0x02U;
 static constexpr uint8_t RESCUE_PROTO_HEADER_LEN = 6U;
 static constexpr uint8_t RESCUE_PROTO_CRC_LEN = 2U;
 static constexpr uint8_t RESCUE_PROTO_MAX_PAYLOAD = 64U;
@@ -145,9 +145,9 @@ struct Struct_Vision_State
     uint8_t target_type = TARGET_NONE;
     uint16_t flags = 0U;
     int16_t target_err_x_mrad = 0;
-    uint16_t target_dist_mm = 0U;
+    uint16_t target_bottom_y = 0U; // Selected target box bottom edge y2 in pixels (0 = none, larger = closer)
     int16_t home_err_x_mrad = 0;
-    uint16_t home_dist_mm = 0U;
+    uint16_t home_bottom_y = 0U; // Own safe-zone/ramp bottom edge y2 in pixels (0 = none, larger = closer)
     uint8_t corral_green_cnt = 0U;
     uint8_t corral_black_cnt = 0U;
     uint8_t corral_orange_cnt = 0U;
