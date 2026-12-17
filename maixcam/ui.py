@@ -208,6 +208,7 @@ def render_touch_overlay(
     c_green = image.Color.from_rgb(40, 175, 85)
     c_dim = image.Color.from_rgb(65, 72, 86)
     c_amber = image.Color.from_rgb(220, 155, 25)
+    c_yellow = image.Color.from_rgb(255, 240, 40)
     c_cyan = image.Color.from_rgb(0, 220, 235)
     c_purple = image.Color.from_rgb(185, 75, 230)
     c_orange = image.Color.from_rgb(245, 130, 35)
@@ -238,15 +239,18 @@ def render_touch_overlay(
                 "red_zone": c_red,
                 "blue_zone": c_blue,
                 "purple_ramp": c_purple,
+                "blackbar": c_yellow,
             }
             for b in blobs:
+                if camera_near and b.label == "blackbar":
+                    continue
                 col = color_map.get(b.label, c_amber)
                 bx = int(b.x * sx)
                 by = int(b.y * sy)
                 bw = max(1, int(b.w * sx))
                 bh = max(1, int(b.h * sy))
                 img.draw_rect(bx, by, bw, bh, color=col, thickness=2 if b.label in ("cyan", "unknown") else 1)
-                tag = b.label[:4]
+                tag = "bar" if b.label == "blackbar" else b.label[:4]
                 if getattr(b, "score", None) is not None:
                     tag = f"{tag}:{b.score:.2f}"
                 img.draw_string(bx + 2, max(40, by + 2), tag, color=col, scale=0.8)

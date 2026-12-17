@@ -25,6 +25,7 @@ from maixcam.protocol import (
     RescueProtocolParser,
     TARGET_GREEN_MATERIAL,
     TEAM_RED,
+    TEL_FLAG_CAMERA_NEAR,
     TEL_FLAG_CAMERA_SETTLED,
     TEL_FLAG_CONFIG_LOCKED,
     TEL_FLAG_GATE_SETTLED,
@@ -44,16 +45,19 @@ from maixcam.protocol import (
     decode_vision_state,
     encode_telemetry,
 )
-from maixcam.ui import TouchUIController
-from maixcam.vision import RescueVisionProcessor
+from maixcam.ui import TouchUIController, render_touch_overlay
+from maixcam.vision import Blob, RescueVisionProcessor
 from maixcam.yolo import (
     HybridVisionExtractor,
     MaixYoloAdapter,
     YoloDetection,
     build_hybrid_extractor,
     detections_to_blobs,
+    min_yolo_detect_conf,
     normalize_yolo_label,
+    refine_yolo_zone_with_lab,
     resolve_cross_class_conflicts,
+    threshold_for_label,
 )
 from test_maixcam_protocol_and_vision import _FakeMaixImage, _FakeMaixBinaryImage
 
@@ -842,7 +846,7 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertTrue(bool(st_cas.flags & VIS_FLAG_HOME_VALID))
         self.assertFalse(bool(st_cas.flags & VIS_FLAG_HOME_HALF_MATCH))
 
-    def test_repo_maixcam_config_json_valid_for_6cls_model(self) -> None:
+    def test_repo_maixcam_config_json_valid_for_7cls_model(self) -> None:
         cfg_path = REPO_ROOT / "maixcam" / "config.json"
         self.assertTrue(cfg_path.exists())
         cfg = RescueVisionConfig.load(cfg_path)
@@ -851,7 +855,11 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(cfg.serial_mode, "auto")
         self.assertEqual(cfg.vision_backend, "hybrid")
         self.assertEqual(cfg.yolo_arch, "yolo11")
-        self.assertEqual(cfg.yolo_model_path, "/root/models/model_12344.mud")
+        self.assertEqual(cfg.yolo_model_path, "/root/models/model_13000.mud")
+        self.assertAlmostEqual(cfg.yolo_blackbar_conf_th, 0.35)
+        self.assertEqual(cfg.yolo_label_map.get("blackbar"), "blackbar")
+        self.assertEqual(cfg.near_drop_roi, [24, 0, 256, 66])
+        self.assertEqual(cfg.near_corral_roi, [30, 108, 236, 116])
         self.assertTrue(cfg.yolo_dual_buff)
         self.assertFalse(cfg.yolo_use_lab_surfaces)
 
@@ -870,6 +878,181 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         bad_cfg = RescueVisionConfig(frame_width=320, frame_height=224, serial_mode="invalid")
         with self.assertRaises(ValueError):
             bad_cfg.validate()
+
+    def test_seven_class_blackbar_divider_conflicts_and_ui(self) -> None:
+        """7-class v4 blackbar maps cleanly, skips block conflicts, drives divider_x with LAB fallback, and hides in NEAR."""
+        cfg = RescueVisionConfig(
+            frame_width=320,
+            frame_height=224,
+            vision_backend="hybrid",
+            yolo_use_lab_surfaces=False,
+            hybrid_lab_unknown_backup=False,
+        )
+        for alias in ("blackbar", "Black_Bar", "black-bar", "divider"):
+            self.assertEqual(normalize_yolo_label(alias, cfg), "blackbar")
+        self.assertEqual(normalize_yolo_label("mystery_obj", cfg), "unknown")
+
+        self.assertAlmostEqual(threshold_for_label("blackbar", cfg), 0.35)
+        cfg_low_bb = RescueVisionConfig(
+            yolo_conf_th=0.5,
+            yolo_hazard_conf_th=0.4,
+            yolo_opponent_conf_th=0.45,
+            yolo_surface_conf_th=0.42,
+            yolo_blackbar_conf_th=0.18,
+        )
+        self.assertAlmostEqual(min_yolo_detect_conf(cfg_low_bb), 0.18)
+        for bad_th in (0.0, -0.1, 1.05, True, float("nan")):
+            with self.assertRaises(ValueError):
+                RescueVisionConfig(yolo_blackbar_conf_th=bad_th).validate()  # type: ignore[arg-type]
+
+        # blackbar below threshold is dropped; overlapping blackbar NEVER suppresses a block or emits unknown.
+        resolved = resolve_cross_class_conflicts(
+            [
+                YoloDetection(100, 40, 20, 20, "black", 0.72),
+                YoloDetection(100, 40, 20, 20, "blackbar", 0.88),
+                YoloDetection(140, 40, 10, 40, "blackbar", 0.34),
+            ],
+            cfg,
+        )
+        self.assertEqual(sorted(d.label for d in resolved), ["black", "blackbar"])
+
+        floor = (85, 0, 0)
+        red_lab = (45, 55, 20)
+        purple_lab = (45, 40, -35)
+        black_lab = (10, 0, 0)
+        img = _FakeMaixBinaryImage(320, 224, floor)
+        # Zone x=80..280 (w=200), y=20..120 (h=100); LAB divider sits at x=204, front purple ramp at y=110..120.
+        img.fill_rect(80, 20, 200, 10, purple_lab)
+        img.fill_rect(80, 110, 200, 10, purple_lab)
+        img.fill_rect(80, 20, 10, 100, purple_lab)
+        img.fill_rect(270, 20, 10, 100, purple_lab)
+        img.fill_rect(90, 30, 108, 80, red_lab)
+        img.fill_rect(198, 30, 12, 80, black_lab)
+        img.fill_rect(210, 30, 60, 80, red_lab)
+
+        labels_7 = ["green", "black", "orange", "cyan", "red_zone", "blue_zone", "blackbar"]
+        zone_det = _FakeRawYoloObj(80, 20, 200, 100, 4, 0.95)
+        # Candidates: outside (0.99), low containment 6/10 (0.98), valid exact 7/10 at x=120 (0.60), winner at cx=162 (0.85).
+        img_match = img
+        img_clamp = _FakeMaixBinaryImage(320, 224, floor)
+        img_fallback = _FakeMaixBinaryImage(320, 224, floor)
+        img_fallback.fill_rect(90, 30, 108, 80, red_lab)
+        img_fallback.fill_rect(198, 30, 12, 80, black_lab)
+        img_fallback.fill_rect(210, 30, 60, 80, red_lab)
+        fake_det = _FakeMaixYoloDetector(
+            labels=labels_7,
+            per_image_outputs={
+                id(img_match): [
+                    zone_det,
+                    _FakeRawYoloObj(10, 30, 10, 50, 6, 0.99),   # outside zone
+                    _FakeRawYoloObj(76, 30, 10, 50, 6, 0.98),   # containment 4/10 < 0.7 (also center outside)
+                    _FakeRawYoloObj(150, 0, 10, 50, 6, 0.97),   # center (155,25) inside, containment 30/50 = 0.6 < 0.7
+                    _FakeRawYoloObj(120, 5, 10, 50, 6, 0.60),   # center (125,30) inside, containment 35/50 = 0.7 exact
+                    _FakeRawYoloObj(156, 32, 12, 68, 6, 0.85),  # center (162,66) inside, containment 1.0 -> winner
+                    _FakeRawYoloObj(154, 48, 16, 16, 1, 0.75),  # black block touching divider
+                ],
+                id(img_clamp): [
+                    zone_det,
+                    _FakeRawYoloObj(80, 30, 4, 60, 6, 0.80),    # cx=82 -> clamped to 80 + 0.08*200 = 96
+                ],
+                id(img_fallback): [
+                    zone_det,
+                    _FakeRawYoloObj(156, 32, 12, 68, 6, 0.20),  # below threshold -> LAB fallback
+                ],
+            },
+        )
+        ext = HybridVisionExtractor(cfg, detector=MaixYoloAdapter("stub.mud", detector=fake_det))
+
+        blobs, _, ready = ext.extract(img_match, scan_unknown_near=False)
+        self.assertTrue(ready)
+        rz = next(b for b in blobs if b.label == "red_zone")
+        self.assertAlmostEqual(rz.divider_x, 162.0)
+        self.assertTrue(any(b.label == "purple_ramp" for b in blobs))
+        self.assertTrue(any(b.label == "black" for b in blobs))
+        self.assertTrue(any(b.label == "blackbar" for b in blobs))
+        self.assertFalse(any(b.label == "unknown" for b in blobs))
+
+        blobs_clamp, _, _ = ext.extract(img_clamp, scan_unknown_near=False)
+        self.assertAlmostEqual(next(b for b in blobs_clamp if b.label == "red_zone").divider_x, 96.0)
+
+        blobs_fb, _, _ = ext.extract(img_fallback, scan_unknown_near=False)
+        rz_fb = next(b for b in blobs_fb if b.label == "red_zone")
+        self.assertIsNotNone(rz_fb.divider_x)
+        self.assertAlmostEqual(rz_fb.divider_x, 204.0, delta=1.5)
+
+        # extract_front_ramp=False with matched blackbar skips LAB blob scanning completely;
+        # also verify exact 7/10 containment acceptance, 6/10 rejection, and right-edge 92% clamp.
+        with patch("maixcam.yolo._find_blobs_fast", side_effect=AssertionError("LAB should be skipped")):
+            z_in = Blob("red_zone", 80, 20, 200, 100, 20000, 1.0, from_yolo=True, score=0.95)
+            bb = Blob("blackbar", 156, 32, 12, 68, 816, 1.0, from_yolo=True, score=0.85)
+            z_out, ramp_out = refine_yolo_zone_with_lab(img_match, z_in, cfg, extract_front_ramp=False, blackbars=[bb])
+            self.assertAlmostEqual(z_out.divider_x, 162.0)
+            self.assertIsNone(ramp_out)
+
+            bb_60 = Blob("blackbar", 150, 0, 10, 50, 500, 1.0, from_yolo=True, score=0.99)   # 30/50 = 0.6 < 0.7
+            bb_70 = Blob("blackbar", 120, 5, 10, 50, 500, 1.0, from_yolo=True, score=0.60)   # 35/50 = 0.7 exact
+            z_70, _ = refine_yolo_zone_with_lab(img_match, z_in, cfg, extract_front_ramp=False, blackbars=[bb_60, bb_70])
+            self.assertAlmostEqual(z_70.divider_x, 125.0)
+
+            bb_right = Blob("blackbar", 276, 30, 4, 60, 240, 1.0, from_yolo=True, score=0.80)  # cx=278 -> 80+0.92*200=264
+            z_r, _ = refine_yolo_zone_with_lab(img_match, z_in, cfg, extract_front_ramp=False, blackbars=[bb_right])
+            self.assertAlmostEqual(z_r.divider_x, 264.0)
+
+        # yolo_use_lab_surfaces=True drops stray blackbar detections alongside YOLO surfaces.
+        cfg_lab_surf = RescueVisionConfig(
+            frame_width=320, frame_height=224, vision_backend="hybrid", yolo_use_lab_surfaces=True
+        )
+        ext_lab = HybridVisionExtractor(cfg_lab_surf, detector=MaixYoloAdapter("stub.mud", detector=fake_det))
+        blobs_lab, _, _ = ext_lab.extract(img_match, scan_unknown_near=False)
+        self.assertFalse(any(b.label == "blackbar" for b in blobs_lab))
+
+        # RescueVisionProcessor ignores blackbar in both FAR and NEAR (even inside corral/drop ROIs).
+        near_bb_corral = Blob("blackbar", 130, 140, 12, 50, 600, 1.0, from_yolo=True, score=0.9)
+        near_bb_drop = Blob("blackbar", 130, 20, 12, 40, 480, 1.0, from_yolo=True, score=0.9)
+        proc = RescueVisionProcessor(cfg)
+        for cam_near in (False, True):
+            st = proc.process(
+                [near_bb_corral, near_bb_drop],
+                camera_near_cmd=cam_near,
+                camera_settled=True,
+                team=TEAM_RED,
+                first_green_unlocked=False,
+            )
+            self.assertEqual((st.corral_green_cnt, st.corral_black_cnt, st.corral_orange_cnt), (0, 0, 0))
+            self.assertEqual((st.corral_cyan_cnt, st.corral_unknown_cnt), (0, 0))
+            self.assertEqual(st.target_type, 0)
+            self.assertFalse(bool(st.flags & (VIS_FLAG_TARGET_VALID | VIS_FLAG_HOME_VALID)))
+            if cam_near:
+                self.assertTrue(bool(st.flags & VIS_FLAG_CORRAL_SAFE))
+                self.assertTrue(bool(st.flags & VIS_FLAG_DROP_PATH_CLEAR))
+
+        # UI overlay draws blackbar as yellow "bar:..." in FAR (distinct from "blac:...") and hides it in NEAR.
+        ui_ctrl = TouchUIController(width=320, height=224)
+        sample_blobs = [
+            Blob("black", 40, 40, 20, 20, 400, 1.0, from_yolo=True, score=0.90),
+            Blob("blackbar", 156, 32, 12, 68, 816, 1.0, from_yolo=True, score=0.80),
+        ]
+        fake_maix_ui = SimpleNamespace(
+            image=SimpleNamespace(Color=SimpleNamespace(from_rgb=lambda r, g, b: (r, g, b)))
+        )
+
+        def _render_strings(near: bool) -> list[tuple[str, tuple[int, int, int]]]:
+            drawn: list[tuple[str, tuple[int, int, int]]] = []
+            canvas = SimpleNamespace(
+                draw_rect=lambda *_a, **_k: None,
+                draw_line=lambda *_a, **_k: None,
+                draw_string=lambda _x, _y, text, color=(0, 0, 0), **_k: drawn.append((text, color)),
+            )
+            tel = Telemetry(status_flags=TEL_FLAG_CAMERA_NEAR if near else 0)
+            with patch.dict(sys.modules, {"maix": fake_maix_ui}):
+                render_touch_overlay(canvas, ui_ctrl, tel, blobs=sample_blobs, cfg=cfg)
+            return drawn
+
+        far_texts = _render_strings(near=False)
+        self.assertIn(("bar:0.80", (255, 240, 40)), far_texts)
+        self.assertTrue(any(t == "blac:0.90" for t, _ in far_texts))
+        near_texts = _render_strings(near=True)
+        self.assertFalse(any(t.startswith("bar:") for t, _ in near_texts))
 
     def test_dual_serial_transport_auto_usb_uart_and_reconnect(self) -> None:
         """Auto mode prefers USB CDC, falls back to UART1, and reconnects on /dev/ttyACM* drop."""

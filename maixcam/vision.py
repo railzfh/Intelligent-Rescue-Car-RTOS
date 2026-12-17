@@ -59,7 +59,7 @@ class DropBaseline:
 
 @dataclass(frozen=True)
 class Blob:
-    label: str  # green, black, orange, cyan, unknown, red_zone, blue_zone, purple_ramp, opponent
+    label: str  # green, black, orange, cyan, unknown, red_zone, blue_zone, purple_ramp, blackbar, opponent
     x: int
     y: int
     w: int
