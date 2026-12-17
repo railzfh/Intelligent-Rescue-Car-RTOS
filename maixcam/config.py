@@ -142,6 +142,7 @@ class RescueVisionConfig:
     yolo_hazard_conf_th: float = 0.25
     yolo_opponent_conf_th: float = 0.40
     yolo_surface_conf_th: float = 0.40
+    yolo_blackbar_conf_th: float = 0.35
     yolo_iou_th: float = 0.45
     yolo_cross_class_iou_th: float = 0.50
     yolo_ambiguous_score_margin: float = 0.10
@@ -174,6 +175,9 @@ class RescueVisionConfig:
             "blue_zone": "blue_zone",
             "purple_ramp": "purple_ramp",
             "ramp": "purple_ramp",
+            "blackbar": "blackbar",
+            "black_bar": "blackbar",
+            "divider": "blackbar",
         }
     )
 
@@ -255,6 +259,7 @@ class RescueVisionConfig:
             ("yolo_hazard_conf_th", self.yolo_hazard_conf_th),
             ("yolo_opponent_conf_th", self.yolo_opponent_conf_th),
             ("yolo_surface_conf_th", self.yolo_surface_conf_th),
+            ("yolo_blackbar_conf_th", self.yolo_blackbar_conf_th),
             ("yolo_iou_th", self.yolo_iou_th),
             ("yolo_cross_class_iou_th", self.yolo_cross_class_iou_th),
         ):

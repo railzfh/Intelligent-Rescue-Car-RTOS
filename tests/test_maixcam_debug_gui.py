@@ -466,6 +466,7 @@ snap = {{
         "blobs": [
             {{"index": 0, "label": "green", "x": 120, "y": 140, "w": 30, "h": 28, "cx": 135.0, "y2": 168, "from_yolo": True, "score": 0.92, "bearing_mrad": 92, "in_corral": True, "in_sweep": False}},
             {{"index": 1, "label": "red_zone", "x": 40, "y": 20, "w": 220, "h": 70, "cx": 150.0, "y2": 90, "from_yolo": True, "score": 0.96, "divider_x": 152.0, "bearing_mrad": 37}},
+            {{"index": 2, "label": "blackbar", "x": 146, "y": 24, "w": 12, "h": 62, "cx": 152.0, "y2": 86, "from_yolo": True, "score": 0.82, "bearing_mrad": 30}},
         ],
     }},
 }}
@@ -473,7 +474,7 @@ assert not hasattr(win, "spn_horizon")
 assert not hasattr(win, "spn_dist_k")
 assert win.tbl_blobs.columnCount() == 8
 win.apply_snapshot(snap)
-assert win.tbl_blobs.rowCount() == 2
+assert win.tbl_blobs.rowCount() == 3
 assert win.grp_prematch.isEnabled()
 assert win.grp_bench.isEnabled()
 saved = win.save_current_snapshot(silent=True)
@@ -481,7 +482,7 @@ assert saved is not None
 assert (saved / "raw.jpg").exists() and (saved / "overlay.png").exists() and (saved / "meta.json").exists()
 assert (saved / "overlay.png").read_bytes().startswith(b"\\x89PNG")
 loaded = load_snapshot_bundle(saved)
-assert len(loaded["meta"]["blobs"]) == 2
+assert len(loaded["meta"]["blobs"]) == 3
 
 snap_far = dict(snap)
 snap_far["meta"] = dict(snap["meta"], telemetry=dict(snap["meta"]["telemetry"], camera_near=False))
@@ -648,6 +649,9 @@ print("GUI_SMOKE_OK")
                 {"yolo_conf_th": True},
                 {"yolo_conf_th": "0.5"},
                 {"yolo_conf_th": float("nan")},
+                {"yolo_blackbar_conf_th": 0.0},
+                {"yolo_blackbar_conf_th": 1.1},
+                {"yolo_blackbar_conf_th": True},
             ]
             for bad in bad_payloads:
                 with self.subTest(bad=bad):
@@ -666,6 +670,10 @@ print("GUI_SMOKE_OK")
             reloaded.validate()
             self.assertEqual(reloaded.lab_thresholds["cyan"], new_cyan)
             self.assertEqual(reloaded.lab_thresholds["purple_ramp"], orig_purple)
+
+            applied_bb = apply_config_updates(cfg, {"yolo_blackbar_conf_th": 0.32}, save_path=cfg_path)
+            self.assertAlmostEqual(applied_bb["yolo_blackbar_conf_th"], 0.32)
+            self.assertAlmostEqual(RescueVisionConfig.load(cfg_path).yolo_blackbar_conf_th, 0.32)
 
             # Failed atomic save leaves live config, existing file, and directory clean (no temp file).
             before_fail_bytes = cfg_path.read_bytes()

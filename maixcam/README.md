@@ -29,20 +29,20 @@
 
 | 模式 | 职责分工 | 适用场景 |
 | --- | --- | --- |
-| `hybrid`（默认推荐） | **YOLO NPU** 检绿/黑/橘/浅蓝块、红/蓝安全区（6 类模型）与对手车；**轻量 LAB** 在安全区内精修 20 mm 黑色分隔条与前缘紫坡条，并在低头近视 ROI 内保留 **LAB 浅蓝危险块兜底**（`hybrid_lab_unknown_backup` 默认 `false` 可按需开启） | 陌生赛场光照、黑块阴影干扰、同色物块贴合计数 |
+| `hybrid`（默认推荐） | **YOLO NPU** 检绿/黑/橘/浅蓝块（`v4` 7 类模型中 `cyan` 覆盖天蓝与靛蓝两种块）、红/蓝安全区、`blackbar` 20 mm 中线分隔条与对手车；**轻量 LAB** 在 `blackbar` 漏检或切回旧 6 类模型时回退精修 20 mm 黑色分隔条，提取前缘紫坡条，并在低头近视 ROI 内保留 **LAB 浅蓝危险块兜底**（`hybrid_lab_unknown_backup` 默认 `false` 可按需开启） | 陌生赛场光照、黑块阴影干扰、同色物块贴合计数 |
 | `yolo` | YOLO 主检 + LAB 红/蓝区与紫坡（关闭近视 LAB 浅蓝/未知兜底） | 赛场地板反光严重、LAB 浅蓝/地板误报偏高时 |
 | `lab` | 原始纯 LAB 流程（`extract_blobs_from_maix_image`） | 未部署模型或比赛现场物块外观与训练集偏差较大时的 3 分钟紧急回退 |
 
-> 若未找到 `yolo_model_path`（默认 `/root/models/rescue_yolo11n.mud`，当前 `config.json` 示例指向 `/root/models/model_12344.mud`）且 `yolo_fallback_to_lab=true`，程序会自动安全回退至 `LAB(FB)` 并在触屏 HUD 琥珀色提示。
+> 若未找到 `yolo_model_path`（默认 `/root/models/rescue_yolo11n.mud`，当前 `config.json` 指向 `/root/models/model_13000.mud`）且 `yolo_fallback_to_lab=true`，程序会自动安全回退至 `LAB(FB)` 并在触屏 HUD 琥珀色提示。
 
-### 2.1 5 类与 6 类（含安全区）YOLO 表面模式
+### 2.1 5 类与 6/7 类（含安全区 / `blackbar`）YOLO 表面模式
 
 `config.json` 中的 `yolo_use_lab_surfaces` 控制红/蓝安全区与紫色斜坡的提取方式：
 
 - **`yolo_use_lab_surfaces: true`（5 类纯物块/对手模型）**：YOLO 负责绿/黑/橘/浅蓝块与对手车，红/蓝安全区与紫坡全部由整帧 LAB 提取。
-- **`yolo_use_lab_surfaces: false`（当前 `config.json` 默认，适配含 `red_zone` / `blue_zone` 的 6 类模型）**：
-  - 保留 YOLO 输出的整框安全区，通过 `refine_yolo_zone_with_lab()` 在安全区内部用 LAB 精确定位 `20 mm` 黑色分隔条 `divider_x`（优先找左右色块间隙，回退查找中部竖直黑条），并在区域底缘 `20%~80%` 宽度内提取前向紫色斜坡条。
-  - **绝不对已由 YOLO 模型覆盖的安全区类别回退到整帧 LAB**，避免场地外红墙、蓝凳等误触发虚假安全区；仅对模型未包含的表面类别（例如 6 类模型中未训练的 `purple_ramp`）按需调用 LAB。
+- **`yolo_use_lab_surfaces: false`（当前 `config.json` 默认，适配 7 类 `v4` 含 `red_zone` / `blue_zone` / `blackbar` 模型，向后兼容旧 6 类 `model_12344.mud`）**：
+  - 保留 YOLO 输出的整框安全区，通过 `refine_yolo_zone_with_lab()` 定位 `20 mm` 黑色分隔条 `divider_x`（**优先**取中心落在安全区内、面积包含率 `>= 0.7` 且置信度最高的 YOLO `blackbar` 框中心并裁剪至 `[8%, 92%]`，阈值 `yolo_blackbar_conf_th` 默认 `0.35` 且不参与物块跨类冲突；未检出或使用旧 6 类模型时回退 LAB 找左右色块间隙/中部竖直黑条，再回退 `home.cx`），并继续在区域底缘 `20%~80%` 宽度内提取前向紫色斜坡条。
+  - **绝不对已由 YOLO 模型覆盖的安全区类别回退到整帧 LAB**，避免场地外红墙、蓝凳等误触发虚假安全区；仅对模型未包含的表面类别（例如 6/7 类模型中未训练的 `purple_ramp`）按需调用 LAB。
   - **远视安全区物块屏蔽**：`_collect_safe_zone_regions()` 收集红/蓝安全区及关联紫坡区域，`_select_best_target()` 按物块底边接地点 `(cx, y2)` 过滤已送达安全区内的物块，防止卸货后回头复抓；安全区前方的场中物块不会被误过滤。
   - 近视围框/扫杆保留轻量检查（当前 `config.json` 开启 `hybrid_lab_cyan_backup: true`、关闭 `hybrid_lab_unknown_backup: false`）。`far_lane_roi` / `far_lane_min_pixels` 当前仅保留在配置校验中，尚未接入远视推理流程。
 
@@ -142,7 +142,7 @@ yolo export \
 - 将生成的 `rescue_yolo11n.mud` 与对应 `.cvimodel` 一并上传至 MaixCAM `/root/models/`。
 - 在 `maixcam/config.json` 中确认：
   - `"frame_width": 320, "frame_height": 224`
-  - `"vision_backend": "hybrid"`, `"yolo_arch": "yolo11"`, `"yolo_model_path": "/root/models/model_12344.mud"`（按实际部署文件名填写）
+  - `"vision_backend": "hybrid"`, `"yolo_arch": "yolo11"`, `"yolo_model_path": "/root/models/model_13000.mud"`（按实际部署文件名填写）
   - `"yolo_dual_buff": true`（当前实机默认开启以提升帧率，`main.py` 自动将俯仰/开合杆到位排空深度 `+1` 并用上一帧图像对齐 LAB 与光流；如需严格单帧延迟可改为 `false`）。
 
 ## 5. 赛场 3 分钟调试标定

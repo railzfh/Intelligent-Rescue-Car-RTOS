@@ -89,6 +89,7 @@ def min_yolo_detect_conf(cfg: RescueVisionConfig) -> float:
         cfg.yolo_hazard_conf_th,
         cfg.yolo_opponent_conf_th,
         cfg.yolo_surface_conf_th,
+        cfg.yolo_blackbar_conf_th,
     )
 
 
@@ -99,6 +100,8 @@ def threshold_for_label(label: str, cfg: RescueVisionConfig) -> float:
         return cfg.yolo_opponent_conf_th
     if label in _SURFACE_LABELS:
         return cfg.yolo_surface_conf_th
+    if label == "blackbar":
+        return cfg.yolo_blackbar_conf_th
     return cfg.yolo_conf_th
 
 
@@ -354,17 +357,57 @@ def extract_lab_surfaces(
     return surfaces
 
 
+def _match_zone_blackbar_divider(
+    zx1: int,
+    zy1: int,
+    zw: int,
+    zh: int,
+    blackbars: Sequence[Blob],
+) -> Optional[float]:
+    """Select the highest-scoring ``blackbar`` inside a clipped safe zone and clamp its ``cx``."""
+    zx2 = zx1 + zw
+    zy2 = zy1 + zh
+    best_rank: Optional[Tuple[float, float, int]] = None
+    best_cx: Optional[float] = None
+    for bb in blackbars:
+        if bb.label != "blackbar" or bb.w <= 0 or bb.h <= 0:
+            continue
+        cx = bb.cx
+        cy = bb.cy
+        if not (zx1 <= cx <= zx2 and zy1 <= cy <= zy2):
+            continue
+        inter = _rect_intersection(zx1, zy1, zw, zh, bb.x, bb.y, bb.w, bb.h)
+        if inter is None:
+            continue
+        inter_area = (inter[2] - inter[0]) * (inter[3] - inter[1])
+        bb_area = bb.w * bb.h
+        if inter_area * 10 < bb_area * 7:
+            continue
+        score = float(bb.score) if bb.score is not None else 0.0
+        containment = inter_area / float(bb_area)
+        rank = (score, containment, bb_area)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_cx = float(cx)
+    if best_cx is None:
+        return None
+    return max(zx1 + 0.08 * zw, min(zx1 + 0.92 * zw, best_cx))
+
+
 def refine_yolo_zone_with_lab(
     img: Any,
     zone: Blob,
     cfg: RescueVisionConfig,
     extract_front_ramp: bool = True,
+    blackbars: Sequence[Blob] = (),
 ) -> Tuple[Blob, Optional[Blob]]:
-    """Refine a 6-class YOLO whole-zone box with black-divider X and front purple ramp strip.
+    """Refine a 6/7-class YOLO whole-zone box with black-divider X and front purple ramp strip.
 
-    - Divider localization: finds the two interior colored LAB halves separated by the 20 mm
-      black divider (falling back to a tall vertical black strip in the zone's middle band);
-      if no divider is detected (e.g. planar mat), leaves ``divider_x=None`` so ``vision.py``
+    - Divider localization: prefers a matched YOLO ``blackbar`` inside the clipped zone
+      (center inside, containment >= 0.7, highest score, ``cx`` clamped to ``[8%, 92%]``);
+      otherwise falls back to the two interior colored LAB halves separated by the 20 mm
+      black divider (then a tall vertical black strip in the zone's interior band); if no
+      divider is detected (e.g. planar mat), leaves ``divider_x=None`` so ``vision.py``
       falls back to ``zone.cx``.
     - Front approach ramp extraction: scans the lower interior horizontal span (20%..80% of
       ``zone.w``) to avoid the left/right vertical walls of a 4-sided 3D purple frame, then
@@ -378,11 +421,13 @@ def refine_yolo_zone_with_lab(
     zw = zx2 - zx1
     zh = zy2 - zy1
 
-    divider_x: Optional[float] = None
+    divider_x: Optional[float] = _match_zone_blackbar_divider(zx1, zy1, zw, zh, blackbars) if blackbars else None
     interior_mats: List[Tuple[int, int, int, int, int]] = []  # (x, y, w, h, px)
+    purple_thresh = cfg.lab_thresholds.get("purple_ramp")
+    want_front_ramp = bool(extract_front_ramp and purple_thresh and zw >= 16 and zh >= 10)
 
     zone_thresh = cfg.lab_thresholds.get(zone.label)
-    if zone_thresh and zw >= 16 and zh >= 10:
+    if (divider_x is None or want_front_ramp) and zone_thresh and zw >= 16 and zh >= 10:
         min_half_px = max(20, min(cfg.min_block_pixels, int(0.04 * zw * zh)))
         raw_mats = _find_blobs_fast(
             img,
@@ -402,7 +447,7 @@ def refine_yolo_zone_with_lab(
                 interior_mats.append((mx, my, mw, mh, mpx))
         interior_mats.sort(key=lambda t: t[4], reverse=True)
 
-        if len(interior_mats) >= 2:
+        if divider_x is None and len(interior_mats) >= 2:
             a, b = sorted((interior_mats[0], interior_mats[1]), key=lambda t: t[0] + 0.5 * t[2])
             ax1, ay1, aw, ah, apx = a
             bx1, by1, bw, bh, bpx = b
@@ -471,8 +516,7 @@ def refine_yolo_zone_with_lab(
     )
 
     front_ramp: Optional[Blob] = None
-    purple_thresh = cfg.lab_thresholds.get("purple_ramp")
-    if extract_front_ramp and purple_thresh and zw >= 16 and zh >= 10:
+    if want_front_ramp and purple_thresh:
         max_gap = max(0, int(cfg.ramp_home_max_gap_px))
         mid_x = zx1 + int(0.20 * zw)
         mid_w = max(1, int(0.60 * zw))
@@ -805,21 +849,27 @@ class HybridVisionExtractor:
         }
         if self.cfg.yolo_use_lab_surfaces:
             # Prefer pixel-accurate LAB boundaries for red/blue safe zones and purple ramp.
-            yolo_blobs = [b for b in yolo_blobs if b.label not in _SURFACE_LABELS]
+            yolo_blobs = [b for b in yolo_blobs if b.label not in _SURFACE_LABELS and b.label != "blackbar"]
             surfaces = extract_lab_surfaces(aligned_img, self.cfg, _SURFACE_LABELS)
             lab_surfaces_for_unknown = surfaces
         else:
-            # 6-class YOLO mode: keep YOLO whole-zone boxes, localize the 20 mm black divider
-            # and front purple ramp strip inside each detected zone, and NEVER fall back to LAB
-            # for zone classes that the loaded YOLO model already predicts (avoids red-wall /
-            # blue-stool LAB false positives when no safe zone is in view).
+            # 6/7-class YOLO mode: keep YOLO whole-zone boxes, prefer matched YOLO blackbar
+            # boxes (falling back to LAB) for the 20 mm divider and extract the front purple
+            # ramp strip inside each detected zone, and NEVER fall back to LAB for zone classes
+            # that the loaded YOLO model already predicts (avoids red-wall / blue-stool LAB
+            # false positives when no safe zone is in view).
+            blackbars = [b for b in yolo_blobs if b.label == "blackbar"]
             refined_blobs: List[Blob] = []
             extracted_ramps: List[Blob] = []
             yolo_has_ramp = "purple_ramp" in yolo_surface_labels
             for b in yolo_blobs:
                 if b.label in ("red_zone", "blue_zone"):
                     ref_zone, front_ramp = refine_yolo_zone_with_lab(
-                        aligned_img, b, self.cfg, extract_front_ramp=(not yolo_has_ramp)
+                        aligned_img,
+                        b,
+                        self.cfg,
+                        extract_front_ramp=(not yolo_has_ramp),
+                        blackbars=blackbars,
                     )
                     refined_blobs.append(ref_zone)
                     if front_ramp is not None:
