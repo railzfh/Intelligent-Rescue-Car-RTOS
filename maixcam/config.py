@@ -50,10 +50,7 @@ class RescueVisionConfig:
     min_ramp_pixels: int = 350
     min_opponent_pixels: int = 2200
 
-    # Pinhole ground-distance calibration: dist_mm = far_dist_k / max(8, bottom_y - far_horizon_y).
-    # At bottom_y=240, dy=200 -> 150 mm, comfortably reaching target_capture_dist_mm=210 and home_drop_dist_mm=230.
-    far_horizon_y: int = 40
-    far_dist_k: float = 30000.0
+    # FAR-view vertical pixel thresholds (larger y2 = closer to the robot).
     opponent_near_y: int = 145
     far_lane_roi: List[int] = field(default_factory=lambda: [88, 145, 144, 79])
     far_lane_min_pixels: int = 600
@@ -129,23 +126,17 @@ class RescueVisionConfig:
         }
     )
 
-    def min_reachable_far_distance_mm(self) -> int:
-        dy = max(8, self.frame_height - self.far_horizon_y)
-        return max(80, min(3000, int(round(self.far_dist_k / dy))))
-
-    def validate(self, target_capture_dist_mm: int = 210, home_drop_dist_mm: int = 230) -> None:
+    def validate(self, target_capture_bottom_y: int = 211, home_drop_bottom_y: int = 198) -> None:
         if self.frame_width <= 0 or self.frame_height <= 0:
             raise ValueError("frame dimensions must be positive")
-        if self.far_horizon_y < 0 or self.far_horizon_y >= self.frame_height - 16:
-            raise ValueError("far_horizon_y must leave at least 16 vertical pixels below horizon")
-        if self.far_dist_k <= 0.0:
-            raise ValueError("far_dist_k must be positive")
-        min_reach = self.min_reachable_far_distance_mm()
-        required = min(target_capture_dist_mm, home_drop_dist_mm)
-        if min_reach >= required:
-            raise ValueError(
-                f"uncalibrated geometry: min reachable far distance {min_reach} mm >= threshold {required} mm"
-            )
+        for name, thresh_y in (
+            ("target_capture_bottom_y", target_capture_bottom_y),
+            ("home_drop_bottom_y", home_drop_bottom_y),
+        ):
+            if not (0 < int(thresh_y) <= self.frame_height):
+                raise ValueError(
+                    f"uncalibrated geometry: {name}={thresh_y} is outside frame height 1..{self.frame_height}"
+                )
         for name, roi in (
             ("far_lane_roi", self.far_lane_roi),
             ("near_corral_roi", self.near_corral_roi),

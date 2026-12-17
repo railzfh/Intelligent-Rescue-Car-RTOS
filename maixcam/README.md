@@ -1,6 +1,6 @@
 # MaixCAM 触屏版视觉与选边程序（支持 YOLO11n + 轻量 LAB 混合模式）
 
-本目录为运行在 **MaixCAM 触屏版（SG2002 / MaixPy v4）** 上的视觉识别、触屏选边/出发区设置与双串口通信程序（同时保留 **USB-C CDC `/dev/ttyACM*`** 与 **`UART1` `/dev/ttyS1`**），与 DM-MC02 STM32 固件共用协议 v1。
+本目录为运行在 **MaixCAM 触屏版（SG2002 / MaixPy v4）** 上的视觉识别、触屏选边/出发区设置与双串口通信程序（同时保留 **USB-C CDC `/dev/ttyACM*`** 与 **`UART1` `/dev/ttyS1`**），与 DM-MC02 STM32 固件共用二进制协议（`ver=0x02`）。
 
 ## 1. 硬件连接（双串口二选一，固件与 MaixCAM 均默认自动适配）
 

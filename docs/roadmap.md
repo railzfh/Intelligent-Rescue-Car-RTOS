@@ -25,9 +25,9 @@
 | 优先级 | 问题 / 待定项 | 现象与代码位置 | 计划方向 |
 | --- | --- | --- | --- |
 | **P0** | 出发区越减速带易误判堵转/闪断原地转圈，推坡顶边沿易误入脱困（**越减速带已实车验证通过，推坡/脱困待整轮闭环验证**） | 已在 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp) 与 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp) 将 `LAUNCH_CROSS_BUMPS` 与 `DROP_OPEN_AND_PUSH` 移出堵转脱困触发、越障距离放宽至 `0.75 m / 0.20 m/s` 并支持打断后按剩余距离续跑、推坡/倒车放宽至 `0.40 m / -0.35 m` 且顶停直入卸货倒车收尾、场中堵转时长放宽至 `1200 ms`、推力上限提至 `1.2 Nm`，并将 `ESCAPE_RECOVERY` 倒退升级为主方向 `-0.135 m/s` 叠加 `±0.45 rad/s` 左右摆退 `0.18 m` | 实车已完成出发区连过减速带及双舵机分态抬杆验证，后续上场跑完整推 `20 mm` 紫坡收尾与场中摆头倒退脱困闭环 |
-| **P0** | 闭杆脱困/视觉恢复误跳回旧态 `CLOSE_GATE_VERIFY`（**代码已修，待实车验证**） | 已在 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L867-L872) 与 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L1975-L1980) 将闭杆分支改为保持平视直接返回 `MISSION_FIND_HOME` | 实车验证带货堵转脱困后能继续平视寻区 |
-| **P1** | 找安全区定位策略待定 | `start_zone (Z1~Z4)` 当前仅保存回显，未参与航向先验；实车已确认场中平视（`1310 µs`）可见安全区 | 二选一实测敲定：① 纯视觉高速原地搜区（零摆放约束）；② 约定 `Z1/Z2` 朝南、`Z3/Z4` 朝北纵深发车，用 BMI088 锁死南北主轴先验 + 视觉接管（禁止使用“看到对方区硬加 180°”的侧偏误算） |
-| **P2** | 卸货后实测入区确认与老协议字段收敛 | `DROP_OPEN_AND_PUSH` / `DROP_BACKOUT_VERIFY` 已简化为远视直推与倒车即计分，协议与 `vision.py` 中仍保留 `DROP_BASELINE_READY` / `GATE_OPEN_SETTLED_ACK` 等旧字段 | Phase 2 根据实车推坡表现，评估是否需要轻量入区复核，并收敛协议冗余位 |
+| **P0** | 闭杆脱困/视觉恢复误跳回旧态 `CLOSE_GATE_VERIFY`（**代码已修，待实车验证**） | 已在 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L867-L872) 与 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L1988-L1993) 将闭杆分支改为保持平视直接返回 `MISSION_FIND_HOME` | 实车验证带货堵转脱困后能继续平视寻区 |
+| **P1** | 找安全区定位策略与跑道对正实车复验 | `start_zone (Z1~Z4)` + `BMI088` 航向基准已接入 `MISSION_APPROACH_HOME` 平滑跑道对正（默认 `Z1/Z2` 朝图下/南、`Z3/Z4` 朝图上/北纵深发车，含 `103°` 防反摆保护与 `Start_Zone == 0` 退化纯视觉）；`MISSION_FIND_HOME` 仍保持纯视觉高速原地搜区 | 待上板实测验证 `APPROACH_HOME` 斜向进坡拉正效果，再评估是否顺带为 `FIND_HOME` 增加最短转向先验（保留原地旋转视觉扫描作为无条件兜底） |
+| **P2** | 卸货后实测入区确认与老协议字段收敛 | `DROP_OPEN_AND_PUSH` 已接入冲坡前闭杆低头复核（整框 `Validate_Corral()` + 框前 `VIS_FLAG_DROP_PATH_CLEAR` 无浅蓝危险块）→ 闭杆冲坡（`1513 µs`）→ 到位停稳抬杆（`2100 µs`）再倒车计分；协议与 `vision.py` 中仍保留 `DROP_BASELINE_READY` / `GATE_OPEN_SETTLED_ACK` 等旧字段 | Phase 2 结合上位机新 ROI（`near_corral_roi` / `near_drop_roi`）实车验证闭杆低头复核与推坡表现，评估是否需要轻量入区复核，并收敛协议冗余位 |
 | **P2** | 前向对手避让、后向走廊门控与脱困锁停均处于旁路/待恢复状态 | 当前 [rescue_mission.cpp](../User_File/3_Robot/Mission/rescue_mission.cpp#L507-L617) 中 `Available_Reverse_M()` 旁路了 `Proven_Rear_Clear_M`、`Is_Reverse_Clearance_Lost()` 恒假、`Start_Escape()` 未启用 `max_consecutive_escapes` 锁停，`Validate_Corral()` 仅检 `corral_cyan_cnt` 不校验 `VIS_FLAG_CORRAL_SAFE`，`opponent_alert` 仅在 `ESCAPE_RECOVERY` Sub 0 中止倒车与停稳选急停；`far_lane_roi` 未接入推理 | Phase 4 结合实车场地表现，评估并补齐对方安全区/对手车前向避让，以及是否恢复连续脱困上限或后向安全走廊约束 |
 
 ---
@@ -40,7 +40,7 @@
 - **关键任务**：
   1. 上板实测出发区 `0.75 m / 0.20 m/s / 1.2 Nm` 越减速带、BMI088 角速度 PI 闭环、`1200 ms` 场中摆头倒退脱困与闭杆脱困直回 `FIND_HOME` 表现；
   2. 实车验证“远视屏蔽安全区内物块 + 卸货倒车后原地掉头 `150°`”；
-  3. 调稳 `drop_push_distance_m (0.40 m)` 与 `drop_backout_distance_m (-0.35 m)`，确认能把绿块完整推过 `20 mm` 紫坡并干净脱离（含顶边沿直接收尾）。
+  3. 调稳冲坡前闭杆低头复核（整框无浅蓝/未丢货 + 框前 `VIS_FLAG_DROP_PATH_CLEAR` 无浅蓝块）、闭杆（`1513 µs`）冲坡 `drop_push_distance_m (0.40 m)` 与到位抬杆（`2100 µs`）后 `drop_backout_distance_m (-0.35 m)`，并实测 `MISSION_APPROACH_HOME` 的 `BMI088` 跑道对正（`Z1/Z2` 朝图下、`Z3/Z4` 朝图上纵深发车），确认能从斜向拉正、完整拢住绿块推过 `20 mm` 紫坡并干净脱离（含顶边沿直接收尾）。
 - **验收标准**：实车在 `LOAD:1` 下连续 3 次完成“发车越减速带 → 抓单绿 → 找本方安全区 → 推入物资半区 → 倒车掉头 → 搜索下一块”，无原地卡死、无回头抓已送达物块。
 
 ### Phase 2：找区效率与卸货稳定性提升
@@ -48,7 +48,7 @@
 - **目标**：压缩单趟找区耗时，确保物资/伤员左右半区对准准确。
 - **关键任务**：
   1. 按实车对比决定是否引入 `Z1~Z4` 纵深发车 + BMI088 南北主轴转向先验（保留原地旋转视觉扫描作为无条件兜底）；
-  2. 实测不同场地位置下红/蓝安全区 20 mm 黑色中线分割精度与 `home_drop_dist_mm` 触发距离；
+  2. 实测不同场地位置下红/蓝安全区 20 mm 黑色中线分割精度与 `home_drop_bottom_y` 触发像素线；
   3. 复核 `maixcam/config.json` 现场光照 LAB 参数，并在 `maixcam/README.md` 与 `docs/protocol-v1.md` 同步收敛已停用/精简的旧规则。
 - **验收标准**：从场地任意位置抓货后 `<= 8 s` 内锁定本方安全区，半区错位率为 0。
 

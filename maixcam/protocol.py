@@ -3,7 +3,7 @@
 Frame layout (little-endian):
   [0]     0xAA (SOF0)
   [1]     0x55 (SOF1)
-  [2]     version (0x01)
+  [2]     version (0x02)
   [3]     msg_type
   [4]     seq (uint8)
   [5]     payload_len (uint8, <= 64)
@@ -18,7 +18,7 @@ from typing import List, Tuple
 
 PROTO_SOF0 = 0xAA
 PROTO_SOF1 = 0x55
-PROTO_VERSION = 0x01
+PROTO_VERSION = 0x02
 PROTO_HEADER_LEN = 6
 PROTO_CRC_LEN = 2
 PROTO_MAX_PAYLOAD = 64
@@ -151,9 +151,9 @@ class VisionState:
     target_type: int = TARGET_NONE
     flags: int = 0
     target_err_x_mrad: int = 0
-    target_dist_mm: int = 0
+    target_bottom_y: int = 0
     home_err_x_mrad: int = 0
-    home_dist_mm: int = 0
+    home_bottom_y: int = 0
     corral_green_cnt: int = 0
     corral_black_cnt: int = 0
     corral_orange_cnt: int = 0
@@ -236,9 +236,9 @@ def encode_vision_state(seq: int, msg: VisionState) -> bytes:
         msg.target_type & 0xFF,
         msg.flags & 0xFFFF,
         max(-32768, min(32767, int(msg.target_err_x_mrad))),
-        max(0, min(65535, int(msg.target_dist_mm))),
+        max(0, min(65535, int(msg.target_bottom_y))),
         max(-32768, min(32767, int(msg.home_err_x_mrad))),
-        max(0, min(65535, int(msg.home_dist_mm))),
+        max(0, min(65535, int(msg.home_bottom_y))),
         msg.corral_green_cnt & 0xFF,
         msg.corral_black_cnt & 0xFF,
         msg.corral_orange_cnt & 0xFF,

@@ -129,9 +129,9 @@ bool Rescue_Decode_Vision_State(const Struct_Rescue_Frame &frame, Struct_Vision_
     out.target_type = p[3];
     out.flags = Read_U16_LE(p + 4);
     out.target_err_x_mrad = Read_I16_LE(p + 6);
-    out.target_dist_mm = Read_U16_LE(p + 8);
+    out.target_bottom_y = Read_U16_LE(p + 8);
     out.home_err_x_mrad = Read_I16_LE(p + 10);
-    out.home_dist_mm = Read_U16_LE(p + 12);
+    out.home_bottom_y = Read_U16_LE(p + 12);
     out.corral_green_cnt = p[14];
     out.corral_black_cnt = p[15];
     out.corral_orange_cnt = p[16];
@@ -185,9 +185,9 @@ size_t Rescue_Encode_Vision_State(uint8_t seq, const Struct_Vision_State &msg,
     payload[3] = msg.target_type;
     Write_U16_LE(payload + 4, msg.flags);
     Write_I16_LE(payload + 6, msg.target_err_x_mrad);
-    Write_U16_LE(payload + 8, msg.target_dist_mm);
+    Write_U16_LE(payload + 8, msg.target_bottom_y);
     Write_I16_LE(payload + 10, msg.home_err_x_mrad);
-    Write_U16_LE(payload + 12, msg.home_dist_mm);
+    Write_U16_LE(payload + 12, msg.home_bottom_y);
     payload[14] = msg.corral_green_cnt;
     payload[15] = msg.corral_black_cnt;
     payload[16] = msg.corral_orange_cnt;
