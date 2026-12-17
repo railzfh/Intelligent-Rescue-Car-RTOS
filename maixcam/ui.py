@@ -196,6 +196,7 @@ def render_touch_overlay(
     blobs=None,
     cfg=None,
     backend_tag: str = "",
+    debug_addr: str = "",
 ) -> None:
     """Draw detections, calibrated ROIs, HUD, and touch controls onto a MaixPy display image."""
     from maix import image  # Imported lazily so desktop tests require no MaixPy SDK.
@@ -214,16 +215,18 @@ def render_touch_overlay(
     if cfg is not None and cfg.frame_width > 0 and cfg.frame_height > 0:
         sx = ui.width / float(cfg.frame_width)
         sy = ui.height / float(cfg.frame_height)
-        if telemetry.status_flags & TEL_FLAG_CAMERA_NEAR:
-            for roi, col in ((cfg.near_corral_roi, c_green), (cfg.near_sweep_roi, c_amber)):
-                img.draw_rect(
-                    int(roi[0] * sx),
-                    int(roi[1] * sy),
-                    max(1, int(roi[2] * sx)),
-                    max(1, int(roi[3] * sy)),
-                    color=col,
-                    thickness=1,
-                )
+        camera_near = bool(telemetry.status_flags & TEL_FLAG_CAMERA_NEAR)
+        if camera_near:
+            for roi, col, tag in (
+                (cfg.near_drop_roi, c_cyan, "FRONT"),
+                (cfg.near_corral_roi, c_green, "CORRAL"),
+            ):
+                rx = int(roi[0] * sx)
+                ry = int(roi[1] * sy)
+                rw = max(1, int(roi[2] * sx))
+                rh = max(1, int(roi[3] * sy))
+                img.draw_rect(rx, ry, rw, rh, color=col, thickness=1)
+                img.draw_string(rx + 2, max(40, ry + 2), tag, color=col, scale=0.7)
         if blobs:
             color_map = {
                 "green": c_green,
@@ -247,7 +250,7 @@ def render_touch_overlay(
                 if getattr(b, "score", None) is not None:
                     tag = f"{tag}:{b.score:.2f}"
                 img.draw_string(bx + 2, max(40, by + 2), tag, color=col, scale=0.8)
-                if b.label in ("red_zone", "blue_zone") and bw >= 24 and bh >= 16:
+                if (not camera_near) and b.label in ("red_zone", "blue_zone") and bw >= 24 and bh >= 16:
                     div_src = getattr(b, "divider_x", None)
                     div_px = int((div_src if div_src is not None else b.cx) * sx)
                     div_col = c_amber if div_src is not None else c_white
@@ -304,3 +307,10 @@ def render_touch_overlay(
         img.draw_rect(btn.x, btn.y, btn.w, btn.h, color=color, thickness=-1)
         img.draw_rect(btn.x, btn.y, btn.w, btn.h, color=c_white, thickness=1)
         img.draw_string(btn.x + 6, btn.y + 10, label, color=c_white, scale=1.0)
+
+    if (not locked) and debug_addr:
+        pill_text = f"IP {debug_addr}"
+        pill_w = min(max(120, len(pill_text) * 8 + 12), max(120, ui.width - 180))
+        pill_y = max(40, ui.height - 22)
+        img.draw_rect(4, pill_y, pill_w, 18, color=c_bg, thickness=-1)
+        img.draw_string(8, pill_y + 2, pill_text, color=c_cyan, scale=0.9)

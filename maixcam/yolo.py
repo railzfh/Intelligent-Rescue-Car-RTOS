@@ -416,19 +416,19 @@ def refine_yolo_zone_with_lab(
             if (
                 (bcx - acx) > abs(bcy - acy)
                 and v_overlap >= 0.40 * min(ah, bh)
-                and area_ratio >= 0.25
+                and area_ratio >= 0.08
                 and -int(0.10 * zw) <= gap_x <= int(0.35 * zw)
             ):
                 cand_div = 0.5 * (ax2 + bx1)
-                if zx1 + 0.20 * zw <= cand_div <= zx1 + 0.80 * zw:
+                if zx1 + 0.08 * zw <= cand_div <= zx1 + 0.92 * zw:
                     divider_x = cand_div
 
-    # Fallback: detect tall vertical black divider strip inside the middle 50% of the safe zone.
+    # Fallback: detect tall black divider strip inside the interior horizontal span (handles close oblique views).
     black_thresh = cfg.lab_thresholds.get("black")
     if divider_x is None and black_thresh and zw >= 20 and zh >= 14:
-        rx1 = zx1 + int(0.25 * zw)
+        rx1 = zx1 + int(0.08 * zw)
         ry1 = zy1 + int(0.12 * zh)
-        rw = max(1, int(0.50 * zw))
+        rw = max(1, int(0.84 * zw))
         rh = max(1, int(0.76 * zh))
         min_bar_px = max(12, int(0.008 * zw * zh))
         raw_bars = _find_blobs_fast(
@@ -446,7 +446,7 @@ def refine_yolo_zone_with_lab(
         for item in raw_bars:
             bx, by = int(item.x()), int(item.y())
             bw, bh = max(1, int(item.w())), max(1, int(item.h()))
-            if bh >= 0.45 * zh and bw <= 0.25 * zw and bh >= 1.5 * bw:
+            if bh >= 0.45 * zh and bw <= 0.28 * zw and bh >= 1.2 * bw:
                 bcx = bx + 0.5 * bw
                 dist = abs(bcx - zone.cx)
                 if dist < best_dist:

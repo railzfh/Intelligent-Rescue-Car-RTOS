@@ -560,6 +560,7 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             "capture_dataset.py",
             "capture_standalone.py",
             "config.py",
+            "debug_server.py",
             "protocol.py",
             "serial_link.py",
             "ui.py",
@@ -853,6 +854,18 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(cfg.yolo_model_path, "/root/models/model_12344.mud")
         self.assertTrue(cfg.yolo_dual_buff)
         self.assertFalse(cfg.yolo_use_lab_surfaces)
+
+        # Off-center close-up blue_zone with black divider near left ~12% edge must still localize divider_x.
+        from maixcam.yolo import refine_yolo_zone_with_lab
+        from maixcam.vision import Blob as _Blob
+
+        im_oblique = _FakeMaixBinaryImage(320, 224, (85, 0, 0))
+        im_oblique.fill_rect(0, 94, 286, 128, (40, 2, -45))      # blue_zone mat
+        im_oblique.fill_rect(28, 102, 16, 110, (10, 0, 0))       # 20 mm black divider shifted to x=36 (~12.6% of w)
+        z_in = _Blob("blue_zone", 0, 94, 286, 128, 36608, 1.0, from_yolo=True, score=0.84)
+        z_ref, _ = refine_yolo_zone_with_lab(im_oblique, z_in, cfg, extract_front_ramp=False)
+        self.assertIsNotNone(z_ref.divider_x)
+        self.assertAlmostEqual(z_ref.divider_x, 36.0, delta=4.0)
 
         bad_cfg = RescueVisionConfig(frame_width=320, frame_height=224, serial_mode="invalid")
         with self.assertRaises(ValueError):

@@ -22,7 +22,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ID="$(sed -n 's/^id:[[:space:]]*//p' "$HERE/app.yaml" | head -1 | tr -d '\r')"
 REMOTE_APP="/maixapp/apps/$APP_ID"
 MODEL_PATH="$(sed -n 's/.*"yolo_model_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$HERE/config.json" | head -1)"
-FILES="__init__.py main.py config.py config.json protocol.py serial_link.py ui.py vision.py yolo.py capture_dataset.py capture_standalone.py yolo_dataset.yaml app.yaml README.md"
+FILES="__init__.py main.py config.py config.json debug_server.py protocol.py serial_link.py ui.py vision.py yolo.py capture_dataset.py capture_standalone.py yolo_dataset.yaml app.yaml README.md"
 
 echo "==> 目标设备 $DEVICE，应用 id=$APP_ID，安装目录 $REMOTE_APP"
 
