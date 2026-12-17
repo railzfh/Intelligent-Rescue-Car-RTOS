@@ -69,6 +69,7 @@ _LABEL_COLORS = {
     "red_zone": QColor(231, 76, 60),
     "blue_zone": QColor(52, 152, 219),
     "purple_ramp": QColor(187, 107, 217),
+    "blackbar": QColor(255, 240, 40),
 }
 
 _APP_STYLE = """
@@ -264,6 +265,8 @@ class VisionCanvasWidget(QWidget):
         painter.setFont(label_font)
         for idx, b in enumerate(blobs):
             lbl = str(b.get("label", "unknown"))
+            if near_active and lbl == "blackbar":
+                continue
             bx, by, bw, bh = float(b["x"]), float(b["y"]), float(b["w"]), float(b["h"])
             r = QRectF(map_x(bx), map_y(by), max(2.0, bw * sx), max(2.0, bh * sy))
             is_sel = idx == self._selected_blob_index
@@ -363,9 +366,13 @@ class VisionCanvasWidget(QWidget):
             mapped = self._widget_to_camera_px(event.position())
             if mapped is not None:
                 px_x, px_y = mapped
+                tel = self._meta.get("telemetry") or {}
+                near_active = bool(tel.get("camera_near"))
                 blobs = self._meta.get("blobs") or []
                 hits: List[Tuple[int, int]] = []
                 for idx, b in enumerate(blobs):
+                    if near_active and str(b.get("label", "")) == "blackbar":
+                        continue
                     if b["x"] <= px_x <= b["x"] + b["w"] and b["y"] <= px_y <= b["y"] + b["h"]:
                         hits.append((max(1, int(b["w"]) * int(b["h"])), idx))
                 if hits:

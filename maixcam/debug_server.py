@@ -214,6 +214,7 @@ TUNABLE_CONFIG_KEYS = frozenset(
         "yolo_hazard_conf_th",
         "yolo_opponent_conf_th",
         "yolo_surface_conf_th",
+        "yolo_blackbar_conf_th",
         "yolo_iou_th",
         "hybrid_lab_cyan_backup",
         "hybrid_lab_unknown_backup",
@@ -427,6 +428,7 @@ _FLOAT_CONFIG_KEYS = frozenset(
         "yolo_hazard_conf_th",
         "yolo_opponent_conf_th",
         "yolo_surface_conf_th",
+        "yolo_blackbar_conf_th",
         "yolo_iou_th",
     }
 )

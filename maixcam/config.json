@@ -53,13 +53,14 @@
   "motion_min_cells_per_s": 3.0,
   "vision_backend": "hybrid",
   "yolo_arch": "yolo11",
-  "yolo_model_path": "/root/models/model_12344.mud",
+  "yolo_model_path": "/root/models/model_13000.mud",
   "yolo_dual_buff": true,
   "yolo_fallback_to_lab": true,
   "yolo_conf_th": 0.45,
   "yolo_hazard_conf_th": 0.25,
   "yolo_opponent_conf_th": 0.4,
   "yolo_surface_conf_th": 0.4,
+  "yolo_blackbar_conf_th": 0.35,
   "yolo_iou_th": 0.45,
   "yolo_cross_class_iou_th": 0.5,
   "yolo_ambiguous_score_margin": 0.1,
@@ -90,6 +91,9 @@
     "red_zone": "red_zone",
     "blue_zone": "blue_zone",
     "purple_ramp": "purple_ramp",
-    "ramp": "purple_ramp"
+    "ramp": "purple_ramp",
+    "blackbar": "blackbar",
+    "black_bar": "blackbar",
+    "divider": "blackbar"
   }
 }
