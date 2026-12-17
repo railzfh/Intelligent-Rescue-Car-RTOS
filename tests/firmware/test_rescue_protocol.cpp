@@ -50,7 +50,7 @@ static void Test_Roundtrip_All_Messages()
         const Struct_Vision_State tx{
             420U, CAMERA_VIEW_NEAR, TARGET_GREEN_MATERIAL,
             static_cast<uint16_t>(VIS_FLAG_TARGET_VALID | VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR),
-            -315, 240U, 185, 950U, 1U, 0U, 0U, 0U, 0U, 92U};
+            -315, 212U, 185, 198U, 1U, 0U, 0U, 0U, 0U, 92U};
         const size_t n = Rescue_Encode_Vision_State(9U, tx, buf, sizeof(buf));
         assert(n == RESCUE_PROTO_HEADER_LEN + RESCUE_PAYLOAD_LEN_VISION_STATE + RESCUE_PROTO_CRC_LEN);
         bool got = false;
@@ -62,7 +62,8 @@ static void Test_Roundtrip_All_Messages()
         Struct_Vision_State rx{};
         assert(Rescue_Decode_Vision_State(frame, rx));
         assert(rx.frame_seq == 420U && rx.camera_view == CAMERA_VIEW_NEAR);
-        assert(rx.target_err_x_mrad == -315 && rx.home_err_x_mrad == 185);
+        assert(rx.target_err_x_mrad == -315 && rx.target_bottom_y == 212U);
+        assert(rx.home_err_x_mrad == 185 && rx.home_bottom_y == 198U);
         assert(rx.corral_green_cnt == 1U && rx.confidence == 92U);
     }
 
@@ -96,15 +97,22 @@ static void Test_Corruption_Resync_And_Split_Packets()
     const size_t valid_len = Rescue_Encode_Set_Config(99U, cfg, valid, sizeof(valid));
 
     // Build noisy stream: garbage + duplicate 0xAA + fake header whose payload embeds a real frame!
-    std::vector<uint8_t> stream = {0x00, 0xFF, 0xAA, 0xAA, 0x55, 0x01, 0x02, 0x00, 0x04, 0x11, 0x22};
-    // Flip a corrupted CRC on a short frame then immediately follow with valid frame.
+    std::vector<uint8_t> stream = {0x00, 0xFF, 0xAA, 0xAA, 0x55, RESCUE_PROTO_VERSION, 0x02, 0x00, 0x04, 0x11, 0x22};
+    // Flip a corrupted CRC on a short frame then immediately follow with a legacy v1 (0x01) frame (must be rejected).
     std::vector<uint8_t> bad_crc(valid, valid + valid_len);
     bad_crc.back() ^= 0xFFU;
     stream.insert(stream.end(), bad_crc.begin(), bad_crc.end());
+    uint8_t legacy_v1[RESCUE_PROTO_MAX_FRAME] = {};
+    const size_t legacy_len = Rescue_Encode_Vision_State(5U, {}, legacy_v1, sizeof(legacy_v1));
+    legacy_v1[2] = 0x01U;
+    const uint16_t legacy_crc = Rescue_CRC16_CCITT(legacy_v1 + 2U, 4U + legacy_v1[5]);
+    legacy_v1[legacy_len - 2U] = static_cast<uint8_t>(legacy_crc & 0xFFU);
+    legacy_v1[legacy_len - 1U] = static_cast<uint8_t>((legacy_crc >> 8U) & 0xFFU);
+    stream.insert(stream.end(), legacy_v1, legacy_v1 + legacy_len);
     // Embed valid frame right inside an invalid-length fake header prefix.
     stream.push_back(0xAAU);
     stream.push_back(0x55U);
-    stream.push_back(0x01U);
+    stream.push_back(RESCUE_PROTO_VERSION);
     stream.push_back(0x03U);
     stream.push_back(0x01U);
     stream.push_back(0x02U); // Fake length=2 -> 2 payload bytes + 2 CRC bytes fail CRC, resync finds valid!

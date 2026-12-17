@@ -23,6 +23,7 @@ from maixcam.protocol import (
     MISSION_SEARCH_TARGET,
     MODE_BENCH_STRAIGHT,
     MODE_COMPETITION,
+    PROTO_VERSION,
     RescueProtocolParser,
     TARGET_GREEN_MATERIAL,
     TARGET_ORANGE_CASUALTY,
@@ -55,6 +56,7 @@ from maixcam.protocol import (
     VIS_FLAG_SWEEP_CLEAR,
     VIS_FLAG_TARGET_VALID,
     VisionState,
+    crc16_ccitt,
     decode_telemetry,
     decode_vision_state,
     encode_telemetry,
@@ -322,7 +324,7 @@ class MaixcamProtocolTest(unittest.TestCase):
         valid = encode_telemetry(77, tel)
         bad = bytearray(valid)
         bad[-1] ^= 0x55
-        stream = b"\x00\xAA\xAA\x55\x01\x81\x00\x04\x12\x34" + bytes(bad) + valid
+        stream = bytes((0x00, 0xAA, 0xAA, 0x55, PROTO_VERSION, 0x81, 0x00, 0x04, 0x12, 0x34)) + bytes(bad) + valid
 
         frames = []
         for idx in range(0, len(stream), 3):
@@ -359,9 +361,9 @@ int main() {
     vis.target_type = TARGET_ORANGE_CASUALTY;
     vis.flags = VIS_FLAG_TARGET_VALID | VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR;
     vis.target_err_x_mrad = -245;
-    vis.target_dist_mm = 310;
+    vis.target_bottom_y = 212;
     vis.home_err_x_mrad = 180;
-    vis.home_dist_mm = 1120;
+    vis.home_bottom_y = 198;
     vis.corral_green_cnt = 1;
     vis.corral_black_cnt = 2;
     vis.corral_orange_cnt = 0;
@@ -417,9 +419,9 @@ int main() {
                 target_type=TARGET_ORANGE_CASUALTY,
                 flags=VIS_FLAG_TARGET_VALID | VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR,
                 target_err_x_mrad=-245,
-                target_dist_mm=310,
+                target_bottom_y=212,
                 home_err_x_mrad=180,
-                home_dist_mm=1120,
+                home_bottom_y=198,
                 corral_green_cnt=1,
                 corral_black_cnt=2,
                 corral_orange_cnt=0,
@@ -456,7 +458,17 @@ int main() {
         decoded_frames = parser.feed(cpp_vis_bytes + cpp_tel_bytes)
         self.assertEqual(len(decoded_frames), 2)
         self.assertEqual(decode_vision_state(decoded_frames[0]).target_err_x_mrad, -245)
+        self.assertEqual(decode_vision_state(decoded_frames[0]).target_bottom_y, 212)
+        self.assertEqual(decode_vision_state(decoded_frames[0]).home_bottom_y, 198)
         self.assertEqual(decode_telemetry(decoded_frames[1]).yaw_cdeg, -9050)
+
+        # Legacy v1 (0x01) frame carrying valid CRC16 must be rejected so mm/pixel frames never mix.
+        legacy = bytearray(py_vis_bytes)
+        legacy[2] = 0x01
+        legacy_crc = crc16_ccitt(bytes(legacy[2:-2]))
+        legacy[-2] = legacy_crc & 0xFF
+        legacy[-1] = (legacy_crc >> 8) & 0xFF
+        self.assertEqual(parser.feed(bytes(legacy)), [])
 
 
 class MaixcamVisionAndUITest(unittest.TestCase):
@@ -475,13 +487,43 @@ class MaixcamVisionAndUITest(unittest.TestCase):
                     f"Stock LAB bands overlap: {names[i]} vs {names[j]}",
                 )
 
-    def test_geometry_validation_reaches_capture_distance_and_rejects_unreachable(self) -> None:
-        self.assertLess(self.cfg.min_reachable_far_distance_mm(), 210)
-        self.assertLessEqual(self.proc.estimate_far_distance_mm(200), 200)
+    def test_geometry_validation_checks_bottom_y_bounds_and_ignores_legacy_keys(self) -> None:
+        import json as _json
+        import tempfile as _tempfile
 
-        bad_cfg = RescueVisionConfig(far_horizon_y=50, far_dist_k=42000.0)
+        self.cfg.validate()
+        with _tempfile.TemporaryDirectory() as tmp:
+            legacy_path = Path(tmp) / "legacy_config.json"
+            legacy_path.write_text(
+                _json.dumps({"far_horizon_y": 40, "far_dist_k": 34000.0, "frame_height": 224}),
+                encoding="utf-8",
+            )
+            loaded = RescueVisionConfig.load(legacy_path)
+            loaded.validate()
+            self.assertFalse(hasattr(loaded, "far_horizon_y"))
+            self.assertFalse(hasattr(loaded, "far_dist_k"))
+
+        short_cfg = RescueVisionConfig(
+            frame_width=320,
+            frame_height=200,
+            far_lane_roi=[80, 100, 100, 80],
+            near_corral_roi=[30, 100, 100, 80],
+            near_sweep_roi=[200, 100, 50, 80],
+            near_drop_roi=[24, 0, 100, 60],
+        )
         with self.assertRaises(ValueError):
-            bad_cfg.validate(target_capture_dist_mm=210, home_drop_dist_mm=230)
+            short_cfg.validate()
+        with self.assertRaises(ValueError):
+            self.cfg.validate(target_capture_bottom_y=0)
+
+        st_edge = self.proc.process(
+            [Blob("green", 150, 200, 20, 60, 1200)],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_RED,
+            first_green_unlocked=False,
+        )
+        self.assertEqual(st_edge.target_bottom_y, self.cfg.frame_height)
 
     def test_far_view_first_green_priority_and_rear_clear_defaults_false(self) -> None:
         blobs = [
@@ -494,6 +536,7 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertEqual(st1.camera_view, CAMERA_VIEW_FAR)
         self.assertTrue(st1.flags & VIS_FLAG_TARGET_VALID)
         self.assertEqual(st1.target_type, TARGET_GREEN_MATERIAL)
+        self.assertEqual(st1.target_bottom_y, 132)
         self.assertGreater(st1.target_err_x_mrad, 0)
         self.assertFalse(st1.flags & VIS_FLAG_REAR_CLEAR)
 
@@ -760,6 +803,52 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         )
         self.assertFalse(st_haz.flags & VIS_FLAG_DROP_PATH_CLEAR)
 
+    def test_near_drop_path_clear_without_home_or_ramp_blocks_front_cyan(self) -> None:
+        cfg = RescueVisionConfig(
+            frame_width=320,
+            frame_height=224,
+            near_corral_roi=[30, 80, 236, 144],
+            near_drop_roi=[24, 0, 256, 72],
+            vision_backend="hybrid",
+            hybrid_lab_unknown_backup=False,
+        )
+        proc = RescueVisionProcessor(cfg)
+        green_in_corral = Blob("green", 110, 140, 60, 60, 3600, from_yolo=True, score=0.9)
+
+        # Even when home zone and purple ramp are clipped off the top edge in NEAR view,
+        # clean front-of-gate area keeps VIS_FLAG_DROP_PATH_CLEAR=True.
+        st_clear = proc.process(
+            [green_in_corral], True, True, TEAM_BLUE, False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True,
+        )
+        self.assertTrue(st_clear.flags & VIS_FLAG_DROP_PATH_CLEAR)
+        self.assertEqual(st_clear.corral_green_cnt, 1)
+
+        # Unknown speck in front does NOT false-block when hybrid_lab_unknown_backup=False.
+        unk_front = Blob("unknown", 130, 20, 18, 18, 324)
+        st_unk = proc.process(
+            [green_in_corral, unk_front], True, True, TEAM_BLUE, False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True,
+        )
+        self.assertTrue(st_unk.flags & VIS_FLAG_DROP_PATH_CLEAR)
+
+        # Cyan hazard in near_drop_roi (front of gate) strictly blocks VIS_FLAG_DROP_PATH_CLEAR even without home/ramp.
+        cyan_front = Blob("cyan", 130, 18, 40, 40, 1600, from_yolo=True, score=0.85)
+        st_cyan = proc.process(
+            [green_in_corral, cyan_front], True, True, TEAM_BLUE, False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True,
+        )
+        self.assertFalse(st_cyan.flags & VIS_FLAG_DROP_PATH_CLEAR)
+        self.assertEqual(st_cyan.corral_cyan_cnt, 0)
+
+        # Cyan hazard sitting in the 8 px front-bar seam (y=72..80) is also caught via corridor_roi.
+        cyan_seam = Blob("cyan", 130, 68, 24, 16, 384, from_yolo=True, score=0.85)
+        st_seam = proc.process(
+            [green_in_corral, cyan_seam], True, True, TEAM_BLUE, False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True,
+        )
+        self.assertFalse(st_seam.flags & VIS_FLAG_DROP_PATH_CLEAR)
+
     def test_home_half_match_checks_full_corral_width_and_opponent_zone(self) -> None:
         blobs = [
             Blob("red_zone", 100, 70, 220, 100, 12000),
@@ -954,6 +1043,103 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertEqual(close_states[6].corral_cyan_cnt, 1)
         self.assertFalse(bool(close_states[6].flags & VIS_FLAG_CORRAL_SAFE))
         self.assertEqual((close_states[9].flags & VIS_FLAG_SETTLE_GEN_MASK) >> VIS_FLAG_SETTLE_GEN_SHIFT, 1)
+
+    def test_pro_fill_light_follows_near_pitch_state_and_turns_off_on_stale_or_exit(self) -> None:
+        # 1. Config validation rejects empty pin/gpio when fill_light_on_near=True.
+        with self.assertRaises(ValueError):
+            RescueVisionConfig(fill_light_on_near=True, fill_light_pin="").validate()
+        RescueVisionConfig(fill_light_on_near=False, fill_light_pin="", fill_light_gpio="").validate()
+
+        # 2. FillLightController handles disabled mode and pinmap error gracefully.
+        pinmap_calls: list[tuple[str, str]] = []
+        gpio_writes: list[int] = []
+
+        class _FakeGpioPin:
+            def __init__(self, name: str, mode: int) -> None:
+                self.name = name
+                self.mode = mode
+
+            def value(self, v: int) -> None:
+                gpio_writes.append(int(v))
+
+        fake_gpio_mod = SimpleNamespace(Mode=SimpleNamespace(OUT=1), GPIO=_FakeGpioPin)
+
+        def _fake_check_raise(ret, msg: str = "") -> None:
+            if ret != 0:
+                raise RuntimeError(f"{msg}: {ret}")
+
+        fake_err_mod = SimpleNamespace(Err=SimpleNamespace(ERR_NONE=0), check_raise=_fake_check_raise)
+
+        disabled_ctrl = maix_main.FillLightController(
+            "B3",
+            "GPIOB3",
+            enabled=False,
+            gpio_mod=fake_gpio_mod,
+            pinmap_mod=SimpleNamespace(set_pin_function=lambda p, g: pinmap_calls.append((p, g)) or 0),
+            err_mod=fake_err_mod,
+        )
+        self.assertFalse(disabled_ctrl.available)
+        self.assertEqual(pinmap_calls, [])
+        self.assertFalse(disabled_ctrl.set_enabled(True))
+        self.assertEqual(gpio_writes, [])
+
+        err_ctrl = maix_main.FillLightController(
+            "B3",
+            "GPIOB3",
+            enabled=True,
+            gpio_mod=fake_gpio_mod,
+            pinmap_mod=SimpleNamespace(set_pin_function=lambda p, g: -1),
+            err_mod=fake_err_mod,
+        )
+        self.assertFalse(err_ctrl.available)
+        self.assertIsNotNone(err_ctrl.init_error)
+        self.assertFalse(err_ctrl.set_enabled(True))
+
+        # 3. End-to-end run_maixcam(): FAR -> NEAR (unsettled) -> NEAR (settled) -> FAR -> NEAR -> stale -> NEAR exit.
+        tel_far = encode_telemetry(1, Telemetry(status_flags=TEL_FLAG_CAMERA_SETTLED))
+        tel_near_moving = encode_telemetry(2, Telemetry(status_flags=TEL_FLAG_CAMERA_NEAR))
+        tel_near_settled = encode_telemetry(3, Telemetry(status_flags=TEL_FLAG_CAMERA_NEAR | TEL_FLAG_CAMERA_SETTLED))
+        rx_seq = [
+            tel_far,          # t=1.00: FAR -> stays OFF
+            tel_near_moving,  # t=1.06: entering NEAR (before settled) -> turns ON immediately
+            tel_near_settled, # t=1.12: NEAR settled -> stays ON (no duplicate write)
+            tel_far,          # t=1.18: back to FAR -> turns OFF immediately
+            tel_near_settled, # t=1.24: NEAR again -> turns ON
+            b"",              # t=3.00: telemetry stale (> 1.5s) -> turns OFF safely
+            tel_near_settled, # t=3.06: telemetry resumes in NEAR -> turns ON, then exits -> finally turns OFF
+        ]
+        mono_seq = [0.0, 1.00, 1.06, 1.12, 1.18, 1.24, 3.00, 3.06]
+        frames = [SimpleNamespace(resize=lambda *_: None) for _ in rx_seq]
+        pinmap_calls.clear()
+        gpio_writes.clear()
+
+        def _fake_set_pin(pin: str, func: str) -> int:
+            pinmap_calls.append((pin, func))
+            return 0
+
+        fake_maix = SimpleNamespace(
+            app=SimpleNamespace(need_exit=iter([False] * len(rx_seq) + [True]).__next__),
+            camera=SimpleNamespace(Camera=lambda *_a, **_k: SimpleNamespace(read=iter(frames).__next__, buff_num=3)),
+            display=SimpleNamespace(Display=lambda: SimpleNamespace(width=lambda: 480, height=lambda: 640, show=lambda _: None)),
+            pinmap=SimpleNamespace(set_pin_function=_fake_set_pin),
+            gpio=fake_gpio_mod,
+            err=fake_err_mod,
+            touchscreen=SimpleNamespace(TouchScreen=lambda: SimpleNamespace(read=lambda: (0, 0, False))),
+            uart=SimpleNamespace(UART=lambda *_: SimpleNamespace(read=iter(rx_seq).__next__, write=lambda _: None)),
+        )
+
+        with (
+            patch.dict(sys.modules, {"maix": fake_maix}),
+            patch.object(maix_main, "time", SimpleNamespace(monotonic=iter(mono_seq).__next__)),
+            patch.object(maix_main, "extract_blobs_from_maix_image", return_value=[]),
+            patch.object(maix_main, "_extract_motion_grid", return_value=[0] * (16 * 12)),
+            patch.object(maix_main, "render_touch_overlay"),
+        ):
+            maix_main.run_maixcam()
+
+        self.assertIn(("B3", "GPIOB3"), pinmap_calls)
+        # Startup OFF -> NEAR ON -> FAR OFF -> NEAR ON -> stale OFF -> NEAR ON -> exit cleanup OFF.
+        self.assertEqual(gpio_writes, [0, 1, 0, 1, 0, 1, 0])
 
 
 if __name__ == "__main__":

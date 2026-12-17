@@ -54,8 +54,8 @@ static const Enum_Motor_DJI_ID M2006_ID[2] = {Motor_DJI_ID_0x201, Motor_DJI_ID_0
 static const float M2006_Direction[2] = {-1.0f, 1.0f};
 static const float M2006_Forward_Rpm = 75.0f; // 原装36:1减速箱输出轴转速（整体提速1.5倍）
 static const float M2006_Acceleration_Rpm_Per_S = 75.0f;
-// C610驱动的扭矩输入为输出轴 Nm。0.9 Nm 约对应 5 A 电流指令。
-static const float M2006_Torque_Limit = 0.9f;
+// C610驱动的扭矩输入为输出轴 Nm。1.2 Nm 约对应 6.7 A 电流指令（C610 额定 10 A 内）。
+static const float M2006_Torque_Limit = 1.2f;
 static const uint32_t M2006_Feedback_Timeout_Ms = 100U;
 static Class_Motor_DJI_C610 M2006[2];
 static volatile uint32_t M2006_Last_Feedback_Ms[2] = {};
@@ -91,7 +91,7 @@ static const Struct_Chassis_Config Chassis_Drive_Config = {
     M2006_Torque_Limit,
     0.78f,
     0.35f,
-    600U,
+    1200U,
     120.0f * BASIC_MATH_RPM_TO_RADPS,  // 手动驾驶轮速指令爬升率。
 };
 static Class_Chassis_Drive Chassis_Drive(Chassis_Drive_Config, 40.0f, 40.0f);
@@ -111,19 +111,21 @@ static constexpr uint16_t Remote_Knob_Pulse_Us(uint16_t value)
     return static_cast<uint16_t>(Servo_Min_Us + (pulse_range * offset + knob_range / 2U) / knob_range);
 }
 
-static constexpr uint16_t Gate_Open_Us = 2100U;                        // 抬杆。
-static constexpr uint16_t Gate_Closed_Us = Remote_Knob_Pulse_Us(1017U);  // CH7 前杆水平。
-static constexpr uint16_t Pitch_Far_Us = 1300U;                        // 平视。
-static constexpr uint16_t Pitch_Near_Us = 900U;                        // 俯视。
-static constexpr uint16_t Pitch_Open_Gate_Min_Us = 1150U;              // 抬杆时允许追踪的最低俯仰脉宽。
-static constexpr uint16_t Pitch_Open_Gate_Max_Us = 1550U;              // 抬杆时允许追踪的最高俯仰脉宽。
-static constexpr uint16_t Pitch_Mid_Us = Pitch_Open_Gate_Min_Us;       // CH6 中间位置（与抬杆俯仰下限 1150 us 对齐）。
+static constexpr uint16_t Gate_Open_Us = 2100U;                        // 远视态抬杆（完全开框）。
+static constexpr uint16_t Gate_Open_Near_Us = 1928U;                   // 低头态抬杆最大角度（实测不撞低头相机）。
+static constexpr uint16_t Gate_Closed_Us = Remote_Knob_Pulse_Us(1017U);  // CH7 前杆水平闭框（1513 us）。
+static constexpr uint16_t Pitch_Far_Us = 1310U;                        // 平视（串口滑块实测标定）。
+static constexpr uint16_t Pitch_Near_Us = 1000U;                       // 俯视（串口滑块实测标定）。
+static constexpr uint16_t Pitch_Open_Gate_Min_Us = 1150U;              // 前杆高于 1928 us 时的俯仰防撞下限。
+static constexpr uint16_t Pitch_Open_Gate_Max_Us = 1550U;              // 前杆高于 1928 us 时的俯仰追踪上限。
+static constexpr uint16_t Pitch_Mid_Us = Pitch_Open_Gate_Min_Us;       // CH6 中间位置（与防撞分界 1150 us 对齐）。
 static const Struct_Servo_Config Gate_Servo_Config = {Servo_Min_Us, Servo_Max_Us, Gate_Open_Us, 2000.0f, 120U};
 static const Struct_Servo_Config Pitch_Servo_Config = {Servo_Min_Us, Servo_Max_Us, Pitch_Far_Us, 1800.0f, 150U};
 static Class_PWM_Servo Gate_Servo;
 static Class_PWM_Servo Pitch_Servo;
 static bool Servos_Started = false;
 static bool Servos_Fault_Latched = false;
+static bool Gate_Above_Near_Safe = true;                               // 记录前杆是否位于 > 1928 us 高位区（含未稳住回落段）。
 
 
 static Class_Rescue_Mission Rescue_Mission;
@@ -955,14 +957,23 @@ static uint16_t Remote_Pitch_Switch_Us(uint16_t value)
     return Pitch_Far_Us;
 }
 
+static uint16_t Desired_Gate_Pulse_Us(bool gate_closed, uint16_t pitch_us)
+{
+    if (gate_closed)
+    {
+        return Gate_Closed_Us;
+    }
+    return (pitch_us < Pitch_Open_Gate_Min_Us) ? Gate_Open_Near_Us : Gate_Open_Us;
+}
+
 static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context &ctx)
 {
     const Struct_Drive_Sensor_Snapshot &snap = *ctx.snap;
-    const uint16_t desired_gate_us = Rescue_Mission.Is_Gate_Closed_Cmd() ? Gate_Closed_Us : Gate_Open_Us;
     const bool pitch_tracking_prev = Rescue_Mission.Is_Pitch_Track_Active();
     const uint16_t desired_pitch_us =
         pitch_tracking_prev ? Rescue_Mission.Get_Pitch_Track_Us()
                             : (Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us);
+    const uint16_t desired_gate_us = Desired_Gate_Pulse_Us(Rescue_Mission.Is_Gate_Closed_Cmd(), desired_pitch_us);
 
     ctx.prev_state = Rescue_Mission.Get_State();
     Struct_Sbus_Input remote_input{};
@@ -997,6 +1008,8 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
         (pitch_tracking_prev || (Pitch_Servo.Is_Settled() && (Pitch_Servo.Get_Target_Us() == desired_pitch_us)));
     mission_in.forward_delta_m = ctx.forward_delta_m;
     mission_in.yaw_delta_rad = ctx.yaw_delta_rad;
+    mission_in.heading_rad = snap.heading;
+    mission_in.heading_valid = snap.attitude_fresh && std::isfinite(snap.heading);
     mission_in.motor_feedback_seq[0] = snap.fb_seq[0];
     mission_in.motor_feedback_seq[1] = snap.fb_seq[1];
     mission_in.motor_feedback_ms[0] = snap.fb_ms[0];
@@ -1027,26 +1040,49 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
         const bool remote_actuators = remote_selected && Remote_Drive.Has_Actuator_Control();
         const bool gate_closed = remote_actuators ? remote_input.left_switch < Class_Remote_Drive::Switch_Low_Threshold
                                                   : ctx.cmd.gate_closed;
-        // 联锁规则：抬杆时俯仰限位在 [1150, 1550] us（允许上下追踪但不低于 1150 us）；
-        // 前杆完全放平到位后允许全范围俯视；请求抬杆时若相机低于 1150 us 则先抬回再抬杆。
-        const bool gate_is_flat = gate_closed && Gate_Servo.Is_Settled() &&
-                                  (Gate_Servo.Get_Target_Us() == Gate_Closed_Us) &&
-                                  (Gate_Servo.Get_Current_Us() == Gate_Closed_Us);
         const uint16_t mission_pitch_us =
             ctx.cmd.pitch_track_active ? ctx.cmd.pitch_track_us
                                        : (ctx.cmd.camera_near ? Pitch_Near_Us : Pitch_Far_Us);
         const uint16_t requested_pitch_us = remote_actuators ? Remote_Pitch_Switch_Us(remote_input.right_switch)
                                                              : mission_pitch_us;
-        const uint16_t safe_pitch_us =
-            gate_is_flat ? requested_pitch_us
-                         : std::clamp<uint16_t>(requested_pitch_us, Pitch_Open_Gate_Min_Us, Pitch_Open_Gate_Max_Us);
-        const bool camera_safe_for_open = (Pitch_Servo.Get_Current_Us() >= Pitch_Open_Gate_Min_Us);
-        const bool effective_gate_closed = gate_closed || !camera_safe_for_open;
 
-        Gate_Servo.Set_Target_Us(effective_gate_closed ? Gate_Closed_Us : Gate_Open_Us);
+        // 分态限高与防撞联锁：
+        // 1. 远视态（俯仰 >= 1150 us）抬杆至 Gate_Open_Us (2100 us)；低头态（俯仰 < 1150 us）抬杆限至 Gate_Open_Near_Us (1928 us)；放下统一为 Gate_Closed_Us (1513 us)。
+        // 2. 前杆处于 > 1928 us 高位区（或从高位回落尚未稳住）期间，俯仰限制在 [1150, 1550] us，待前杆回落至 <= 1928 us 并稳住后再允许低头。
+        // 3. 相机当前 < 1150 us 时若请求抬杆到 > 1928 us，前杆先停在 1928 us，待相机抬回 >= 1150 us 后再继续抬至 2100 us。
+        if (Gate_Servo.Get_Current_Us() > Gate_Open_Near_Us || Gate_Servo.Get_Target_Us() > Gate_Open_Near_Us)
+        {
+            Gate_Above_Near_Safe = true;
+        }
+        else if (Gate_Servo.Is_Settled())
+        {
+            Gate_Above_Near_Safe = false;
+        }
+
+        const uint16_t raw_gate_target_us = Desired_Gate_Pulse_Us(gate_closed, requested_pitch_us);
+        const bool camera_high_for_full_open = (Pitch_Servo.Get_Current_Us() >= Pitch_Open_Gate_Min_Us);
+        const uint16_t safe_gate_us =
+            (raw_gate_target_us > Gate_Open_Near_Us && !camera_high_for_full_open)
+                ? Gate_Open_Near_Us
+                : raw_gate_target_us;
+
+        if (safe_gate_us > Gate_Open_Near_Us)
+        {
+            Gate_Above_Near_Safe = true;
+        }
+        const uint16_t safe_pitch_us =
+            Gate_Above_Near_Safe
+                ? std::clamp<uint16_t>(requested_pitch_us, Pitch_Open_Gate_Min_Us, Pitch_Open_Gate_Max_Us)
+                : requested_pitch_us;
+
+        Gate_Servo.Set_Target_Us(safe_gate_us);
         Pitch_Servo.Set_Target_Us(safe_pitch_us);
         Gate_Servo.Update_1ms();
         Pitch_Servo.Update_1ms();
+    }
+    else if (!Servos_Started || Servos_Fault_Latched)
+    {
+        Gate_Above_Near_Safe = true;
     }
 }
 
@@ -1237,11 +1273,11 @@ static void Drive_Publish_Telemetry_And_Led_Locked(const Struct_Drive_Commit_Con
     tel.run_mode = Rescue_Mission.Get_Run_Mode();
 
     const bool pub_rx_ok = ctx.uart_rx_healthy && Vision_Channel_Is_Live_Ok(Vision_Rx_Channels[Active_Vision_Transport]);
-    const uint16_t pub_gate_us = Rescue_Mission.Is_Gate_Closed_Cmd() ? Gate_Closed_Us : Gate_Open_Us;
     const bool pub_pitch_tracking = Rescue_Mission.Is_Pitch_Track_Active();
     const uint16_t pub_pitch_us =
         pub_pitch_tracking ? Rescue_Mission.Get_Pitch_Track_Us()
                            : (Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us);
+    const uint16_t pub_gate_us = Desired_Gate_Pulse_Us(Rescue_Mission.Is_Gate_Closed_Cmd(), pub_pitch_us);
     uint16_t status_flags = 0U;
     if (Rescue_Mission.Is_Config_Locked()) { status_flags |= TEL_FLAG_CONFIG_LOCKED; }
     if (ctx.battery_ready) { status_flags |= TEL_FLAG_BATTERY_OK; }
@@ -1499,6 +1535,7 @@ void Task_Init()
 
     // 50 Hz 三线 PWM 舵机初始化（预装 50 Hz 周期与安全脉宽，但保持停波直到电池电压采样校验通过）。
     Servos_Started = false;
+    Gate_Above_Near_Safe = true;
     Servos_Fault_Latched =
         !(Gate_Servo.Init(&htim1, TIM_CHANNEL_1, Gate_Servo_Config, false) &&
           Pitch_Servo.Init(&htim2, TIM_CHANNEL_1, Pitch_Servo_Config, false));

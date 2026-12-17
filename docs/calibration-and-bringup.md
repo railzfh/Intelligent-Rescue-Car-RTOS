@@ -2,7 +2,7 @@
 
 本指南面向实车装调与比赛现场操作，覆盖接线安全红线、首次上电自检、舵机与底盘参数标定、视觉几何/阈值调整，以及灯光/遥测故障码速查。
 
-> 固件源码中的当前标定常量位于 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L51-L125) 与 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L47-L98)；视觉端参数位于 [maixcam/config.json](../maixcam/config.json)。
+> 固件源码中的当前标定常量位于 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L51-L128) 与 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L47-L102)；视觉端参数位于 [maixcam/config.json](../maixcam/config.json)。
 
 ---
 
@@ -25,6 +25,7 @@
 | 通信方式 A（优先） | `PA11 / PA12`（USB-C） | MaixCAM USB-C（切换为 **USB Host** 模式） | MaixCAM 识别 `/dev/ttyACM0` |
 | 通信方式 B（备选） | `PA9 (TX)` / `PA10 (RX)` / `GND` | MaixCAM `A18 (UART1_RX)` / `A19 (UART1_TX)` / `GND` | `115200 8N1`，**严禁跨接 5V/3.3V 电源线** |
 | SBUS 遥控接收机 | `PD2`（`UART5_RX` / `SBUS_TX__UART_RX`） | 接收机 SBUS 信号与地线 | `100000 8E2` DMA 接收，超时 `50 ms`；仅 `BENCH 1M` 待机使能 |
+| 调试串口（按需启用） | `PE2 (RX)` / `PE3 (TX)`（`USART10`） | DAPLink 虚拟串口 | `115200 8N1` DMA 已初始化且默认空闲；仅排障时按需临时添加调试输出，完成后及时清理 |
 | 一键启动按键 | `PA15`（`KEY__INPUT`） | 板载 USER KEY | 低有效，25 ms 消抖，上电按住须先松开 |
 | 状态灯 / 蜂鸣器 | `PA7`（WS2812 / `SPI6`）、`PB15`（`TIM12_CH2`） | 板载外设 | 灯色与鸣叫含义见第 5 节 |
 
@@ -62,15 +63,16 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 
 1. 在 MaixCAM 触屏点击 `MODE` 切换至 `BENCH 1M`（`RESCUE_MODE_BENCH_STRAIGHT`），**不要按 `PA15`**。
 2. 点击 `GATE` 与 `PITCH` 按钮，分别切换前杆的 `OPEN / CLOSED` 与俯仰舵机的 `FAR / NEAR` 端点，观察舵机转向、行程与排针 5 V 压降。
-3. 装上连杆后检查两端不会顶死。用 CH7、CH8 调到目标位置，确认行程后将读数填入 [舵机标定参数](../User_File/4_Task/tsk_config_and_callback.cpp#L102-L122)（自动任务、MaixCAM 台架切换与遥控共用端点）。程序将 `200–1800` 线性映射到 `900–2100 µs`，并四舍五入到整数微秒；两路软件脉宽限位为 `[900, 2100] µs`。
+3. 装上连杆后检查两端不会顶死。用 CH7、CH8 调到目标位置，确认行程后将读数填入 [舵机标定参数](../User_File/4_Task/tsk_config_and_callback.cpp#L102-L128)（自动任务、MaixCAM 台架切换与遥控共用端点）。程序将 `200–1800` 线性映射到 `900–2100 µs`，并四舍五入到整数微秒；两路软件脉宽限位为 `[900, 2100] µs`。
 
-| 舵机位置 | 实测遥控读数 | 目标脉宽 |
+| 舵机位置 | 实测标定方式 | 目标脉宽 |
 |---|---:|---:|
 | 前杆水平（闭框） | CH7 `1017` | `1513 µs` |
-| 前杆抬起（开框） | 直接标定 | `2100 µs` |
-| 相机平视（`FAR`） | 直接标定 | `1300 µs` |
-| 相机俯视（`NEAR`） | 直接标定 | `900 µs` |
-| 相机中间位置 | 与抬杆俯仰下限对齐 | `1150 µs` |
+| 前杆远视态抬起（全开） | 直接标定 | `2100 µs` |
+| 前杆低头态抬起（限高） | USART10 串口滑块实测 | `1928 µs` |
+| 相机平视（`FAR`） | USART10 串口滑块实测 | `1310 µs` |
+| 相机俯视（`NEAR`） | USART10 串口滑块实测 | `1000 µs` |
+| 相机防撞分界位（中位） | 高位抬杆俯仰下限 | `1150 µs` |
 
 首次输出 PWM 时没有实际轴角反馈，断电后若位置被动改变，上电回到初始位的速度由舵机自身决定。
 
@@ -82,8 +84,8 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 |---|---|---|
 | CH3 | 200–1800，中心 1000 | 左摇杆上下控制前后。手动线速度指令上限 `0.15 m/s`（约 `55 rpm`，当前底盘最高转速上限 `75 rpm` / 约 `0.205 m/s`） |
 | CH4 | 600–1400，中心 1000 | 左摇杆左右控制转向，角速度上限 `0.60 rad/s` |
-| CH5 | 200 / 1000 / 1800 | 前杆水平 `1513 µs` / 前杆抬起 `2100 µs` / 遥控失能 |
-| CH6 | 200 / 1000 / 1800 | 相机俯视 `900 µs` / 中间 `1150 µs` / 平视 `1300 µs` |
+| CH5 | 200 / 1000 / 1800 | 前杆水平 `1513 µs` / 前杆抬起（远视 `2100 µs`、低头 `1928 µs`） / 遥控失能 |
+| CH6 | 200 / 1000 / 1800 | 相机俯视 `1000 µs` / 中间 `1150 µs` / 平视 `1310 µs` |
 
 上表中的 CH7 和 CH8 读数来自端点标定。手动驾驶轮速指令爬升率为 `120 rpm/s`（从零升到纯直行上限 `0.15 m/s` / 约 `55 rpm` 约需 `0.46 s`）。退出手动时，两路舵机恢复任务目标。
 
@@ -95,10 +97,10 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 2. **等效轮距与 LADRC 增益**：
    - `Drive_Effective_Track_Width_M`（当前 `0.22f`）：若原地差速转向角速度偏慢/偏快或履带滑移明显，可按实测微调；定角转向由 `BMI088` 航向闭环主导，轮距主要影响前馈与曲率混控。
    - 左右轮 `b0` 模型增益（默认均为 `40.0f`）可在 [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L84-L97) 分别微调。
-3. **赛场关键距离参数**（位于 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L97)）：
-   - `bump_cross_distance_m`（`0.55 m`）：越过出发区前 3 根 `300×60×10 mm` 减速带距离。
-   - `target_capture_dist_mm`（`175 mm`）、`capture_creep_distance_m`（`0.08 m`）与 `home_drop_dist_mm`（`190 mm`）：进入抓货补蹭/安全区推货的触发距离（须大于 `config.json` 中 `min_reachable_far_distance_mm()`，否则 `cfg.validate()` 会拒绝启动）。
-   - `drop_push_distance_m`（`0.34 m`）、`drop_backout_distance_m`（`-0.30 m`）与 `drop_turn_away_rad`（`~150°`）：越过 `20 mm` 紫色三角斜坡推距、卸货后倒车脱离距离与转身脱离角。
+3. **赛场关键距离参数**（位于 [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L102)）：
+   - `bump_cross_distance_m`（`0.75 m`、`0.20 m/s`）：越过出发区前 3 根 `300×60×10 mm` 减速带距离（含履带打滑裕量，且打断后自动按剩余距离续跑）。
+   - `target_capture_bottom_y`（`211 px`）、`capture_creep_distance_m`（`0.08 m`）与 `home_drop_bottom_y`（`198 px`）：进入抓货补蹭/安全区推货的触发底边像素线（`320×224` 下须位于 `1..frame_height`，否则 `cfg.validate()` 会拒绝启动；已移除旧版 `far_dist_k` / `far_horizon_y`）。
+   - `drop_push_distance_m`（`0.40 m`）、`drop_backout_distance_m`（`-0.35 m`）与 `drop_turn_away_rad`（`~150°`）：越过 `20 mm` 紫色三角斜坡推距、卸货后倒车脱离距离与转身脱离角。
 
 ---
 
@@ -112,14 +114,14 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
    - 从场地中央正对本方安全区观察：若“物资半区”在中间 `20 mm` 黑色分隔条**左侧**、“伤员半区”在**右侧**，则保持 `material_half_on_left_red = true` / `material_half_on_left_blue = true`；若镜像相反则改为 `false`。
 3. **核对近视 ROI 像素框（低头 NEAR 档）**：
    - 切至 `BENCH 1M` 并点击 `PITCH` 低头，通过屏幕叠画的 ROI 框肉眼对齐：
-     - `near_corral_roi`（默认 `[88, 128, 144, 96]`）：覆盖前推板 + 左挡杆 + 前杆合围后的围框内腔。
+     - `near_corral_roi`（实机 `config.json` 为 `[30, 108, 236, 116]`）：覆盖前推板 + 左挡杆 + 前杆合围后的围框内腔。
      - `near_sweep_roi`（默认 `[232, 118, 64, 106]`）：覆盖前杆放下时的扫掠路径，确保有异物/浅蓝块时禁止关杆。
-     - `near_drop_roi`（默认 `[40, 20, 240, 108]`）与 `near_ramp_band_y`（默认 `[95, 145]`）：覆盖车前紫坡内沿及卸货确认视野。
+     - `near_drop_roi`（实机 `config.json` 为 `[24, 0, 256, 66]`）与 `near_ramp_band_y`（默认 `[95, 145]`）：覆盖前横杆外侧杆前浅蓝检测及紫坡前缘视野。
 4. **现场光照 LAB 阈值快速校准**：
    - `hybrid` 模式下重点核对 `red_zone`、`blue_zone`、`purple_ramp`、`cyan` 与 `arena_floor_lab`；若开启 6 类 YOLO（`yolo_use_lab_surfaces: false`），也需确保 `black`（用于 20 mm 黑色中线回退定位）与 `purple_ramp`（用于前缘紫坡条提取）在现场光下有效。
    - 若现场反光导致近视 LAB 未知障碍误报偏多，可通过触屏切至 `VIS:YOLO` 临时关闭近视 LAB 兜底；若模型表现异常，一键切至 `VIS:LAB` 回退纯 LAB。
 5. **发车前最终检查（切回 `MATCH` 模式）**：
-   - 触屏选中本轮抽签队色（`RED` / `BLUE`）与出发区（`Z1`~`Z4`）。
+   - 触屏选中本轮抽签队色（`RED` / `BLUE`）与出发区（`Z1`~`Z4`），并按纵深出区摆正车头（`Z1/Z2` 朝场地俯视图下方/南、`Z3/Z4` 朝俯视图上方/北，允许约 `±10°` 摆放误差），供 `BMI088` 在发车瞬间锁存己方安全区垂直入坡航向用于逼近对正；若 `Z` 未选或反摆 `180°`，对正偏置会自动退回 `0` 保持纯视觉逼近。
    - 首轮求稳建议保持 `LOAD:1`（`max_materials_per_trip = 1`），首单与混运稳定后再开 `2` 或 `3`。
    - 确认 DM-MC02 板载 WS2812 **常亮**（非闪烁）本方队色，HUD 无故障码且显示 `SETUP`。
    - 裁判发令后，**仅按一次 `PA15 USER KEY`** 启动比赛，随后切勿再触碰车体或屏幕。

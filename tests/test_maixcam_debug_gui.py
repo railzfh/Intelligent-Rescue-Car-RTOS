@@ -1,0 +1,726 @@
+"""End-to-end tests for MaixCAM HTTP debug server, PC client, snapshot I/O, and PyQt6 GUI."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from maixcam import debug_server as maix_debug_server
+from maixcam import main as maix_main
+from maixcam.config import RescueVisionConfig
+from maixcam.debug_server import (
+    MaixDebugServer,
+    PendingCommand,
+    apply_config_updates,
+    detect_local_ipv4s,
+    encode_image_jpeg,
+    serialize_frame_meta,
+)
+from maixcam.protocol import (
+    MSG_BENCH_ACTUATOR,
+    MSG_SET_CONFIG,
+    RescueProtocolParser,
+    TEAM_BLUE,
+    TEL_FLAG_CAMERA_NEAR,
+    TEL_FLAG_CAMERA_SETTLED,
+    TEL_FLAG_CONFIG_LOCKED,
+    TEL_FLAG_GATE_SETTLED,
+    Telemetry,
+    VisionState,
+    encode_telemetry,
+)
+from maixcam.ui import TouchUIController
+from maixcam.vision import Blob
+from tools.maixcam_client import (
+    MaixClientError,
+    MaixDebugClient,
+    SshTunnelManager,
+    discover_maixcam_devices,
+    load_snapshot_bundle,
+    pixel_bearing_mrad,
+    save_snapshot_bundle,
+)
+
+# Minimal valid 1x1 JPEG payload for testing JPEG transport and Qt decoding.
+_FAKE_JPEG = (
+    b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    b"\xff\xdb\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t\x08\n\x0c"
+    b"\x14\r\x0c\x0b\x0b\x0c\x19\x12\x13\x0f\x14\x1d\x1a\x1f\x1e\x1d\x1a\x1c"
+    b"\x1c $.' \",#\x1c\x1c(7),01444\x1f'9=82<.342\xff\xc0\x00\x0b\x08\x00\x01"
+    b"\x00\x01\x01\x01\x11\x00\xff\xc4\x00\x14\x00\x01\x00\x00\x00\x00\x00\x00"
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\t\xff\xc4\x00\x14\x10\x01\x00\x00"
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xda\x00\x08"
+    b"\x01\x01\x00\x00?\x00T\xdf\xff\xd9"
+)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _FakeEncodedJpeg:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def to_bytes(self, copy: bool = True) -> bytes:
+        _ = copy
+        return self._data
+
+
+class _FakeCamImage:
+    def __init__(self, jpeg_data: bytes = _FAKE_JPEG) -> None:
+        self._jpeg = jpeg_data
+        self.to_jpeg_calls = 0
+
+    def resize(self, *_args, **_kwargs):
+        return self
+
+    def to_jpeg(self, quality: int = 85):
+        _ = quality
+        self.to_jpeg_calls += 1
+        return _FakeEncodedJpeg(self._jpeg)
+
+
+class MaixcamDebugServerAndGuiTest(unittest.TestCase):
+    def test_encode_image_jpeg_supports_maixpy_to_jpeg_and_save_fallback(self) -> None:
+        img = _FakeCamImage()
+        self.assertEqual(encode_image_jpeg(img, quality=80), _FAKE_JPEG)
+        self.assertEqual(img.to_jpeg_calls, 1)
+
+        class _SaveOnlyImg:
+            def save(self, path: str, quality: int = 80) -> None:
+                _ = quality
+                Path(path).write_bytes(_FAKE_JPEG)
+
+        self.assertEqual(encode_image_jpeg(_SaveOnlyImg(), quality=75), _FAKE_JPEG)
+
+    def test_end_to_end_debug_server_snapshot_control_config_and_lock(self) -> None:
+        port = _find_free_port()
+        stop_evt = threading.Event()
+        tx_chunks: list[bytes] = []
+        tx_lock = threading.Lock()
+        tel_lock = threading.Lock()
+        current_tel = [
+            Telemetry(
+                team=0,
+                start_zone=1,
+                battery_mv=24120,
+                status_flags=TEL_FLAG_CAMERA_SETTLED | TEL_FLAG_GATE_SETTLED,
+            )
+        ]
+
+        gpio_writes: list[int] = []
+
+        class _FakeGpioPin:
+            def __init__(self, name: str, mode: int) -> None:
+                self.name = name
+                self.mode = mode
+
+            def value(self, v: int) -> None:
+                gpio_writes.append(int(v))
+
+        fake_gpio = SimpleNamespace(Mode=SimpleNamespace(OUT=1), GPIO=_FakeGpioPin)
+        fake_err = SimpleNamespace(Err=SimpleNamespace(ERR_NONE=0), check_raise=lambda ret, msg="": None)
+
+        frame_img = _FakeCamImage(_FAKE_JPEG)
+        seq_counter = [0]
+
+        def _uart_read() -> bytes:
+            with tel_lock:
+                tel = current_tel[0]
+            seq_counter[0] = (seq_counter[0] + 1) & 0xFF
+            return encode_telemetry(seq_counter[0], tel)
+
+        def _uart_write(data: bytes) -> None:
+            with tx_lock:
+                tx_chunks.append(data)
+
+        def _cam_read():
+            time.sleep(0.01)
+            return frame_img
+
+        fake_maix = SimpleNamespace(
+            app=SimpleNamespace(need_exit=stop_evt.is_set),
+            camera=SimpleNamespace(Camera=lambda *_a, **_k: SimpleNamespace(read=_cam_read, buff_num=3)),
+            display=SimpleNamespace(Display=lambda: SimpleNamespace(width=lambda: 480, height=lambda: 640, show=lambda _: None)),
+            pinmap=SimpleNamespace(set_pin_function=lambda *_a: 0),
+            gpio=fake_gpio,
+            err=fake_err,
+            touchscreen=SimpleNamespace(TouchScreen=lambda: SimpleNamespace(read=lambda: (0, 0, False))),
+            uart=SimpleNamespace(UART=lambda *_a: SimpleNamespace(read=_uart_read, write=_uart_write)),
+        )
+
+        sample_blobs = [
+            Blob("green", 145, 130, 26, 24, 600, 0.96, from_yolo=True, score=0.91),
+            Blob("red_zone", 50, 30, 180, 70, 11000, 0.87, from_yolo=True, score=0.95, divider_x=140.0),
+        ]
+        motion_calls = [0]
+
+        def _counting_motion(*_a, **_k):
+            motion_calls[0] += 1
+            return [0] * (16 * 12)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = RescueVisionConfig(
+                frame_width=320,
+                frame_height=224,
+                vision_backend="lab",
+                fill_light_on_near=True,
+                debug_server_enabled=True,
+                debug_server_host="127.0.0.1",
+                debug_server_port=port,
+                enable_motion_stall_estimator=False,
+            )
+            cfg.save(cfg_path)
+
+            run_err: list[Exception] = []
+
+            def _runner() -> None:
+                try:
+                    maix_main.run_maixcam(config_path=cfg_path)
+                except Exception as exc:
+                    run_err.append(exc)
+
+            with (
+                patch.dict(sys.modules, {"maix": fake_maix}),
+                patch.object(maix_main, "extract_blobs_from_maix_image", return_value=sample_blobs),
+                patch.object(maix_main, "_extract_motion_grid", side_effect=_counting_motion),
+                patch.object(maix_main, "render_touch_overlay"),
+            ):
+                th = threading.Thread(target=_runner, daemon=True)
+                th.start()
+                client = MaixDebugClient(f"http://127.0.0.1:{port}", timeout_s=2.5)
+                try:
+                    # Wait for server & first frame metadata
+                    status = None
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline:
+                        try:
+                            st = client.get_status()
+                            if st.get("ready"):
+                                status = st
+                                break
+                        except MaixClientError:
+                            pass
+                        time.sleep(0.03)
+                    self.assertIsNotNone(status, f"server not ready; run_err={run_err}")
+                    # Status polling must NOT trigger JPEG encoding!
+                    self.assertEqual(frame_img.to_jpeg_calls, 0)
+
+                    # Motion stall estimator disabled by default -> 0 calls!
+                    self.assertEqual(motion_calls[0], 0)
+
+                    # 1. Request aligned snapshot (JPEG + blobs + telemetry + vision_state)
+                    snap = client.get_snapshot(quality=80)
+                    self.assertTrue(snap["ok"])
+                    self.assertEqual(snap["image_bytes"], _FAKE_JPEG)
+                    self.assertEqual(frame_img.to_jpeg_calls, 1)
+                    meta = snap["meta"]
+                    self.assertEqual(len(meta["blobs"]), 2)
+                    self.assertEqual(meta["blobs"][0]["label"], "green")
+                    self.assertAlmostEqual(meta["blobs"][0]["score"], 0.91, places=2)
+                    self.assertAlmostEqual(meta["blobs"][1]["divider_x"], 140.0, places=1)
+                    self.assertEqual(meta["telemetry"]["battery_mv"], 24120)
+
+                    # 2. Save & reload offline snapshot bundle
+                    bundle_dir = save_snapshot_bundle(Path(tmp) / "snaps", snap, overlay_png_bytes=b"\x89PNGtest")
+                    self.assertTrue((bundle_dir / "raw.jpg").exists())
+                    self.assertTrue((bundle_dir / "meta.json").exists())
+                    self.assertTrue((bundle_dir / "overlay.png").exists())
+                    reloaded = load_snapshot_bundle(bundle_dir)
+                    self.assertEqual(reloaded["image_bytes"], _FAKE_JPEG)
+                    self.assertEqual(reloaded["meta"]["blobs"][0]["label"], "green")
+
+                    # 3. Remote pre-match & bench controls
+                    self.assertTrue(client.send_control({"action": "set_team", "team": "blue"})["ok"])
+                    self.assertTrue(client.send_control({"action": "set_zone", "zone": 3})["ok"])
+                    self.assertTrue(client.send_control({"action": "set_max_mat", "count": 2})["ok"])
+
+                    # Bench actuator rejected in MATCH mode
+                    with self.assertRaises(MaixClientError) as ctx_bench:
+                        client.send_control({"action": "bench_gate", "state": "closed"})
+                    self.assertEqual(ctx_bench.exception.status_code, 409)
+
+                    # Switch to BENCH 1M -> bench gate & pitch succeed
+                    self.assertTrue(client.send_control({"action": "set_mode", "mode": "bench"})["ok"])
+                    self.assertTrue(client.send_control({"action": "bench_gate", "state": "closed"})["ok"])
+                    self.assertTrue(client.send_control({"action": "bench_pitch", "state": "near"})["ok"])
+
+                    # Manual fill light control (ON -> OFF -> ON)
+                    r_on = client.send_control({"action": "set_light", "mode": "on"})
+                    self.assertTrue(r_on["light_on"])
+                    self.assertEqual(gpio_writes[-1], 1)
+                    r_off = client.send_control({"action": "set_light", "mode": "off"})
+                    self.assertFalse(r_off["light_on"])
+                    self.assertEqual(gpio_writes[-1], 0)
+                    r_on2 = client.send_control({"action": "set_light", "mode": "on"})
+                    self.assertTrue(r_on2["light_on"])
+
+                    # 4. Config read & live update (+ save to disk)
+                    cfg_resp = client.get_config()
+                    self.assertEqual(cfg_resp["config"]["opponent_near_y"], 145)
+                    self.assertNotIn("far_horizon_y", cfg_resp["config"])
+                    self.assertNotIn("far_dist_k", cfg_resp["config"])
+                    upd = client.update_config({"opponent_near_y": 155, "yolo_conf_th": 0.52}, save=True)
+                    self.assertTrue(upd["saved"])
+                    saved_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    self.assertEqual(saved_disk["opponent_near_y"], 155)
+                    self.assertAlmostEqual(saved_disk["yolo_conf_th"], 0.52, places=2)
+
+                    # Invalid or removed config keys rejected atomically
+                    with self.assertRaises(MaixClientError) as ctx_bad:
+                        client.update_config({"yolo_conf_th": 1.5}, save=False)
+                    self.assertEqual(ctx_bad.exception.status_code, 400)
+                    with self.assertRaises(MaixClientError) as ctx_legacy:
+                        client.update_config({"far_dist_k": 34000.0}, save=False)
+                    self.assertEqual(ctx_legacy.exception.status_code, 400)
+                    with self.assertRaises(MaixClientError) as ctx_unk:
+                        client.update_config({"uart_device": "/dev/null"}, save=False)
+                    self.assertEqual(ctx_unk.exception.status_code, 400)
+
+                    # 5. Match lock -> resets manual light back to AUTO (turns OFF in FAR) & rejects mutations (HTTP 409)
+                    with tel_lock:
+                        current_tel[0] = Telemetry(
+                            team=TEAM_BLUE,
+                            start_zone=3,
+                            battery_mv=24000,
+                            status_flags=TEL_FLAG_CONFIG_LOCKED | TEL_FLAG_CAMERA_SETTLED | TEL_FLAG_GATE_SETTLED,
+                        )
+                    # Wait for main loop to observe locked telemetry
+                    locked_snap = None
+                    for _ in range(40):
+                        s_now = client.get_snapshot()
+                        if s_now["meta"]["telemetry"]["config_locked"]:
+                            locked_snap = s_now
+                            break
+                        time.sleep(0.02)
+                    self.assertIsNotNone(locked_snap)
+                    self.assertEqual(locked_snap["meta"]["light"]["mode"], "auto")
+                    self.assertFalse(locked_snap["meta"]["light"]["is_on"])
+                    self.assertEqual(gpio_writes[-1], 0)
+
+                    with self.assertRaises(MaixClientError) as ctx_lock_ctrl:
+                        client.send_control({"action": "set_light", "mode": "on"})
+                    self.assertEqual(ctx_lock_ctrl.exception.status_code, 409)
+                    with self.assertRaises(MaixClientError) as ctx_lock_cfg:
+                        client.update_config({"opponent_near_y": 150}, save=False)
+                    self.assertEqual(ctx_lock_cfg.exception.status_code, 409)
+                finally:
+                    stop_evt.set()
+                    th.join(timeout=3.0)
+
+            self.assertEqual(run_err, [])
+            # Verify protocol frames actually reached UART TX
+            parser = RescueProtocolParser()
+            with tx_lock:
+                frames = [fr for chunk in tx_chunks for fr in parser.feed(chunk)]
+            msg_types = {fr.msg_type for fr in frames}
+            self.assertIn(MSG_SET_CONFIG, msg_types)
+            self.assertIn(MSG_BENCH_ACTUATOR, msg_types)
+
+    def test_pixel_geometry_and_ssh_tunnel_args(self) -> None:
+        cam = {"width": 320, "height": 224, "hfov_deg": 68.0}
+        self.assertEqual(pixel_bearing_mrad(160.0, cam), 0)
+        self.assertGreater(pixel_bearing_mrad(80.0, cam), 0)
+
+        mgr = SshTunnelManager()
+        args = mgr.build_ssh_args("192.168.137.2", user="root", local_port=8765, remote_port=8765, batch_mode=True)
+        self.assertIn("-L", args)
+        self.assertIn("127.0.0.1:8765:127.0.0.1:8765", args)
+        self.assertIn("BatchMode=yes", args)
+        self.assertEqual(args[-1], "root@192.168.137.2")
+
+    def test_udp_discovery_and_local_ip_detection(self) -> None:
+        ips = detect_local_ipv4s()
+        for ip in ips:
+            self.assertFalse(ip.startswith("127."))
+
+        srv = MaixDebugServer(
+            host="127.0.0.1",
+            port=_find_free_port(),
+            discovery_enabled=True,
+            discovery_port=0,
+        )
+        self.assertTrue(srv.start())
+        try:
+            self.assertGreater(srv.bound_discovery_port, 0)
+            self.assertIn(f":{srv.bound_port}", srv.display_address(refresh_interval_s=0.0))
+            found = discover_maixcam_devices(
+                timeout_s=0.6,
+                discovery_port=srv.bound_discovery_port,
+                target_hosts=["127.0.0.1"],
+            )
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["ip"], "127.0.0.1")
+            self.assertEqual(found[0]["port"], srv.bound_port)
+        finally:
+            srv.stop()
+
+    def test_calibrated_two_zone_near_rois_and_front_cyan_meta(self) -> None:
+        cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam" / "config.json")
+        cfg.validate()
+        drop_x, drop_y, drop_w, drop_h = cfg.near_drop_roi
+        cor_x, cor_y, cor_w, cor_h = cfg.near_corral_roi
+        # Front pre-push zone sits strictly above the white front bar; corral sits strictly below it.
+        self.assertEqual(cfg.near_drop_roi, [24, 0, 256, 66])
+        self.assertEqual(cfg.near_corral_roi, [30, 108, 236, 116])
+        self.assertLess(drop_y + drop_h, cor_y)
+        self.assertGreater(drop_w, 200)
+        self.assertGreater(cor_w, 200)
+
+        ui = TouchUIController(width=480, height=640)
+        tel = Telemetry(status_flags=TEL_FLAG_CAMERA_NEAR | TEL_FLAG_CAMERA_SETTLED)
+        blobs = [
+            Blob("cyan", 120, 20, 40, 35, 1400, 1.0, from_yolo=True, score=0.88, in_corral=False),
+            Blob("green", 110, 150, 64, 60, 3840, 1.0, from_yolo=True, score=0.86, in_corral=True),
+        ]
+        meta = serialize_frame_meta(
+            uptime_ms=1000,
+            fps=15.0,
+            backend_tag="HYB",
+            link_tag="USB",
+            serial_device="/dev/ttyACM0",
+            cfg=cfg,
+            telemetry=tel,
+            vision_state=VisionState(corral_green_cnt=1),
+            blobs=blobs,
+            ui=ui,
+            light_mode="auto",
+            light_on=True,
+            light_available=True,
+        )
+        self.assertTrue(meta["blobs"][0]["in_drop"])
+        self.assertFalse(meta["blobs"][1]["in_drop"])
+        self.assertNotIn("est_dist_mm", meta["blobs"][0])
+        self.assertNotIn("far_horizon_y", meta["camera"])
+        self.assertNotIn("far_dist_k", meta["camera"])
+        self.assertIn("target_bottom_y", meta["vision_state"])
+        self.assertIn("home_bottom_y", meta["vision_state"])
+        self.assertEqual(meta["vision_state"]["front_cyan_cnt"], 1)
+        self.assertFalse(meta["vision_state"]["front_path_cyan_clear"])
+
+    def test_pyqt6_gui_offscreen_smoke(self) -> None:
+        if importlib.util.find_spec("PyQt6") is None:
+            self.skipTest("PyQt6 not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = f"""
+import os, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from PyQt6.QtWidgets import QApplication
+from tools.maixcam_gui import MaixCamGuiWindow
+from tools.maixcam_client import load_snapshot_bundle
+
+app = QApplication([])
+win = MaixCamGuiWindow(save_dir=Path({tmp!r}), auto_discover=False)
+assert win.spn_remote_port.value() == 8765
+assert win.spn_ssh_port.value() == 22
+assert win._base_url() is None
+win.edt_host.setText("192.168.43.88")
+assert win._base_url() == "http://192.168.43.88:8765"
+win.edt_host.setText("192.168.43.88:9000")
+assert win._base_url() == "http://192.168.43.88:9000"
+snap = {{
+    "image_bytes": {_FAKE_JPEG!r},
+    "meta": {{
+        "fps": 22.5,
+        "backend": "HYB",
+        "link": {{"tag": "USB", "device": "/dev/ttyACM0"}},
+        "light": {{"mode": "auto", "is_on": True, "available": True, "pin": "B3", "gpio": "GPIOB3"}},
+        "camera": {{
+            "width": 320, "height": 224, "hfov_deg": 68.0,
+            "near_corral_roi": [30, 108, 236, 116], "near_sweep_roi": [232, 118, 64, 106],
+            "near_drop_roi": [24, 0, 256, 66], "material_half_on_left_red": True, "material_half_on_left_blue": True,
+        }},
+        "telemetry": {{
+            "mission_state_name": "INSPECT", "team": 1, "team_name": "RED", "start_zone": 1,
+            "run_mode_name": "BENCH", "config_locked": False, "camera_near": True,
+            "battery_v": 24.2, "battery_mv": 24200, "status_flags": 0x0100, "fault_flags": 0,
+            "status_flag_names": ["CAMERA_NEAR"], "fault_flag_names": [],
+        }},
+        "vision_state": {{
+            "frame_seq": 7, "camera_view_name": "NEAR", "target_type_name": "GREEN",
+            "target_err_x_mrad": -45, "target_bottom_y": 168, "home_err_x_mrad": 0, "home_bottom_y": 0,
+            "corral_green_cnt": 1, "corral_black_cnt": 0, "corral_orange_cnt": 0,
+            "corral_cyan_cnt": 0, "corral_unknown_cnt": 0, "confidence": 92,
+            "flags": 0x0010, "flag_names": ["CORRAL_SAFE"],
+        }},
+        "ui": {{"team_name": "RED", "start_zone": 1, "run_mode_name": "BENCH", "vision_mode": "hybrid"}},
+        "blobs": [
+            {{"index": 0, "label": "green", "x": 120, "y": 140, "w": 30, "h": 28, "cx": 135.0, "y2": 168, "from_yolo": True, "score": 0.92, "bearing_mrad": 92, "in_corral": True, "in_sweep": False}},
+            {{"index": 1, "label": "red_zone", "x": 40, "y": 20, "w": 220, "h": 70, "cx": 150.0, "y2": 90, "from_yolo": True, "score": 0.96, "divider_x": 152.0, "bearing_mrad": 37}},
+        ],
+    }},
+}}
+assert not hasattr(win, "spn_horizon")
+assert not hasattr(win, "spn_dist_k")
+assert win.tbl_blobs.columnCount() == 8
+win.apply_snapshot(snap)
+assert win.tbl_blobs.rowCount() == 2
+assert win.grp_prematch.isEnabled()
+assert win.grp_bench.isEnabled()
+saved = win.save_current_snapshot(silent=True)
+assert saved is not None
+assert (saved / "raw.jpg").exists() and (saved / "overlay.png").exists() and (saved / "meta.json").exists()
+assert (saved / "overlay.png").read_bytes().startswith(b"\\x89PNG")
+loaded = load_snapshot_bundle(saved)
+assert len(loaded["meta"]["blobs"]) == 2
+
+snap_far = dict(snap)
+snap_far["meta"] = dict(snap["meta"], telemetry=dict(snap["meta"]["telemetry"], camera_near=False))
+win.apply_snapshot(snap_far)
+assert win.canvas.render_overlay_png_bytes().startswith(b"\\x89PNG")
+
+snap["meta"]["telemetry"]["config_locked"] = True
+win.apply_snapshot(snap)
+assert not win.grp_prematch.isEnabled()
+assert not win.grp_bench.isEnabled()
+assert not win.grp_light.isEnabled()
+assert not win.grp_cfg.isEnabled()
+win.close()
+print("GUI_SMOKE_OK")
+"""
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+            res = subprocess.run(
+                [sys.executable, "-c", probe],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+            self.assertIn("GUI_SMOKE_OK", res.stdout)
+
+    def test_ip_detection_is_non_blocking_and_skips_dns_on_linux_and_when_locked(self) -> None:
+        # 1. On Linux (fcntl present), getaddrinfo is never called even when no interface IP is found.
+        class _FailSocket:
+            def __enter__(self) -> "_FailSocket":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def fileno(self) -> int:
+                return 3
+
+            def connect(self, _addr: object) -> None:
+                raise OSError("network unreachable")
+
+        with (
+            patch.object(maix_debug_server, "fcntl", SimpleNamespace(ioctl=lambda *_a: (_ for _ in ()).throw(OSError()))),
+            patch.object(maix_debug_server.socket, "socket", return_value=_FailSocket()),
+            patch.object(
+                maix_debug_server.socket,
+                "getaddrinfo",
+                side_effect=AssertionError("getaddrinfo must not be called on Linux"),
+            ),
+        ):
+            self.assertEqual(detect_local_ipv4s(), [])
+
+        # 2. On non-Linux, getaddrinfo is skipped once UDP route lookup already returned an IP.
+        class _OkRouteSocket:
+            def __enter__(self) -> "_OkRouteSocket":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def connect(self, _addr: object) -> None:
+                return None
+
+            def getsockname(self) -> tuple[str, int]:
+                return ("10.0.0.5", 12345)
+
+        with (
+            patch.object(maix_debug_server, "fcntl", None),
+            patch.object(maix_debug_server.socket, "socket", return_value=_OkRouteSocket()),
+            patch.object(
+                maix_debug_server.socket,
+                "getaddrinfo",
+                side_effect=AssertionError("getaddrinfo must be skipped when route lookup found an IP"),
+            ),
+        ):
+            self.assertEqual(detect_local_ipv4s(), ["10.0.0.5"])
+
+        # 3. display_address() / local_ips() never block while background IP scan is stalled.
+        gate = threading.Event()
+        entered = threading.Event()
+        calls = [0]
+
+        def _slow_detect() -> list[str]:
+            calls[0] += 1
+            entered.set()
+            gate.wait(timeout=2.0)
+            return ["192.168.50.9"]
+
+        srv = MaixDebugServer(host="127.0.0.1", port=0, discovery_enabled=False)
+        with patch.object(maix_debug_server, "detect_local_ipv4s", side_effect=_slow_detect):
+            t0 = time.monotonic()
+            self.assertTrue(srv.start())
+            try:
+                self.assertTrue(entered.wait(timeout=1.0))
+                addr_before = srv.display_address(refresh_interval_s=0.0)
+                ips_before = srv.local_ips(refresh_interval_s=0.0)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5)
+                self.assertEqual(addr_before, f":{srv.bound_port}")
+                self.assertEqual(ips_before, [])
+                self.assertEqual(calls[0], 1)
+
+                gate.set()
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and not srv.local_ips():
+                    time.sleep(0.01)
+                self.assertEqual(srv.local_ips(), ["192.168.50.9"])
+                self.assertEqual(srv.display_address(), f"192.168.50.9:{srv.bound_port}")
+            finally:
+                gate.set()
+                srv.stop()
+
+        # 4. Locked server skips IP refresh on startup.
+        locked_calls = [0]
+        srv_locked = MaixDebugServer(host="127.0.0.1", port=0, discovery_enabled=False)
+        srv_locked.set_config_locked(True)
+        with patch.object(
+            maix_debug_server,
+            "detect_local_ipv4s",
+            side_effect=lambda: locked_calls.__setitem__(0, locked_calls[0] + 1) or ["10.0.0.2"],
+        ):
+            self.assertTrue(srv_locked.start())
+            try:
+                time.sleep(0.08)
+                self.assertEqual(locked_calls[0], 0)
+            finally:
+                srv_locked.stop()
+
+    def test_config_updates_reject_bad_types_merge_lab_and_save_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam" / "config.json")
+            cfg.save(cfg_path)
+            orig_bytes = cfg_path.read_bytes()
+            orig_opp = cfg.opponent_near_y
+            orig_side = cfg.material_half_on_left_red
+            orig_purple = list(cfg.lab_thresholds["purple_ramp"])
+
+            bad_payloads = [
+                {"lab_thresholds": "oops"},
+                {"lab_thresholds": {}},
+                {"lab_thresholds": {"unknown_label": [0, 10, 0, 10, 0, 10]}},
+                {"lab_thresholds": {"cyan": [0, 10]}},
+                {"lab_thresholds": {"cyan": [0.5, 10, 0, 10, 0, 10]}},
+                {"lab_thresholds": {"cyan": [True, 10, 0, 10, 0, 10]}},
+                {"lab_thresholds": {"cyan": [80, 20, 0, 10, 0, 10]}},
+                {"lab_thresholds": {"cyan": [0, 120, 0, 10, 0, 10]}},
+                {"arena_floor_lab": [0, 10]},
+                {"opponent_near_y": "abc"},
+                {"opponent_near_y": True},
+                {"opponent_near_y": 120.5},
+                {"opponent_near_y": 999},
+                {"half_match_margin_px": -1},
+                {"material_half_on_left_red": "false"},
+                {"material_half_on_left_blue": 0},
+                {"fill_light_on_near": 1},
+                {"near_ramp_band_y": [1]},
+                {"near_ramp_band_y": [150, 90]},
+                {"near_ramp_band_y": [10.5, 20.5]},
+                {"near_drop_roi": [24.5, 0, 256, 66]},
+                {"near_drop_roi": [True, 0, 10, 10]},
+                {"near_drop_roi": ["24", "0", "10", "10"]},
+                {"near_drop_roi": [0, 0, 10]},
+                {"yolo_conf_th": True},
+                {"yolo_conf_th": "0.5"},
+                {"yolo_conf_th": float("nan")},
+            ]
+            for bad in bad_payloads:
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        apply_config_updates(cfg, bad, save_path=cfg_path)
+            self.assertEqual(cfg_path.read_bytes(), orig_bytes)
+            self.assertEqual(cfg.opponent_near_y, orig_opp)
+            self.assertEqual(cfg.material_half_on_left_red, orig_side)
+
+            # Partial lab_thresholds merges without dropping other required labels.
+            new_cyan = [44, 88, -46, -14, -40, -8]
+            applied = apply_config_updates(cfg, {"lab_thresholds": {"cyan": new_cyan}}, save_path=cfg_path)
+            self.assertEqual(applied["lab_thresholds"]["cyan"], new_cyan)
+            self.assertEqual(cfg.lab_thresholds["purple_ramp"], orig_purple)
+            reloaded = RescueVisionConfig.load(cfg_path)
+            reloaded.validate()
+            self.assertEqual(reloaded.lab_thresholds["cyan"], new_cyan)
+            self.assertEqual(reloaded.lab_thresholds["purple_ramp"], orig_purple)
+
+            # Failed atomic save leaves live config, existing file, and directory clean (no temp file).
+            before_fail_bytes = cfg_path.read_bytes()
+            before_fail_opp = cfg.opponent_near_y
+            with patch("maixcam.config.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    apply_config_updates(cfg, {"opponent_near_y": 160}, save_path=cfg_path)
+            self.assertEqual(cfg.opponent_near_y, before_fail_opp)
+            self.assertEqual(cfg_path.read_bytes(), before_fail_bytes)
+            self.assertEqual(sorted(p.name for p in Path(tmpdir).iterdir()), ["config.json"])
+
+            # Reloading a config missing required LAB keys or non-object JSON fails cleanly.
+            broken_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            broken_data["lab_thresholds"].pop("purple_ramp")
+            broken_path = Path(tmpdir) / "broken.json"
+            broken_path.write_text(json.dumps(broken_data), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                RescueVisionConfig.load(broken_path).validate()
+            non_obj_path = Path(tmpdir) / "non_obj.json"
+            non_obj_path.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                RescueVisionConfig.load(non_obj_path)
+
+            # Non-boolean save flag is rejected with HTTP 400; disk save OSError returns HTTP 500 without mutating cfg.
+            cmd = PendingCommand(kind="config", payload={"updates": {"opponent_near_y": 150}, "save": "false"})
+            ui = TouchUIController(width=480, height=640)
+            dummy_light = SimpleNamespace(available=False, is_on=False, set_enabled=lambda _v: False)
+            maix_main._apply_debug_command(
+                cmd,
+                ui=ui,
+                telemetry=Telemetry(),
+                cfg=cfg,
+                cfg_file=cfg_path,
+                light_mode="auto",
+                fill_light=dummy_light,
+                auto_light_desired=False,
+            )
+            self.assertEqual(cmd.status_code, 400)
+            self.assertEqual(cfg.opponent_near_y, before_fail_opp)
+
+            cmd_err = PendingCommand(kind="config", payload={"updates": {"opponent_near_y": 162}, "save": True})
+            with patch("maixcam.config.os.replace", side_effect=OSError("disk full")):
+                maix_main._apply_debug_command(
+                    cmd_err,
+                    ui=ui,
+                    telemetry=Telemetry(),
+                    cfg=cfg,
+                    cfg_file=cfg_path,
+                    light_mode="auto",
+                    fill_light=dummy_light,
+                    auto_light_desired=False,
+                )
+            self.assertEqual(cmd_err.status_code, 500)
+            self.assertEqual(cfg.opponent_near_y, before_fail_opp)
+
+
+if __name__ == "__main__":
+    unittest.main()

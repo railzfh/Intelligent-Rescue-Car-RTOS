@@ -58,8 +58,9 @@ struct Struct_Mission_Config
     uint32_t drop_verify_timeout_ms = 2500U;
     uint8_t confirm_frames_required = 3U;
 
-    float bump_cross_distance_m = 0.55f;       // Cross 3x 10 mm speed bumps out of start zone
-    float bump_cross_speed_mps = 0.165f;
+    float bump_cross_distance_m = 0.75f;       // Cross 3x 10 mm speed bumps out of start zone (with track slip margin)
+    float bump_cross_speed_mps = 0.20f;
+    uint8_t launch_bump_max_retries = 2U;      // Bounded resume retries if bump crossing is interrupted early
     float approach_max_speed_mps = 0.15f;
     float approach_min_speed_mps = 0.052f;
     float search_omega_rad_s = 0.95f;          // Faster in-place search (~54 deg/s) with IMU yaw-rate PI control
@@ -70,30 +71,37 @@ struct Struct_Mission_Config
     float approach_forward_err_rad = 0.18f;    // ~10 deg cone: center target first, then advance while tracking
     uint32_t target_lost_hold_ms = 500U;       // Hold lock across brief YOLO/LAB dropouts before re-searching
     float target_yaw_sign = 1.0f;              // +1: left-positive bearing -> +omega CCW; flip to -1 if mirrored
-    uint16_t pitch_track_init_us = 1300U;      // Starting pitch when entering dynamic vertical tracking
-    uint16_t pitch_track_min_us = 1150U;       // Lowest allowed pitch while tracking with gate open
+    uint16_t pitch_track_init_us = 1310U;      // Starting pitch when entering dynamic vertical tracking
+    uint16_t pitch_track_min_us = 1000U;       // Matches Pitch_Near_Us; <1150 us triggers task-layer gate drop to 1928 us
     uint16_t pitch_track_max_us = 1550U;       // Highest allowed pitch while tracking with gate open
     float pitch_target_bottom_y = 130.0f;      // Desired block bottom_y in 224-px frame (keeps block centered)
     float pitch_deadband_px = 18.0f;           // Vertical center deadband (+/-18 px) to prevent nodding
     float pitch_kp_us_per_px = 0.45f;          // Smooth per-frame pitch step gain
     float pitch_max_step_us = 18.0f;           // Max pitch change per vision frame (~360 us/s at 20 Hz)
     float pitch_track_sign = 1.0f;             // +1: target above center -> increase pulse (tilt up)
-    uint16_t target_capture_dist_mm = 175U;
+    uint16_t target_capture_bottom_y = 211U;   // Trigger capture creep once target bottom_y >= 211 px (in 224-px frame)
     float capture_creep_distance_m = 0.08f;    // Extra forward creep (8 cm) after target hits bottom edge before closing gate
     float capture_creep_speed_mps = 0.105f;
-    uint16_t home_drop_dist_mm = 190U;
+    uint16_t home_drop_bottom_y = 198U;        // Trigger drop pre-check once home bottom_y >= 198 px (in 224-px frame)
+    float home_align_gain = 0.80f;             // Runway-approach alignment gain from off-normal approach angle
+    float home_align_max_bias_rad = 0.30f;     // ~17 deg max aim offset (leaves ample margin inside +/-34 deg half-HFOV)
+    uint16_t home_align_near_bottom_y = 176U;  // Bias tapers to zero at or below this bottom_y (closer) for visual centering
+    uint16_t home_align_far_bottom_y = 119U;   // Full runway-approach bias applied at or above this bottom_y (farther)
 
     float min_proven_reverse_m = 0.06f;        // Minimum proven swept corridor before reverse is authorized
     float reverse_stop_margin_m = 0.04f;       // Reserved stopping buffer behind authorized reverse distance
     float max_proven_reverse_m = 0.26f;        // Maximum tracked forward swept corridor
     float separate_backout_m = -0.18f;
     float separate_turn_rad = 0.45f;
-    float drop_push_distance_m = 0.34f;
+    float drop_push_distance_m = 0.40f;
     float drop_push_speed_mps = 0.165f;
-    float drop_backout_distance_m = -0.30f;
+    float drop_backout_distance_m = -0.35f;
     float drop_backout_speed_mps = 0.135f;
     float drop_turn_away_rad = 2.617994f;      // ~150 deg in-place turn away from safe zone after backout
-    float escape_backout_m = -0.14f;
+    float escape_backout_m = -0.18f;
+    float escape_wiggle_omega_rad_s = 0.45f;   // Gentle left/right wiggle overlaid on dominant reverse during escape
+    uint32_t escape_wiggle_half_period_ms = 350U;
+    uint32_t escape_reverse_timeout_ms = 2500U;
     float escape_turn_rad = 0.785398f;         // 45 deg alternating escape turn
 };
 
@@ -113,6 +121,8 @@ struct Struct_Mission_Inputs
     bool camera_settled = false;
     float forward_delta_m = 0.0f;
     float yaw_delta_rad = 0.0f;
+    float heading_rad = 0.0f;
+    bool heading_valid = false;
     uint32_t motor_feedback_seq[2] = {};
     uint32_t motor_feedback_ms[2] = {};
     bool use_motor_feedback_seq = false;
@@ -130,7 +140,7 @@ struct Struct_Mission_Output
     bool gate_closed = false;
     bool camera_near = false;
     bool pitch_track_active = false;
-    uint16_t pitch_track_us = 1300U;
+    uint16_t pitch_track_us = 1310U;
     bool launch_rejected_cue = false;
 };
 
@@ -180,6 +190,8 @@ public:
     uint8_t Get_Delivered_Orange() const { return Delivered_Orange; }
     uint8_t Get_Consecutive_Escapes() const { return Consecutive_Escapes; }
     float Get_Proven_Rear_Clear_M() const { return Proven_Rear_Clear_M; }
+    bool Is_Home_Heading_Valid() const { return Home_Heading_Valid; }
+    float Get_Home_Entry_Heading_Rad() const { return Home_Entry_Heading_Rad; }
 
 private:
     void Enter_State(Enum_Mission_State next, uint32_t now_ms);
@@ -194,7 +206,9 @@ private:
     bool Is_Active_Reverse_State() const;
     bool Is_Fresh_Standstill(const Struct_Mission_Inputs &in) const;
     void Engage_Standstill_Gate(uint32_t now_ms, const Struct_Mission_Inputs &in);
+    void Output_Escape_Wiggle_Reverse(uint32_t elapsed_ms, Struct_Mission_Output &out) const;
     void Start_Escape(const Struct_Mission_Inputs &in, float reverse_abs_m, Struct_Mission_Output &out);
+    float Compute_Home_Align_Bias_Rad(const Struct_Mission_Inputs &in, float vis_err_rad) const;
 
     const Struct_Mission_Config Config;
 
@@ -255,14 +269,17 @@ private:
 
     uint32_t Confirm_Boundary_Accept_Id = 0U;
     uint8_t Confirm_Count = 0U;
+    uint8_t Drop_Blocked_Count = 0U;
+    uint8_t Drop_Empty_Count = 0U;
     uint32_t Visual_Stall_Counter_Ms = 0U;
     float Escape_Sign = 1.0f;
     uint32_t Last_Target_Seen_Ms = 0U;
     float Last_Target_Err_Rad = 0.0f;
     bool Has_Last_Target_Err = false;
     bool Pitch_Track_Active = false;
-    float Pitch_Track_Us = 1300.0f;
-    uint16_t Pitch_Track_Target_Us = 1300U;
+    bool Pitch_Track_Low_Zone = false;         // Hysteresis latch once tracking drops below 1150 us (prevents gate chatter)
+    float Pitch_Track_Us = 1310.0f;
+    uint16_t Pitch_Track_Target_Us = 1310U;
     uint32_t Last_Pitch_Track_Accept_Id = 0U;
 
     // Recovery budget & cumulative progress watchdog (< 15 s DQ limit).
@@ -276,6 +293,11 @@ private:
     float Proven_Rear_Yaw_Accum_Rad = 0.0f;
     uint32_t Last_Forward_Clear_Ms = 0U;
     float Pending_Escape_Reverse_M = 0.0f;
+    float Escape_Reversed_M = 0.0f;
+    float Launch_Travelled_M = 0.0f;
+    uint8_t Launch_Retry_Count = 0U;
+    bool Home_Heading_Valid = false;
+    float Home_Entry_Heading_Rad = 0.0f;
     bool Standstill_Abrupt_Stop = false;
 
     // Post-settle gate check latches & global standstill interlock tracking reverse through braking.

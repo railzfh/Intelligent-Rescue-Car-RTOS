@@ -1,6 +1,6 @@
 # MaixCAM 触屏版视觉与选边程序（支持 YOLO11n + 轻量 LAB 混合模式）
 
-本目录为运行在 **MaixCAM 触屏版（SG2002 / MaixPy v4）** 上的视觉识别、触屏选边/出发区设置与双串口通信程序（同时保留 **USB-C CDC `/dev/ttyACM*`** 与 **`UART1` `/dev/ttyS1`**），与 DM-MC02 STM32 固件共用协议 v1。
+本目录为运行在 **MaixCAM 触屏版（SG2002 / MaixPy v4）** 上的视觉识别、触屏选边/出发区设置与双串口通信程序（同时保留 **USB-C CDC `/dev/ttyACM*`** 与 **`UART1` `/dev/ttyS1`**），与 DM-MC02 STM32 固件共用二进制协议（`ver=0x02`）。
 
 ## 1. 硬件连接（双串口二选一，固件与 MaixCAM 均默认自动适配）
 
@@ -18,6 +18,10 @@
 | 独立 5V BEC | **不与 MC02 `USART1` 跨接供电** | 防止舵机堵转拉塌 MaixCAM 供电 |
 
 > `maixcam/config.json` 中 `serial_mode` 默认为 `"auto"`（检测到 `/dev/ttyACM*` 优先走 USB，拔线或未连接 USB 时自动退回 `/dev/ttyS1` 并支持 USB 断线自动重连）；也可设为 `"usb"` 或 `"uart"` 强制锁定单一链路。触屏顶部 HUD 末尾会显示当前链路（`USB` / `UART`）。
+
+### MaixCAM-Pro 板载补光灯（低头近视自动开启）
+- **控制引脚**：`B3` 复用为 `GPIOB3`（高电平点亮、低电平熄灭），通过 `maixcam/config.json` 中 `fill_light_on_near`（默认 `true`）、`fill_light_pin`（`"B3"`）与 `fill_light_gpio`（`"GPIOB3"`）配置。
+- **触发逻辑**：`maixcam/main.py` 在收到 DM-MC02 遥测的 `TEL_FLAG_CAMERA_NEAR`（低头状态，包括自主围框核验 `INSPECT_CORRAL` 与 `BENCH 1M` 触屏 `PITCH -> CAM:NEAR`）时立即点亮补光灯，以便在舵机到位与排空帧缓冲期间让自动曝光提前收敛；离开低头状态、遥测静默超过 `1.5 s` 或程序退出时自动关灯。非 Pro 板或 `maix.gpio` 不可用时自动静默降级，不影响视觉主流程。
 
 ## 2. 视觉后端模式（混合 YOLO 优先，一键回退 LAB）
 
@@ -59,7 +63,7 @@ python3 -m maixcam.main
 python3 /maixapp/apps/<app_name>/main.py
 ```
 
-> 若通过 MaixVision 打包 App，请以 [app.yaml](app.yaml) 中的文件清单为准，确保同目录下包含 `main.py`、`config.py`、`config.json`、`protocol.py`、`serial_link.py`、`ui.py`、`vision.py`、`yolo.py`（以及可选采图脚本，不能只上传单个 `main.py`）。
+> 若通过 MaixVision 打包 App，请以 [app.yaml](app.yaml) 中的文件清单为准，确保同目录下包含 `main.py`、`config.py`、`config.json`、`debug_server.py`、`protocol.py`、`serial_link.py`、`ui.py`、`vision.py`、`yolo.py`（以及可选采图脚本，不能只上传单个 `main.py`）。
 
 右侧触屏按钮：
 - `RED` / `BLUE`：选择本轮红/蓝方（DM-MC02 板载 WS2812 同步回显队色）。
@@ -70,6 +74,19 @@ python3 /maixapp/apps/<app_name>/main.py
 - `VIS:HYB` / `VIS:YOLO` / `VIS:LAB`：赛前切换视觉后端（若模型缺失会显示 `VIS:LAB(FB)`）。
 
 裁判发令后按下 DM-MC02 实体按键 `PA15`，MC02 锁定配置并启动比赛，触屏按钮随之自动锁定。完整通信协议与故障码排查见 [docs/protocol-v1.md](../docs/protocol-v1.md) 与 [docs/calibration-and-bringup.md](../docs/calibration-and-bringup.md)。
+
+### 3.1 PC 端图形化控制与抓图分析（直连 / SSH 隧道 / 自动发现）
+
+`maixcam/main.py` 默认启动零依赖轻量 HTTP 调试服务 [debug_server.py](debug_server.py)（HTTP 调试端口默认 `8765`，并非 SSH 的 `22` 端口；同时监听 `UDP 8766` 响应局域网自动发现，并在未发车 `SETUP` 状态下于触屏左下角动态显示本机 `IP:8765`；平时不抓图零 JPEG 编码开销；发车 `LOCKED` 后自动只读并强制将补光灯复位为 `AUTO`）。在 PC 端直接运行（无需带 `--host` 参数）：
+
+```bash
+python tools/maixcam_gui.py
+```
+
+功能要点：
+- **自动获取 IP 与连接方式**：打开后自动向局域网广播发现 MaixCAM 并填入 IP（也可直接在界面输入框手动填写 IP 或 `IP:端口`）；支持局域网 / 热点 / USB 虚拟网卡直连 `IP:8765`，或切至 **SSH 隧道**（经 SSH `22` 端口将远端 `8765` 转发到本地 `127.0.0.1:8765`，支持后台免密或弹出终端输一次密码 `root`，并自动绕过 Windows 系统代理）。
+- **帧对齐抓图与策略分析**：单帧抓拍 / `0.5~5 Hz` 连拍同步拉取与检测框严格对齐的 `raw.jpg` 与完整 `meta.json`（含 `blobs`、`vision_state`、`telemetry`、围框计数、安全区中线与解码后的全部标志位），鼠标悬停实时显示像素 `(x, y)` 对应水平偏角，支持保存至 `build/maixcam_snaps/` 并离线重新加载复盘。
+- **远程赛前/台架控制**：不改 STM32 固件即可远程切队色/出发区/模式/`LOAD:1~3`/`VIS` 后端，在 `BENCH 1M` 下远程控制前杆开合、相机俯仰、手动测试补光灯（`AUTO/ON/OFF`）及在线微调 `config.json` 关键参数。
 
 ## 4. YOLO11n 数据采集、训练与 INT8 量化部署流程
 
@@ -132,5 +149,5 @@ yolo export \
 
 在 `maixcam/config.json`（若不存在可调用 `RescueVisionConfig().save(Path("maixcam/config.json"))` 生成）中快速核对：
 1. `lab_thresholds`：混合模式下重点只需核对 **`red_zone`、`blue_zone`、`purple_ramp`**（以及近视兜底的 `cyan` 与 `arena_floor_lab`）；纯 `lab` 回退时才需全量标定。
-2. `near_corral_roi`、`near_sweep_roi`、`near_drop_roi`、`near_ramp_band_y`：在低头近视档位下对齐实际围框、前杆扫掠区及紫坡内沿像素区域（触屏预览会直接叠画 ROI 框与检测框）。
+2. `near_drop_roi`（杆前防浅蓝区，实拍校准 `[24, 0, 256, 66]`）与 `near_corral_roi`（围框内腔区，实拍校准 `[30, 108, 236, 116]`）：在低头 `1000 µs` 视角下以白色前横杆及杆底缝隙为界分为上下两段；触屏预览与 PC 控制台在低头态下仅显示这两个功能框（隐藏废弃 `SWEEP` 与截断区中线）。
 3. `material_half_on_left_red` / `material_half_on_left_blue`：核对本场红蓝安全区中“物资区/伤员区”的左右分布。
