@@ -57,15 +57,15 @@ class RobotGeometry:
     # - Real 320x224 (10:7 crop of 16:9 GC4653 sensor) effective HFOV = 57.0 deg (VFOV = 41.6 deg, fx = 294.6 px).
     # - FAR view true horizon y = +4 px (pitch_far_down_deg = 20.1 deg), purple ramp at lx~248 mm hits y=223.
     # - NEAR view pitch_near_down_deg = 50.2 deg (delta = 30.1 deg), white corral front bar at u=[39,250], y=78.
-    # - Firmware endpoints in this branch remain 1300/900 us, mapped directly to the real 20.1/50.2 deg poses.
+    # - Firmware endpoints are calibrated to 1310/1000 us, mapped directly to the real 20.1/50.2 deg poses.
     camera_x_mm: float = 52.0
     camera_height_mm: float = 183.0
     camera_hfov_deg: float = 57.0
     frame_width: int = 320
     frame_height: int = 224
-    pitch_far_us: int = 1300
+    pitch_far_us: int = 1310
     pitch_far_down_deg: float = 20.1
-    pitch_near_us: int = 900
+    pitch_near_us: int = 1000
     pitch_near_down_deg: float = 50.2
 
     def pitch_down_deg_from_us(self, pitch_us: int) -> float:

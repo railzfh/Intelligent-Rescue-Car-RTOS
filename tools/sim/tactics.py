@@ -1,8 +1,8 @@
 """Simulation-only tactical strategy variants (A/B/C/D/E) for apples-to-apples SIL A/B evaluation.
 
 All strategies run on the EXACT same unmodified C++ firmware modules (Class_Rescue_Mission,
-Class_Chassis_Drive, Class_Wheel_LADRC, Class_Servo_Controller), real hardware gate/pitch interlock
-(>=1150 us when gate open), real MaixCAM drain model, real Arena2D asymmetric 160x100 mm corral +
+Class_Chassis_Drive, Class_Wheel_LADRC, Class_Servo_Controller), real dual-mode gate/pitch interlock
+(>=1150 us when gate > 1928 us; 1928 us ceiling below 1150 us), real MaixCAM drain model, real Arena2D asymmetric 160x100 mm corral +
 20 mm left-hook + 50x50 mm rotating square physics, and ground-truth MatchReferee.
 
 No strategy ever reads ground-truth arena positions; every decision uses only synthetic camera blobs
@@ -91,12 +91,12 @@ class StrategySpec:
     # Real-photo 57 deg camera calibration + pre-drop closed-gate NEAR safety check (Strategy H):
     use_calibrated_corral_roi: bool = False
     use_pre_drop_near_check: bool = False
-    # Ported from real-car branch feat/railzfh/closed-gate-drop-push (A2 runway align + closed-gate drop):
+    # Mirrors firmware Struct_Mission_Config (native since PR #12; kept for strategy metadata):
     use_bmi088_runway_align: bool = False
     runway_gain: float = 0.80
     runway_max_bias_rad: float = 0.30
-    runway_far_mm: float = 380.0
-    runway_near_mm: float = 220.0
+    runway_far_bottom_y: int = 119
+    runway_near_bottom_y: int = 176
     use_closed_gate_drop_push: bool = False
     closed_drop_push_m: float = 0.40
     closed_drop_rev_m: float = 0.35
@@ -253,7 +253,7 @@ STRATEGIES: Dict[str, StrategySpec] = {
         name="RealCar A2 (Runway+ClosedDrop)",
         description=(
             "Baseline LOAD:1 + real-car feat/railzfh/closed-gate-drop-push upgrades: "
-            "BMI088 smooth runway align (0.80, +/-0.30 rad, 380->220mm) + closed-gate NEAR pre-drop check "
+            "BMI088 smooth runway align (0.80, +/-0.30 rad, 119->176px) + closed-gate NEAR pre-drop check "
             "+ closed-gate 0.40m push -> lift gate & settle -> straight -0.35m backout."
         ),
         max_materials_after_unlock=1,
@@ -269,7 +269,7 @@ STRATEGIES: Dict[str, StrategySpec] = {
         name="F + A2 Runway+ClosedDrop+PreChk",
         description=(
             "Best-of-both: F core (20mm hook + corner sweep + TurnPI + LOAD:3 + IMU home prior) "
-            "+ exact real-car A2 BMI088 smooth runway align (0.80, +/-0.30 rad, 380->220mm) "
+            "+ exact real-car A2 BMI088 smooth runway align (0.80, +/-0.30 rad, 119->176px) "
             "+ pre-drop closed-gate cyan check + exact real-car closed-gate 0.40m heading-held push "
             "-> lift gate & settle -> straight heading-held -0.35m backout."
         ),
@@ -297,8 +297,8 @@ STRATEGIES: Dict[str, StrategySpec] = {
         use_bmi088_runway_align=True,
         runway_gain=0.80,
         runway_max_bias_rad=0.30,
-        runway_far_mm=380.0,
-        runway_near_mm=220.0,
+        runway_far_bottom_y=119,
+        runway_near_bottom_y=176,
         use_closed_gate_drop_push=True,
         closed_drop_push_m=0.40,
         closed_drop_rev_m=0.35,
@@ -311,7 +311,7 @@ STRATEGIES: Dict[str, StrategySpec] = {
         code="J",
         name="F + A2 Runway + PreChk (Open)",
         description=(
-            "F core + exact real-car A2 BMI088 smooth runway align (0.80, +/-0.30 rad, 380->220mm) "
+            "F core + exact real-car A2 BMI088 smooth runway align (0.80, +/-0.30 rad, 119->176px) "
             "+ closed-gate NEAR pre-drop safety check -> lift gate before 0.40m heading-held push "
             "(avoids closed-bar bulldozing stray ramp blocks into WRONG_HALF / FIRST_GREEN_VIOLATION)."
         ),
@@ -339,8 +339,8 @@ STRATEGIES: Dict[str, StrategySpec] = {
         use_bmi088_runway_align=True,
         runway_gain=0.80,
         runway_max_bias_rad=0.30,
-        runway_far_mm=380.0,
-        runway_near_mm=220.0,
+        runway_far_bottom_y=119,
+        runway_near_bottom_y=176,
         use_closed_gate_drop_push=False,
     ),
 }
@@ -374,9 +374,9 @@ class TacticalVisionProcessor(RescueVisionProcessor):
         self.last_target_right_clear: bool = True
         self.last_target_is_single_mode: bool = True
         self.last_any_cluster_err_mrad: Optional[int] = None
-        self.last_any_cluster_dist_mm: int = 3000
+        self.last_any_cluster_bottom_y: int = 0
         self.last_lane_cyan_err_mrad: Optional[int] = None
-        self.last_lane_hazard_dist_mm: int = 9999
+        self.last_lane_hazard_bottom_y: int = 0
         self.last_opp_err_mrad: Optional[int] = None
         self.last_opp_y2: int = 0
         self.last_open_pocket_counts: Dict[str, int] = {"green": 0, "black": 0, "orange": 0, "cyan": 0}
@@ -497,7 +497,8 @@ class TacticalVisionProcessor(RescueVisionProcessor):
                 hazard_tier = 1 if cyan_near else 0
 
             right_pen = 1 if (self.spec.right_edge_prefer and single_needed and right_blocked) else 0
-            dist_mm = self.estimate_far_distance_mm(b.y2)
+            y_dist_px = max(0, int(self.cfg.frame_height) - int(b.y2))
+            x_off_px = abs(b.cx - 0.5 * self.cfg.frame_width)
 
             # After unlock, prefer higher value (orange > black > green), EXCEPT prefer a clean isolated
             # material over a cyan-surrounded orange so we don't stall chasing a trapped casualty.
@@ -516,7 +517,7 @@ class TacticalVisionProcessor(RescueVisionProcessor):
                 if lt_lbl == b.label and math.hypot(b.cx - lt_cx, b.cy - lt_cy) <= lock_radius:
                     if self.spec.use_anti_wrong_half_home:
                         lock_tier = 0
-                    stick_bonus = -180.0
+                    stick_bonus = -60.0
                     if crowd_tier == 1:
                         crowd_tier = 0
                     right_pen = 0
@@ -528,7 +529,7 @@ class TacticalVisionProcessor(RescueVisionProcessor):
                     crowd_tier,
                     eff_prio,
                     right_pen,
-                    dist_mm + 0.45 * abs(self.bearing_mrad(b.cx)) + stick_bonus,
+                    y_dist_px + 0.5 * x_off_px + stick_bonus,
                     b,
                     (close_neighbors > 0) or cyan_near,
                     cyan_near,
@@ -664,10 +665,10 @@ class TacticalVisionProcessor(RescueVisionProcessor):
         if block_blobs:
             avg_cx = sum(b.cx for b in block_blobs) / float(len(block_blobs))
             self.last_any_cluster_err_mrad = self.bearing_mrad(avg_cx)
-            self.last_any_cluster_dist_mm = min(self.estimate_far_distance_mm(b.y2) for b in block_blobs)
+            self.last_any_cluster_bottom_y = max(int(b.y2) for b in block_blobs)
         else:
             self.last_any_cluster_err_mrad = None
-            self.last_any_cluster_dist_mm = 3000
+            self.last_any_cluster_bottom_y = 0
 
         # Check narrow forward corridor (far_lane_roi) during home delivery so closed front bar
         # sidesteps cyan ALWAYS, and also sidesteps field bystanders that would cause FIRST_GREEN_VIOLATION
@@ -687,7 +688,7 @@ class TacticalVisionProcessor(RescueVisionProcessor):
             avoid_labels.add("orange")
 
         lane_hazard: Optional[int] = None
-        lane_hazard_dist = 9999
+        lane_hazard_y2 = 0
         for b in blobs:
             if b.label not in avoid_labels:
                 continue
@@ -696,12 +697,12 @@ class TacticalVisionProcessor(RescueVisionProcessor):
             ):
                 continue
             if _rects_intersect(b.x, b.y, b.w, b.h, lx, ly, lw, lh):
-                d = self.estimate_far_distance_mm(b.y2)
-                if d <= 400 and d < lane_hazard_dist:
-                    lane_hazard_dist = d
+                # 115 px corresponds to legacy 400 mm (40 + 30000 / 400); larger bottom_y is closer.
+                if b.y2 >= 115 and b.y2 > lane_hazard_y2:
+                    lane_hazard_y2 = int(b.y2)
                     lane_hazard = self.bearing_mrad(b.cx)
         self.last_lane_cyan_err_mrad = lane_hazard
-        self.last_lane_hazard_dist_mm = lane_hazard_dist
+        self.last_lane_hazard_bottom_y = lane_hazard_y2
 
         # Track closest near opponent blob for Strategy F active forward opponent evasion.
         opp_blobs = [b for b in blobs if b.label == "opponent" and b.pixels >= 400]
@@ -750,17 +751,18 @@ class TacticalVisionProcessor(RescueVisionProcessor):
             and single_mode
             and mission_state in (STATE_SEARCH_TARGET, STATE_APPROACH_TARGET)
         ):
-            dist = max(175.0, float(vis.target_dist_mm))
-            bias_mrad = int(round(math.atan2(self.spec.left_hook_bias_mm, dist) * 1000.0))
+            # Convert v0x02 target_bottom_y to equivalent range proxy for left-hook lateral aiming bias.
+            est_dist = max(175.0, 30000.0 / max(8.0, float(vis.target_bottom_y) - 40.0))
+            bias_mrad = int(round(math.atan2(self.spec.left_hook_bias_mm, est_dist) * 1000.0))
             vis = VisionState(
                 frame_seq=vis.frame_seq,
                 camera_view=vis.camera_view,
                 target_type=vis.target_type,
                 flags=vis.flags,
                 target_err_x_mrad=max(-1500, min(1500, vis.target_err_x_mrad - bias_mrad)),
-                target_dist_mm=vis.target_dist_mm,
+                target_bottom_y=vis.target_bottom_y,
                 home_err_x_mrad=vis.home_err_x_mrad,
-                home_dist_mm=vis.home_dist_mm,
+                home_bottom_y=vis.home_bottom_y,
                 corral_green_cnt=vis.corral_green_cnt,
                 corral_black_cnt=vis.corral_black_cnt,
                 corral_orange_cnt=vis.corral_orange_cnt,
@@ -775,7 +777,7 @@ class TacticalVisionProcessor(RescueVisionProcessor):
             and (not camera_near_cmd)
             and mission_state == STATE_APPROACH_HOME
             and (vis.flags & VIS_FLAG_HOME_VALID)
-            and vis.home_dist_mm > 220
+            and 0 < vis.home_bottom_y < 176
             and lane_hazard is not None
         ):
             # In F (anti-wrong-half), steer within forward-drive cone (+/-165 mrad) so robot advances
@@ -792,9 +794,9 @@ class TacticalVisionProcessor(RescueVisionProcessor):
                 target_type=vis.target_type,
                 flags=vis.flags,
                 target_err_x_mrad=vis.target_err_x_mrad,
-                target_dist_mm=vis.target_dist_mm,
+                target_bottom_y=vis.target_bottom_y,
                 home_err_x_mrad=new_home_err,
-                home_dist_mm=vis.home_dist_mm,
+                home_bottom_y=vis.home_bottom_y,
                 corral_green_cnt=vis.corral_green_cnt,
                 corral_black_cnt=vis.corral_black_cnt,
                 corral_orange_cnt=vis.corral_orange_cnt,
@@ -809,19 +811,19 @@ class TacticalVisionProcessor(RescueVisionProcessor):
             and mission_state == STATE_APPROACH_HOME
             and (vis.flags & VIS_FLAG_HOME_VALID)
             and lane_hazard is None
-            and 0 < vis.home_dist_mm <= 195
+            and vis.home_bottom_y >= 194
             and abs(vis.home_err_x_mrad) > 125
         ):
-            # Require <= +/-7.2 deg alignment before DROP_OPEN_AND_PUSH triggers (only when lane is clear).
+            # Require <= +/-7.2 deg alignment before DROP_OPEN_AND_PUSH triggers (198 px, only when lane is clear).
             vis = VisionState(
                 frame_seq=vis.frame_seq,
                 camera_view=vis.camera_view,
                 target_type=vis.target_type,
                 flags=vis.flags,
                 target_err_x_mrad=vis.target_err_x_mrad,
-                target_dist_mm=vis.target_dist_mm,
+                target_bottom_y=vis.target_bottom_y,
                 home_err_x_mrad=vis.home_err_x_mrad,
-                home_dist_mm=215,
+                home_bottom_y=180,
                 corral_green_cnt=vis.corral_green_cnt,
                 corral_black_cnt=vis.corral_black_cnt,
                 corral_orange_cnt=vis.corral_orange_cnt,
@@ -830,51 +832,9 @@ class TacticalVisionProcessor(RescueVisionProcessor):
                 confidence=vis.confidence,
             )
 
-        # 3) Ported from real-car feat/railzfh/closed-gate-drop-push: BMI088 smooth runway-approach alignment!
-        #    Computes world line-of-sight angle deviation alpha = wrap(heading + vis_err - home_entry_heading)
-        #    and adds a tapered steering bias (gain=0.80, capped to +/-runway_max_bias_rad, decaying linearly
-        #    to 0 from 380 mm -> 220 mm) so oblique flank entries curve smoothly onto the perpendicular runway!
-        if (
-            self.spec.use_bmi088_runway_align
-            and self.home_heading_valid
-            and (not camera_near_cmd)
-            and mission_state in (STATE_FIND_HOME, STATE_APPROACH_HOME)
-            and (vis.flags & VIS_FLAG_HOME_VALID)
-            and lane_hazard is None
-            and vis.home_dist_mm > self.spec.runway_near_mm
-        ):
-            vis_err_rad = vis.home_err_x_mrad * 0.001
-            if abs(vis_err_rad) <= 0.42:
-                alpha = (self.imu_heading_rad + vis_err_rad) - self.home_entry_heading_rad
-                while alpha > math.pi:
-                    alpha -= 2.0 * math.pi
-                while alpha < -math.pi:
-                    alpha += 2.0 * math.pi
-                if abs(alpha) <= 1.80:
-                    span_mm = max(1.0, self.spec.runway_far_mm - self.spec.runway_near_mm)
-                    dist_w = min(1.0, max(0.0, (vis.home_dist_mm - self.spec.runway_near_mm) / span_mm))
-                    raw_bias = max(
-                        -self.spec.runway_max_bias_rad,
-                        min(self.spec.runway_max_bias_rad, self.spec.runway_gain * alpha),
-                    )
-                    bias_mrad = int(round(dist_w * raw_bias * 1000.0))
-                    new_err = max(-1500, min(1500, vis.home_err_x_mrad + bias_mrad))
-                    vis = VisionState(
-                        frame_seq=vis.frame_seq,
-                        camera_view=vis.camera_view,
-                        target_type=vis.target_type,
-                        flags=vis.flags,
-                        target_err_x_mrad=vis.target_err_x_mrad,
-                        target_dist_mm=vis.target_dist_mm,
-                        home_err_x_mrad=new_err,
-                        home_dist_mm=vis.home_dist_mm,
-                        corral_green_cnt=vis.corral_green_cnt,
-                        corral_black_cnt=vis.corral_black_cnt,
-                        corral_orange_cnt=vis.corral_orange_cnt,
-                        corral_cyan_cnt=vis.corral_cyan_cnt,
-                        corral_unknown_cnt=vis.corral_unknown_cnt,
-                        confidence=vis.confidence,
-                    )
+        # 3) BMI088 smooth runway-approach alignment (119->176 px, gain=0.80, +/-0.30 rad) is now executed
+        #    natively inside Class_Rescue_Mission::Compute_Home_Align_Bias_Rad() whenever heading_valid is true
+        #    and start_zone is in 1..4; do not add a duplicate steering bias here.
 
         if (
             self.spec.use_pre_drop_near_check
@@ -882,9 +842,9 @@ class TacticalVisionProcessor(RescueVisionProcessor):
             and mission_state == STATE_APPROACH_HOME
             and (vis.flags & VIS_FLAG_HOME_VALID)
             and (not self.pre_drop_verified)
-            and 0 < vis.home_dist_mm <= 205
+            and vis.home_bottom_y >= 186
         ):
-            # Hold home_dist_mm just outside DROP_OPEN_AND_PUSH threshold (190 mm) until closed-gate
+            # Hold home_bottom_y strictly below DROP_OPEN_AND_PUSH threshold (198 px) until closed-gate
             # NEAR pre-drop safety inspection confirms corral & front-of-bar area are cyan-free!
             vis = VisionState(
                 frame_seq=vis.frame_seq,
@@ -892,9 +852,9 @@ class TacticalVisionProcessor(RescueVisionProcessor):
                 target_type=vis.target_type,
                 flags=vis.flags,
                 target_err_x_mrad=vis.target_err_x_mrad,
-                target_dist_mm=vis.target_dist_mm,
+                target_bottom_y=vis.target_bottom_y,
                 home_err_x_mrad=vis.home_err_x_mrad,
-                home_dist_mm=205,
+                home_bottom_y=186,
                 corral_green_cnt=vis.corral_green_cnt,
                 corral_black_cnt=vis.corral_black_cnt,
                 corral_orange_cnt=vis.corral_orange_cnt,
@@ -1045,6 +1005,7 @@ class TacticalSilSimulator:
         closed_drop_turn_sign: float = 1.0
         closed_drop_eff_push_m: float = 0.40
         closed_drop_eff_rev_m: float = 0.35
+        closed_drop_started_for_trip: bool = False
         blind_contact_ms: int = 0
         blind_shove_ms: int = 0
         blind_shove_dir: float = 1.0
@@ -1110,9 +1071,9 @@ class TacticalSilSimulator:
                 target_type=0,
                 flags=0,
                 target_err_x_mrad=0,
-                target_dist_mm=0,
+                target_bottom_y=0,
                 home_err_x_mrad=0,
-                home_dist_mm=0,
+                home_bottom_y=0,
                 corral_green_cnt=0,
                 corral_black_cnt=0,
                 corral_orange_cnt=0,
@@ -1283,7 +1244,7 @@ class TacticalSilSimulator:
                             set_ovr(active=True, gate_closed=True, camera_near=True, vx_mps=0.0, omega_rad_s=0.0)
                             cur_seq = latest_vis.frame_seq if latest_vis is not None else -1
                             if (
-                                last_fw.pitch_us <= 940
+                                last_fw.pitch_us <= self.scenario.geometry.pitch_near_us + 40
                                 and latest_vis is not None
                                 and latest_vis.camera_view == CAMERA_VIEW_NEAR
                                 and cur_seq != man_last_vis_seq
@@ -1325,7 +1286,7 @@ class TacticalSilSimulator:
                             far_ready = (
                                 latest_vis is not None
                                 and latest_vis.camera_view == CAMERA_VIEW_FAR
-                                and last_fw.pitch_us >= 1260
+                                and last_fw.pitch_us >= self.scenario.geometry.pitch_far_us - 40
                             )
                             if (far_ready and elapsed_m >= 220) or elapsed_m >= 700:
                                 pre_drop_verified_until_ms = now_ms + 3500
@@ -1750,22 +1711,7 @@ class TacticalSilSimulator:
                         pre_drop_dodge_count = 0
                         pre_drop_verified_until_ms = 0
                         self.processor.pre_drop_verified = False
-                        if maneuver is None and self.spec.use_closed_gate_drop_push:
-                            closed_drop_turn_sign = -closed_drop_turn_sign
-                            if self.spec.use_oblique_push_comp and self.processor.home_heading_valid:
-                                entry_err = abs(wrap_pi(fw_res.imu_heading_rad - self.processor.home_entry_heading_rad))
-                                cos_e = max(0.72, math.cos(entry_err)) if entry_err < 1.2 else 1.0
-                                closed_drop_eff_push_m = min(0.56, self.spec.closed_drop_push_m / cos_e)
-                                closed_drop_eff_rev_m = min(0.48, max(self.spec.closed_drop_rev_m, closed_drop_eff_push_m - 0.05))
-                            else:
-                                # On Trip 1 (!first_green_unlocked), give +30 mm slip margin (0.43 m) so
-                                # the critical first green never strands short on the purple ramp under
-                                # 10% track slip, while Trips 2+ stay at crisp 0.40 m to avoid bulldozing
-                                # previously delivered cargo across the black divider!
-                                trip1_extra = 0.03 if (self.spec.closed_drop_fast and not fw_res.first_green_unlocked) else 0.0
-                                closed_drop_eff_push_m = self.spec.closed_drop_push_m + trip1_extra
-                                closed_drop_eff_rev_m = self.spec.closed_drop_rev_m + trip1_extra
-                            start_maneuver("CLOSED_DROP_PUSH", now_ms, direction=closed_drop_turn_sign, keep_gate=True)
+                        closed_drop_started_for_trip = False
                     elif st_to == STATE_INSPECT_CORRAL:
                         inspect_attempts += 1
                         swept_since_last_inspect = False
@@ -1822,6 +1768,30 @@ class TacticalSilSimulator:
                     ):
                         start_maneuver("B_RAM", now_ms)
 
+                if fw_res.mission_state != STATE_DROP_OPEN_AND_PUSH:
+                    closed_drop_started_for_trip = False
+                elif (
+                    maneuver is None
+                    and self.spec.use_closed_gate_drop_push
+                    and (not closed_drop_started_for_trip)
+                    and bool(fw_res.telemetry_status_flags & TEL_FLAG_DROP_PUSHING)
+                ):
+                    # Wait until native firmware Sub_Phase 0 NEAR pre-push check clears into Sub_Phase 2
+                    # before launching the tactical CLOSED_DROP_PUSH maneuver (so fast_exit_mode=4 finalizes
+                    # cleanly without skipping Sub_Phase 0 or tripping drop_verify_timeout_ms).
+                    closed_drop_started_for_trip = True
+                    closed_drop_turn_sign = -closed_drop_turn_sign
+                    if self.spec.use_oblique_push_comp and self.processor.home_heading_valid:
+                        entry_err = abs(wrap_pi(fw_res.imu_heading_rad - self.processor.home_entry_heading_rad))
+                        cos_e = max(0.72, math.cos(entry_err)) if entry_err < 1.2 else 1.0
+                        closed_drop_eff_push_m = min(0.56, self.spec.closed_drop_push_m / cos_e)
+                        closed_drop_eff_rev_m = min(0.48, max(self.spec.closed_drop_rev_m, closed_drop_eff_push_m - 0.05))
+                    else:
+                        trip1_extra = 0.03 if (self.spec.closed_drop_fast and not fw_res.first_green_unlocked) else 0.0
+                        closed_drop_eff_push_m = self.spec.closed_drop_push_m + trip1_extra
+                        closed_drop_eff_rev_m = self.spec.closed_drop_rev_m + trip1_extra
+                    start_maneuver("CLOSED_DROP_PUSH", now_ms, direction=closed_drop_turn_sign, keep_gate=True)
+
                 if latest_vis is not None and bool(latest_vis.flags & VIS_FLAG_OPPONENT_ZONE_NEAR):
                     last_opp_zone_seen_ms = now_ms
 
@@ -1836,7 +1806,7 @@ class TacticalSilSimulator:
                     and latest_vis is not None
                     and latest_vis.camera_view == CAMERA_VIEW_FAR
                     and bool(latest_vis.flags & VIS_FLAG_HOME_VALID)
-                    and 0 < latest_vis.home_dist_mm <= 215
+                    and latest_vis.home_bottom_y >= 180
                     and abs(latest_vis.home_err_x_mrad) <= 185
                     and now_ms >= pre_drop_verified_until_ms
                 ):
@@ -1857,11 +1827,11 @@ class TacticalSilSimulator:
                         fw_res.mission_state == STATE_APPROACH_HOME
                         and latest_vis is not None
                         and bool(latest_vis.flags & VIS_FLAG_HOME_VALID)
-                        and 0 < latest_vis.home_dist_mm <= 360
+                        and latest_vis.home_bottom_y >= 123
                     )
                     wheel_est_w = 0.0261 * (fw_res.wheel_speed_r - fw_res.wheel_speed_l) / 0.22
                     # 1) Head-on pinning against an invisible robot (high motor torque + near-zero wheel speed).
-                    hi_tq = max(abs(fw_res.torque_r), abs(fw_res.torque_l)) >= 0.85
+                    hi_tq = max(abs(fw_res.torque_r), abs(fw_res.torque_l)) >= 1.05
                     low_spd = max(abs(fw_res.wheel_speed_r), abs(fw_res.wheel_speed_l)) <= 0.6
                     if (not near_own_ramp) and abs(fw_res.vx_mps) >= 0.02 and (fw_res.stalled or (hi_tq and low_spd)):
                         blind_contact_ms += dt_ms
@@ -1902,10 +1872,10 @@ class TacticalSilSimulator:
                     and fw_res.mission_state == STATE_APPROACH_HOME
                     and latest_vis is not None
                     and (latest_vis.flags & VIS_FLAG_HOME_VALID)
-                    and latest_vis.home_dist_mm > 220
+                    and 0 < latest_vis.home_bottom_y < 176
                     and self.processor.last_lane_cyan_err_mrad is not None
                     and abs(self.processor.last_lane_cyan_err_mrad) <= 150
-                    and self.processor.last_lane_hazard_dist_mm <= 340
+                    and self.processor.last_lane_hazard_bottom_y >= 128
                     and (now_ms - last_lane_dodge_ms) >= 3200
                 ):
                     dodge_dir = -1.0 if self.processor.last_lane_cyan_err_mrad >= 0 else 1.0
@@ -1936,7 +1906,7 @@ class TacticalSilSimulator:
                     and fw_res.mission_state == STATE_APPROACH_TARGET
                     and latest_vis is not None
                     and (latest_vis.flags & VIS_FLAG_TARGET_VALID)
-                    and 0 < latest_vis.target_dist_mm <= 245
+                    and latest_vis.target_bottom_y >= 162
                     and self.processor.last_target_buried
                     and (now_ms - last_sweep_ms) >= 6500
                 ):
@@ -1953,7 +1923,7 @@ class TacticalSilSimulator:
                     and fw_res.mission_state == STATE_APPROACH_TARGET
                     and latest_vis is not None
                     and (latest_vis.flags & VIS_FLAG_TARGET_VALID)
-                    and 0 < latest_vis.target_dist_mm <= 265
+                    and latest_vis.target_bottom_y >= 153
                     and (self.processor.last_target_crowded or recent_rejects >= 1)
                     and ((not fw_res.first_green_unlocked) or self.processor.last_target_is_single_mode)
                     and (now_ms - last_sweep_ms) >= 6500

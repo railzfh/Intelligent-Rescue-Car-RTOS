@@ -253,7 +253,7 @@ class AsymmetricCorralPhysicsTest(unittest.TestCase):
         arena.blocks = [Block(0, "green", 1680.0, 1500.0)]
 
         cam = Camera25D(sc.geometry, sc.resolved_profile(), random.Random(9))
-        view = cam.capture(arena, pitch_us=1300, now_ms=100, dt_ms=50)
+        view = cam.capture(arena, pitch_us=sc.geometry.pitch_far_us, now_ms=100, dt_ms=50)
         labels = [b.label for b in view.blobs]
         # YOLO cannot recognize the opponent (0% detect prob), YET the opponent still occludes the green behind it!
         self.assertNotIn("opponent", labels)
@@ -268,11 +268,11 @@ class AsymmetricCorralPhysicsTest(unittest.TestCase):
         g = sc.geometry
         cam = Camera25D(g, sc.resolved_profile(), random.Random(1))
 
-        # 1) FAR view (1300 us -> 20.1 deg down): true horizon matches real FAR snaps (~4 px).
+        # 1) FAR view (1310 us -> 20.1 deg down): true horizon matches real FAR snaps (~4 px).
         far_view = cam.capture(arena, pitch_us=g.pitch_far_us, now_ms=100, dt_ms=50)
         self.assertAlmostEqual(far_view.horizon_y, 4.0, delta=3.0)
 
-        # 2) NEAR view (900 us -> 50.2 deg down): front white corral bar top (lx=215, y=+92/-68, z=28)
+        # 2) NEAR view (1000 us -> 50.2 deg down): front white corral bar top (lx=215, y=+92/-68, z=28)
         #    projects to u=[39, 250], v=78 matching real snap_20261216_225600_732!
         cp = math.cos(math.radians(g.pitch_near_down_deg))
         sp = math.sin(math.radians(g.pitch_near_down_deg))
@@ -319,9 +319,41 @@ class SilClosedLoopTest(unittest.TestCase):
             res = sess.step(20)
             self.assertEqual(MISSION_STATE_NAMES[res.mission_state], "PRE_MATCH")
             self.assertEqual(res.gate_us, 2100)
-            self.assertEqual(res.pitch_us, 1300)
+            self.assertEqual(res.pitch_us, 1310)
         finally:
             sess.close()
+
+    def test_v0x02_pitch_track_1000us_drops_open_gate_to_1928us(self) -> None:
+        from tools.sim.simulator import STATE_APPROACH_TARGET
+
+        sc = ScenarioConfig(
+            team=TEAM_RED,
+            start_zone=1,
+            layout="phase1_greens",
+            profile_name="clean",
+            seed=42,
+            duration_s=35.0,
+        )
+        sim = SilSimulator(sc)
+        seen = {"min_pitch": 9999, "saw_low_gate": False, "collision_violated": False, "saw_bottom_y": False}
+
+        def _cb(s, sn):
+            if sn.vis is not None and sn.vis.target_bottom_y > 0:
+                seen["saw_bottom_y"] = True
+            if sn.fw.mission_state == STATE_APPROACH_TARGET and sn.fw.pitch_track_active:
+                seen["min_pitch"] = min(seen["min_pitch"], sn.fw.pitch_us)
+                if not sn.fw.gate_closed_cmd and sn.fw.gate_us <= 1935:
+                    seen["saw_low_gate"] = True
+            # Hardware anti-collision invariant: camera must never dip below 1150 us while gate is > 1928 us.
+            if sn.fw.gate_us > 1928 and sn.fw.pitch_us < 1150:
+                seen["collision_violated"] = True
+            return not (seen["saw_low_gate"] and seen["min_pitch"] <= 1015)
+
+        sim.run(on_frame=_cb)
+        self.assertTrue(seen["saw_bottom_y"])
+        self.assertFalse(seen["collision_violated"])
+        self.assertTrue(seen["saw_low_gate"])
+        self.assertLessEqual(seen["min_pitch"], 1015)
 
     def test_phase1_clean_scores_green_without_violations(self) -> None:
         sc = ScenarioConfig(
@@ -374,11 +406,11 @@ class SilClosedLoopTest(unittest.TestCase):
         self.assertEqual(r1.vision_frames_dropped, r2.vision_frames_dropped)
 
     def test_a2_runway_alignment_straightens_45deg_approach_under_57deg_fov(self) -> None:
-        from maixcam.protocol import VIS_FLAG_HOME_VALID
+        from maixcam.protocol import CAMERA_VIEW_FAR, VIS_FLAG_HOME_VALID
         from tools.sim.simulator import STATE_APPROACH_HOME, STATE_DROP_OPEN_AND_PUSH
         from tools.sim.tactics import TacticalSilSimulator
 
-        def _run_flank(code: str):
+        def _run_flank(enable_native_align: bool):
             sc = ScenarioConfig(
                 team=TEAM_RED,
                 start_zone=2,
@@ -387,14 +419,22 @@ class SilClosedLoopTest(unittest.TestCase):
                 seed=42,
                 duration_s=50.0,
             )
-            sim = TacticalSilSimulator(sc, strategy_code=code)
+            sim = TacticalSilSimulator(sc, strategy_code="A2")
+            if not enable_native_align:
+                # Start_Zone=0 disables firmware's BMI088 runway-alignment prior (pure-visual fallback)
+                # while keeping the identical Z2 launch pose in Arena2D.
+                self.assertTrue(sim.fw.set_config(TEAM_RED, 0, 0, 1))
             sim.arena.blocks = [b for b in sim.arena.blocks if b.label == "green"][:1]
             sim.arena.blocks[0].x = 2060.0
             sim.arena.blocks[0].y = 1780.0
             st = {"drop_theta": None, "home_frames": 0, "home_lost": 0}
 
             def _cb(s, sn):
-                if sn.fw.mission_state == STATE_APPROACH_HOME and sn.vis is not None and sn.vis.camera_view == 0:
+                if (
+                    sn.fw.mission_state == STATE_APPROACH_HOME
+                    and sn.vis is not None
+                    and sn.vis.camera_view == CAMERA_VIEW_FAR
+                ):
                     st["home_frames"] += 1
                     if not (sn.vis.flags & VIS_FLAG_HOME_VALID):
                         st["home_lost"] += 1
@@ -406,11 +446,11 @@ class SilClosedLoopTest(unittest.TestCase):
             err = abs(((st["drop_theta"] - 90.0 + 180.0) % 360.0) - 180.0) if st["drop_theta"] is not None else 999.0
             return rep, err, st["home_lost"], st["home_frames"]
 
-        rep_a, err_a, _, _ = _run_flank("A")
-        rep_a2, err_a2, lost_a2, frames_a2 = _run_flank("A2")
+        _, err_vis, _, _ = _run_flank(False)
+        rep_a2, err_a2, lost_a2, frames_a2 = _run_flank(True)
         self.assertGreater(frames_a2, 20)
         self.assertEqual(lost_a2, 0)
-        self.assertLess(err_a2, err_a - 5.0)
+        self.assertLess(err_a2, err_vis - 5.0)
         self.assertTrue(rep_a2.first_green_legal)
         self.assertGreaterEqual(rep_a2.true_score, 5)
         self.assertEqual(rep_a2.wrong_half_blocks, 0)

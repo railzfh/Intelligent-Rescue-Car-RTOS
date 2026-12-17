@@ -32,17 +32,27 @@ static constexpr float kOdometryScale = 0.90f;
 static constexpr float kTrackWidthM = 0.22f;
 static constexpr float kWheelRadiusM = kWheelDiameterMm * 0.0005f * kOdometryScale;
 static constexpr float kMaxForwardRpm = 75.0f;
-static constexpr float kTorqueLimitNm = 0.9f;
+static constexpr float kTorqueLimitNm = 1.2f;
 static constexpr float kLadrcB0 = 40.0f;
 
 static constexpr uint16_t kServoMinUs = 900U;
 static constexpr uint16_t kServoMaxUs = 2100U;
 static constexpr uint16_t kGateOpenUs = 2100U;
-static constexpr uint16_t kGateClosedUs = 1513U; // Remote_Knob_Pulse_Us(1017U)
-static constexpr uint16_t kPitchFarUs = 1300U;
-static constexpr uint16_t kPitchNearUs = 900U;
+static constexpr uint16_t kGateOpenNearUs = 1928U; // Near-view open-gate ceiling (clears lowered camera)
+static constexpr uint16_t kGateClosedUs = 1513U;   // Remote_Knob_Pulse_Us(1017U)
+static constexpr uint16_t kPitchFarUs = 1310U;
+static constexpr uint16_t kPitchNearUs = 1000U;
 static constexpr uint16_t kPitchOpenGateMinUs = 1150U;
 static constexpr uint16_t kPitchOpenGateMaxUs = 1550U;
+
+static constexpr uint16_t Desired_Gate_Pulse_Us(bool gate_closed, uint16_t pitch_us)
+{
+    if (gate_closed)
+    {
+        return kGateClosedUs;
+    }
+    return (pitch_us < kPitchOpenGateMinUs) ? kGateOpenNearUs : kGateOpenUs;
+}
 
 static constexpr float kDtS = 0.001f;
 // Wheel plant matched to LADRC b0 = 40 (effective inertia J = 1 / 40 = 0.025 kg*m^2).
@@ -60,7 +70,7 @@ static constexpr Struct_Chassis_Config Make_Chassis_Config()
     cfg.torque_limit_nm = kTorqueLimitNm;
     cfg.stall_torque_ratio = 0.78f;
     cfg.stall_speed_rad_s = 0.35f;
-    cfg.stall_duration_ms = 600U;
+    cfg.stall_duration_ms = 1200U;
     cfg.remote_wheel_ramp_rad_s2 = 120.0f * kRpmToRadps;
     return cfg;
 }
@@ -90,6 +100,7 @@ struct SilInstance
     bool zero_tx_pending = false;
     bool uart_rx_healthy = true;
     bool hardware_ready = true;
+    bool gate_above_near_safe = true; // Tracks >1928 us high-gate zone (including unsettled descent)
     uint32_t pre_match_rx_fences = 0U;
 
     // Optional simulation-only tactical experiment override (inactive by default -> unmodified firmware).
@@ -106,7 +117,7 @@ struct SilInstance
     float turn_pi_target_yaw = 0.0f;
     float turn_pi_max_omega = 0.95f;
     uint32_t turn_pi_deadline_ms = 0U;
-    uint8_t fast_exit_mode = 0U; // 0=none, 1=finish INSPECT Sub0->Sub1, 2=finish BACK_OUT->SEARCH, 3=abort INSPECT->SEARCH
+    uint8_t fast_exit_mode = 0U; // 0=none, 1=finish INSPECT Sub0->Sub1, 2=finish BACK_OUT->SEARCH, 3=abort INSPECT->SEARCH, 4=finalize DROP->SEARCH
     float drop_push_min_m = 0.0f; // 0 -> unmodified mission push distance; >0 -> enforce minimum push distance in DROP_OPEN_AND_PUSH
 
     SilInstance()
@@ -147,12 +158,12 @@ struct SilInstance
     {
         const bool eff_gate_cmd = ovr_active ? ovr_gate_closed : mission.Is_Gate_Closed_Cmd();
         const bool eff_cam_near = ovr_active ? ovr_camera_near : mission.Is_Camera_Near_Cmd();
-        const uint16_t pub_gate_us = eff_gate_cmd ? kGateClosedUs : kGateOpenUs;
         const bool pub_pitch_tracking = (!ovr_active) && mission.Is_Pitch_Track_Active();
         const uint16_t pub_pitch_us =
             ovr_active ? ((ovr_pitch_us != 0U) ? ovr_pitch_us : (ovr_camera_near ? kPitchNearUs : kPitchFarUs))
                        : (pub_pitch_tracking ? mission.Get_Pitch_Track_Us()
                                              : (eff_cam_near ? kPitchNearUs : kPitchFarUs));
+        const uint16_t pub_gate_us = Desired_Gate_Pulse_Us(eff_gate_cmd, pub_pitch_us);
 
         uint16_t flags = 0U;
         if (mission.Is_Config_Locked()) { flags |= TEL_FLAG_CONFIG_LOCKED; }
@@ -191,9 +202,9 @@ struct SilVisionStateC
     uint8_t target_type;
     uint16_t flags;
     int16_t target_err_x_mrad;
-    uint16_t target_dist_mm;
+    uint16_t target_bottom_y;
     int16_t home_err_x_mrad;
-    uint16_t home_dist_mm;
+    uint16_t home_bottom_y;
     uint8_t corral_green_cnt;
     uint8_t corral_black_cnt;
     uint8_t corral_orange_cnt;
@@ -303,9 +314,9 @@ SIL_EXPORT uint8_t sil_on_vision_state(void *handle, const SilVisionStateC *vis_
     vis.target_type = vis_c->target_type;
     vis.flags = vis_c->flags;
     vis.target_err_x_mrad = vis_c->target_err_x_mrad;
-    vis.target_dist_mm = vis_c->target_dist_mm;
+    vis.target_bottom_y = vis_c->target_bottom_y;
     vis.home_err_x_mrad = vis_c->home_err_x_mrad;
-    vis.home_dist_mm = vis_c->home_dist_mm;
+    vis.home_bottom_y = vis_c->home_bottom_y;
     vis.corral_green_cnt = vis_c->corral_green_cnt;
     vis.corral_black_cnt = vis_c->corral_black_cnt;
     vis.corral_orange_cnt = vis_c->corral_orange_cnt;
@@ -322,7 +333,7 @@ struct SilTacticOverrideC
     uint8_t camera_near;
     uint8_t enable_turn_pi;
     uint16_t pitch_us;
-    uint8_t fast_exit_mode; // 0=none, 1=finish INSPECT Sub0->Sub1, 2=finish BACK_OUT->SEARCH, 3=abort INSPECT->SEARCH
+    uint8_t fast_exit_mode; // 0=none, 1=finish INSPECT Sub0->Sub1, 2=finish BACK_OUT->SEARCH, 3=abort INSPECT->SEARCH, 4=finalize DROP->SEARCH
     uint8_t _pad0;
     float vx_mps;
     float omega_rad_s;
@@ -400,11 +411,12 @@ SIL_EXPORT void sil_step(void *handle, uint32_t dt_ms, const SilPlantEnvC *env_i
 
         const bool wheels_still =
             (std::fabs(inst->wheel_speed[0]) < 0.1f && std::fabs(inst->wheel_speed[1]) < 0.1f);
-        const uint16_t desired_gate_us = inst->mission.Is_Gate_Closed_Cmd() ? kGateClosedUs : kGateOpenUs;
         const bool pitch_tracking_prev = inst->mission.Is_Pitch_Track_Active();
         const uint16_t desired_pitch_us =
             pitch_tracking_prev ? inst->mission.Get_Pitch_Track_Us()
                                 : (inst->mission.Is_Camera_Near_Cmd() ? kPitchNearUs : kPitchFarUs);
+        const uint16_t desired_gate_us =
+            Desired_Gate_Pulse_Us(inst->mission.Is_Gate_Closed_Cmd(), desired_pitch_us);
 
         // Optional clean state handoff when a simulation tactical maneuver returns control to mission.
         if (!inst->ovr_active && inst->fast_exit_mode != 0U)
@@ -484,12 +496,13 @@ SIL_EXPORT void sil_step(void *handle, uint32_t dt_ms, const SilPlantEnvC *env_i
                 inst->fast_exit_mode = 0U;
             }
             else if (inst->fast_exit_mode == 4U &&
-                     (cur_m == MISSION_DROP_OPEN_AND_PUSH || cur_m == MISSION_DROP_BACKOUT_VERIFY))
+                     ((cur_m == MISSION_DROP_OPEN_AND_PUSH && inst->mission.Is_Drop_Pushing()) ||
+                      cur_m == MISSION_DROP_BACKOUT_VERIFY))
             {
                 // Cleanly finalize a simulation closed-gate drop push + open-gate backout + 150-deg turn
                 // through firmware's real delivery accounting & first_green_unlocked -> SEARCH_TARGET.
                 for (int k = 0;
-                     k < 12 &&
+                     k < 16 &&
                      (inst->mission.Get_State() == MISSION_DROP_OPEN_AND_PUSH ||
                       inst->mission.Get_State() == MISSION_DROP_BACKOUT_VERIFY);
                      ++k)
@@ -577,6 +590,8 @@ SIL_EXPORT void sil_step(void *handle, uint32_t dt_ms, const SilPlantEnvC *env_i
                 (inst->pitch_servo.Is_Settled() && (inst->pitch_servo.Get_Target_Us() == desired_pitch_us));
             min.forward_delta_m = forward_delta_m;
             min.yaw_delta_rad = yaw_delta_rad;
+            min.heading_rad = inst->imu_heading_rad;
+            min.heading_valid = std::isfinite(inst->imu_heading_rad);
             min.motor_feedback_seq[0] = inst->motor_fb_seq[0];
             min.motor_feedback_seq[1] = inst->motor_fb_seq[1];
             min.motor_feedback_ms[0] = inst->motor_fb_ms[0];
@@ -682,21 +697,39 @@ SIL_EXPORT void sil_step(void *handle, uint32_t dt_ms, const SilPlantEnvC *env_i
             inst->zero_tx_pending = false;
         }
 
-        // Mirrors exact gate/pitch hardware collision interlock in tsk_config_and_callback.cpp:1032-1049.
+        // Mirrors exact dual-mode gate/pitch anti-collision interlock in tsk_config_and_callback.cpp.
         const bool gate_closed = cmd.gate_closed;
-        const bool gate_is_flat = gate_closed && inst->gate_servo.Is_Settled() &&
-                                  (inst->gate_servo.Get_Target_Us() == kGateClosedUs) &&
-                                  (inst->gate_servo.Get_Current_Us() == kGateClosedUs);
         const uint16_t mission_pitch_us =
             cmd.pitch_track_active ? cmd.pitch_track_us
                                    : (cmd.camera_near ? kPitchNearUs : kPitchFarUs);
-        const uint16_t safe_pitch_us =
-            gate_is_flat ? mission_pitch_us
-                         : std::clamp<uint16_t>(mission_pitch_us, kPitchOpenGateMinUs, kPitchOpenGateMaxUs);
-        const bool camera_safe_for_open = (inst->pitch_servo.Get_Current_Us() >= kPitchOpenGateMinUs);
-        const bool effective_gate_closed = gate_closed || !camera_safe_for_open;
 
-        inst->gate_servo.Set_Target_Us(effective_gate_closed ? kGateClosedUs : kGateOpenUs);
+        if (inst->gate_servo.Get_Current_Us() > kGateOpenNearUs ||
+            inst->gate_servo.Get_Target_Us() > kGateOpenNearUs)
+        {
+            inst->gate_above_near_safe = true;
+        }
+        else if (inst->gate_servo.Is_Settled())
+        {
+            inst->gate_above_near_safe = false;
+        }
+
+        const uint16_t raw_gate_target_us = Desired_Gate_Pulse_Us(gate_closed, mission_pitch_us);
+        const bool camera_high_for_full_open = (inst->pitch_servo.Get_Current_Us() >= kPitchOpenGateMinUs);
+        const uint16_t safe_gate_us =
+            (raw_gate_target_us > kGateOpenNearUs && !camera_high_for_full_open)
+                ? kGateOpenNearUs
+                : raw_gate_target_us;
+
+        if (safe_gate_us > kGateOpenNearUs)
+        {
+            inst->gate_above_near_safe = true;
+        }
+        const uint16_t safe_pitch_us =
+            inst->gate_above_near_safe
+                ? std::clamp<uint16_t>(mission_pitch_us, kPitchOpenGateMinUs, kPitchOpenGateMaxUs)
+                : mission_pitch_us;
+
+        inst->gate_servo.Set_Target_Us(safe_gate_us);
         inst->pitch_servo.Set_Target_Us(safe_pitch_us);
         inst->gate_servo.Update_1ms();
         inst->pitch_servo.Update_1ms();
