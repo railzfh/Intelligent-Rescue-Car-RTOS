@@ -30,7 +30,7 @@
 | --- | --- |
 | 首单必须单独运 **1 个绿色普通物资** 进入本方物资半区 | `first_green_unlocked == false` 时远视仅选绿块；`Validate_Corral()` 严格要求 `green=1, black=0, orange=0, cyan=0`（不校验 `corral_unknown_cnt` / `VIS_FLAG_CORRAL_SAFE`） |
 | 后续单趟最多 **3 个** 物资（绿/黑），橘色伤员必须**单独 1 个** | `Validate_Corral()` 硬拦截 `orange > 0` 且总数 `> 1`、或物资总数超过 `max_materials_per_trip`（默认 `1`，上限 `3`） |
-| 危险目标（浅蓝）严禁进入安全区或出界 | 远视不选浅蓝块并惩罚紧邻浅蓝的候选块；近视 `INSPECT_CORRAL` 与冲坡前 `DROP_OPEN_AND_PUSH`（Sub 0 闭杆低头复核）中，`Validate_Corral()` 检出 `corral_cyan_cnt > 0` 立即开杆入 `BACK_OUT_SEPARATE`；冲坡前同时要求 `VIS_FLAG_DROP_PATH_CLEAR` 连续 3 帧为真（框前 `near_drop_roi` 无浅蓝块），若框前持续受阻则严禁冲坡并带货后退绕角重寻（`VIS_FLAG_CORRAL_SAFE` / `VIS_FLAG_SWEEP_CLEAR` / `corral_unknown_cnt` 当前在 `Validate_Corral()` 中未做硬拦截，与 `hybrid_lab_unknown_backup: false` 一致） |
+| 危险目标（浅蓝）严禁进入安全区或出界 | 远视不选浅蓝块并惩罚紧邻浅蓝的候选块；近视 `INSPECT_CORRAL` 与冲坡前 `DROP_OPEN_AND_PUSH`（Sub 0 闭杆低头复核）中，`Validate_Corral()` 检出 `corral_cyan_cnt > 0` 立即开杆入 `BACK_OUT_SEPARATE`；冲坡前同时要求 `VIS_FLAG_DROP_PATH_CLEAR` 连续 3 帧为真（框前 `near_drop_roi` 无浅蓝块；在闭杆且处于冲坡前复核、`drop_pushing=false` 时，若框前围框外且不在安全区/紫坡内存在与当前货物冲突的普通块——首单未解锁拦 `green/black/orange`、解锁后运物资拦 `orange`、运伤员拦 `green/black`——亦将其置 `0`），若框前持续受阻则严禁冲坡并带货后退绕角重寻（`VIS_FLAG_CORRAL_SAFE` / `VIS_FLAG_SWEEP_CLEAR` / `corral_unknown_cnt` 当前在 `Validate_Corral()` 中未做硬拦截，与 `hybrid_lab_unknown_backup: false` 一致） |
 | 严禁抓取或托载目标 | 松散围框贴地推行；前推板无底托，前杆仅开合挡护、不夹紧 |
 | 严禁进入对方安全区 / 对手碰撞避让 | **当前仅局部生效**：`opponent_alert`（`VIS_FLAG_OPPONENT_NEAR` 或 `VIS_FLAG_OPPONENT_ZONE_NEAR`）会清空 `Proven_Rear_Clear_M` 统计、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车，并在倒车停稳阶段选择 `EMERGENCY_STOP`（`BACK_OUT_SEPARATE` / `DROP_BACKOUT_VERIFY` 主动倒车与**前向行驶状态**暂未开启对手触发中止/脱困，待 Phase 4 实车补齐） |
 | 每轮运行 **3 分钟**、堵转脱困 | 计时满 `180 s` 自动进入 `MISSION_MATCH_FINISHED` 停机；仅场中寻物/寻区/逼近阶段（`SEARCH_TARGET` / `APPROACH_TARGET` / `FIND_HOME` / `APPROACH_HOME`）的真实堵转（高扭矩低轮速 `>= 1200 ms`）进入 `ESCAPE_RECOVERY`（发车越减速带与推坡卸货已移出脱困触发）。**当前未启用连续脱困上限锁停**（`Start_Escape()` 仅统计 `Consecutive_Escapes`，未校验 `max_consecutive_escapes` 触发 `FAULT_STOP`；视觉打滑与 10 s 无进展锁停亦已关闭） |
@@ -130,7 +130,7 @@ FIND_HOME (保持闭杆，抬头平视 1310 us 原地搜索本方安全区)
 APPROACH_HOME (平视视觉伺服 + BMI088 跑道对正：按发车锁存的 Z1~Z4 垂直入坡航向在 y2=119..176 px 平滑叠加 <=±0.30 rad 切入偏置，近坡 y2>=176 px 归零纯视觉居中；home_bottom_y>=198 px 且 |err|<=10° 触发卸货)
    ▼
 DROP_OPEN_AND_PUSH
-   ├─ Sub 0: 停稳保持闭杆 (1513 us) + 低头近视 (1000 us) 连续 3 帧复核整框货型合法无浅蓝且框前 VIS_FLAG_DROP_PATH_CLEAR 无浅蓝块
+   ├─ Sub 0: 停稳保持闭杆 (1513 us) + 低头近视 (1000 us) 连续 3 帧复核整框货型合法无浅蓝且框前 VIS_FLAG_DROP_PATH_CLEAR 无浅蓝/冲突色块
    │    ├─ 框内含浅蓝/超量/空框/超时 ──► BACK_OUT_SEPARATE (开杆抬头退出分离)
    │    ├─ 框内合法但框前连续 3 帧受浅蓝阻挡 ──► ESCAPE_RECOVERY (闭杆带货抬头后退绕角 → FIND_HOME)
    └─ Sub 2: 保持闭杆 (1513 us) 同时抬头回平视 (1310 us)，直线冲坡推 0.40 m 越过 20 mm 紫坡（不触发堵转脱困，到位或顶停后进入卸货抬杆倒车）
