@@ -1,0 +1,1245 @@
+"""PyQt6 desktop control & vision-analysis console for MaixCAM-Pro (Intelligent Rescue Car).
+
+Usage:
+    python tools/maixcam_gui.py
+    python tools/maixcam_gui.py --host 192.168.137.2 --port 8765
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+from pathlib import Path
+import sys
+import threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.maixcam_client import (
+    DISCOVERY_UDP_PORT,
+    MaixClientError,
+    MaixDebugClient,
+    SshTunnelManager,
+    discover_maixcam_devices,
+    load_snapshot_bundle,
+    pixel_bearing_mrad,
+    save_snapshot_bundle,
+)
+
+from PyQt6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+_LABEL_COLORS = {
+    "green": QColor(46, 204, 113),
+    "black": QColor(236, 240, 241),
+    "orange": QColor(243, 156, 18),
+    "cyan": QColor(0, 229, 255),
+    "unknown": QColor(255, 71, 87),
+    "opponent": QColor(255, 99, 72),
+    "red_zone": QColor(231, 76, 60),
+    "blue_zone": QColor(52, 152, 219),
+    "purple_ramp": QColor(187, 107, 217),
+}
+
+_APP_STYLE = """
+QMainWindow, QWidget {
+    background-color: #161a22;
+    color: #e6edf3;
+    font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    font-size: 12px;
+}
+QGroupBox {
+    border: 1px solid #2c3444;
+    border-radius: 6px;
+    margin-top: 10px;
+    padding: 8px 6px 6px 6px;
+    font-weight: 600;
+    color: #9fb3c8;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+}
+QPushButton {
+    background-color: #263042;
+    border: 1px solid #394760;
+    border-radius: 5px;
+    padding: 5px 10px;
+    color: #edf2f7;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #324058;
+    border-color: #53698d;
+}
+QPushButton:pressed {
+    background-color: #1f2736;
+}
+QPushButton:disabled {
+    background-color: #1c212c;
+    color: #5e6b7e;
+    border-color: #252c38;
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTableWidget {
+    background-color: #10141b;
+    border: 1px solid #2d3748;
+    border-radius: 4px;
+    padding: 3px 6px;
+    color: #e6edf3;
+}
+QHeaderView::section {
+    background-color: #1f2633;
+    color: #9fb3c8;
+    border: none;
+    border-right: 1px solid #2d3748;
+    padding: 4px;
+    font-weight: 600;
+}
+QTabWidget::pane {
+    border: 1px solid #2c3444;
+    border-radius: 4px;
+}
+QTabBar::tab {
+    background-color: #1e2532;
+    color: #9fb3c8;
+    padding: 6px 12px;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    margin-right: 2px;
+}
+QTabBar::tab:selected {
+    background-color: #2b384e;
+    color: #ffffff;
+    font-weight: 600;
+}
+"""
+
+
+class VisionCanvasWidget(QWidget):
+    """Interactive image canvas drawing YOLO/LAB boxes, ROIs, zone divider, and cursor geometry."""
+
+    blob_selected = pyqtSignal(int)
+    cursor_moved = pyqtSignal(float, float, int)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(480, 336)
+        self.setMouseTracking(True)
+        self._image: Optional[QImage] = None
+        self._meta: Dict[str, Any] = {}
+        self._selected_blob_index: int = -1
+        self._show_boxes = True
+        self._show_rois = True
+        self._show_divider = True
+        self._show_guides = True
+        self._last_draw_rect = QRectF()
+
+    def set_layers(self, *, boxes: bool, rois: bool, divider: bool, guides: bool) -> None:
+        self._show_boxes = boxes
+        self._show_rois = rois
+        self._show_divider = divider
+        self._show_guides = guides
+        self.update()
+
+    def set_selected_blob(self, index: int) -> None:
+        self._selected_blob_index = index
+        self.update()
+
+    def set_snapshot(self, image_bytes: bytes, meta: Dict[str, Any]) -> None:
+        self._meta = meta or {}
+        if image_bytes:
+            img = QImage()
+            if img.loadFromData(image_bytes):
+                self._image = img
+            else:
+                self._image = None
+        else:
+            self._image = None
+        self._selected_blob_index = -1
+        self.update()
+
+    def _frame_dimensions(self) -> Tuple[int, int]:
+        cam = self._meta.get("camera") or {}
+        w = int(cam.get("width") or (self._image.width() if self._image is not None else 320))
+        h = int(cam.get("height") or (self._image.height() if self._image is not None else 224))
+        return max(1, w), max(1, h)
+
+    def _compute_target_rect(self, target_w: int, target_h: int) -> QRectF:
+        fw, fh = self._frame_dimensions()
+        scale = min(target_w / float(fw), target_h / float(fh))
+        dw = fw * scale
+        dh = fh * scale
+        ox = 0.5 * (target_w - dw)
+        oy = 0.5 * (target_h - dh)
+        return QRectF(ox, oy, dw, dh)
+
+    def _draw_scene(self, painter: QPainter, rect: QRectF) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        if self._image is not None:
+            painter.drawPixmap(rect, QPixmap.fromImage(self._image), QRectF(self._image.rect()))
+        else:
+            painter.fillRect(rect, QColor(18, 22, 30))
+            painter.setPen(QColor(120, 134, 156))
+            painter.drawText(
+                rect,
+                Qt.AlignmentFlag.AlignCenter,
+                "等待抓图...\n点击「单帧抓拍」或开启「自动连拍」",
+            )
+
+        if not self._meta:
+            return
+
+        fw, fh = self._frame_dimensions()
+        sx = rect.width() / float(fw)
+        sy = rect.height() / float(fh)
+        ox, oy = rect.left(), rect.top()
+        cam = self._meta.get("camera") or {}
+        tel = self._meta.get("telemetry") or {}
+
+        def map_x(px: float) -> float:
+            return ox + px * sx
+
+        def map_y(py: float) -> float:
+            return oy + py * sy
+
+        near_active = bool(tel.get("camera_near"))
+
+        # 1. Center vertical crosshair
+        if self._show_guides:
+            pen_guide = QPen(QColor(148, 163, 184, 140), 1, Qt.PenStyle.DashLine)
+            painter.setPen(pen_guide)
+            cx = map_x(0.5 * fw)
+            painter.drawLine(QPointF(cx, oy), QPointF(cx, rect.bottom()))
+
+        # 2. Near-view two-zone split (only in NEAR view): FRONT (above bar) + CORRAL (inside bar)
+        if self._show_rois and near_active:
+            roi_specs = (
+                ("FRONT", cam.get("near_drop_roi"), QColor(0, 229, 255, 220), Qt.PenStyle.DashLine),
+                ("CORRAL", cam.get("near_corral_roi"), QColor(46, 204, 113, 220), Qt.PenStyle.SolidLine),
+            )
+            for name, roi, col, style in roi_specs:
+                if not roi or len(roi) != 4:
+                    continue
+                painter.setPen(QPen(col, 1.8, style))
+                r = QRectF(map_x(roi[0]), map_y(roi[1]), roi[2] * sx, roi[3] * sy)
+                painter.drawRect(r)
+                painter.drawText(QPointF(r.left() + 4, max(oy + 13.0, r.top() + 13.0)), name)
+
+        # 3. Detection boxes + ground contact point + safe-zone divider
+        blobs = self._meta.get("blobs") or []
+        label_font = QFont("Consolas", 9, QFont.Weight.Bold)
+        painter.setFont(label_font)
+        for idx, b in enumerate(blobs):
+            lbl = str(b.get("label", "unknown"))
+            bx, by, bw, bh = float(b["x"]), float(b["y"]), float(b["w"]), float(b["h"])
+            r = QRectF(map_x(bx), map_y(by), max(2.0, bw * sx), max(2.0, bh * sy))
+            is_sel = idx == self._selected_blob_index
+            base_col = _LABEL_COLORS.get(lbl, QColor(241, 196, 15))
+
+            if self._show_boxes or is_sel:
+                pen_col = QColor(255, 234, 0) if is_sel else base_col
+                width = 3.0 if is_sel else (2.4 if lbl in ("cyan", "unknown") else 1.8)
+                painter.setPen(QPen(pen_col, width))
+                painter.drawRect(r)
+
+                score = b.get("score")
+                src = "Y" if b.get("from_yolo") else "L"
+                tag = f"#{idx} {lbl}({src})"
+                if score is not None:
+                    tag += f" {float(score):.2f}"
+                if near_active:
+                    if b.get("in_corral"):
+                        tag += " [CORRAL]"
+                    elif b.get("in_drop") and lbl in ("green", "black", "orange", "cyan"):
+                        tag += " [FRONT]"
+                elif lbl in ("green", "black", "orange", "cyan", "red_zone", "blue_zone", "purple_ramp"):
+                    tag += f" y2={int(b.get('y2', round(by + bh)))}"
+
+                tag_y = max(oy + 14.0, r.top() - 4.0)
+                text_w = max(48.0, float(painter.fontMetrics().horizontalAdvance(tag)) + 8.0)
+                bg_rect = QRectF(r.left(), tag_y - 12.0, text_w, 15.0)
+                painter.fillRect(bg_rect, QColor(12, 16, 24, 195))
+                painter.setPen(pen_col)
+                painter.drawText(QPointF(r.left() + 3.0, tag_y), tag)
+
+                # Ground-contact point (cx, y2) for blocks
+                if lbl in ("green", "black", "orange", "cyan"):
+                    gx = map_x(float(b.get("cx", bx + 0.5 * bw)))
+                    gy = map_y(float(b.get("y2", by + bh)))
+                    painter.setBrush(pen_col)
+                    painter.drawEllipse(QPointF(gx, gy), 3.0, 3.0)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+            if self._show_divider and (not near_active) and lbl in ("red_zone", "blue_zone"):
+                div_x = b.get("divider_x")
+                div_px = map_x(float(div_x) if div_x is not None else float(b.get("cx", bx + 0.5 * bw)))
+                div_col = QColor(255, 193, 7) if div_x is not None else QColor(255, 255, 255, 180)
+                painter.setPen(QPen(div_col, 2.0 if div_x is not None else 1.2, Qt.PenStyle.SolidLine))
+                painter.drawLine(QPointF(div_px, r.top()), QPointF(div_px, r.bottom()))
+                mat_left = bool(
+                    cam.get("material_half_on_left_red", True)
+                    if lbl == "red_zone"
+                    else cam.get("material_half_on_left_blue", True)
+                )
+                left_lbl, right_lbl = ("MAT", "CAS") if mat_left else ("CAS", "MAT")
+                mid_y = r.top() + 0.5 * r.height()
+                painter.setPen(QColor(255, 255, 255))
+                painter.drawText(QPointF(0.5 * (r.left() + div_px) - 12.0, mid_y), left_lbl)
+                painter.drawText(QPointF(0.5 * (div_px + r.right()) - 12.0, mid_y), right_lbl)
+
+    def paintEvent(self, event) -> None:
+        _ = event
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(11, 14, 20))
+        rect = self._compute_target_rect(self.width(), self.height())
+        self._last_draw_rect = rect
+        self._draw_scene(painter, rect)
+        painter.end()
+
+    def render_overlay_png_bytes(self, scale: int = 2) -> bytes:
+        fw, fh = self._frame_dimensions()
+        out_img = QImage(fw * scale, fh * scale, QImage.Format.Format_ARGB32)
+        out_img.fill(QColor(11, 14, 20))
+        painter = QPainter(out_img)
+        self._draw_scene(painter, QRectF(0, 0, out_img.width(), out_img.height()))
+        painter.end()
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        out_img.save(buf, "PNG")
+        return bytes(buf.data())
+
+    def _widget_to_camera_px(self, pos: QPointF) -> Optional[Tuple[float, float]]:
+        rect = self._last_draw_rect
+        if rect.width() <= 1.0 or rect.height() <= 1.0 or not rect.contains(pos):
+            return None
+        fw, fh = self._frame_dimensions()
+        px_x = (pos.x() - rect.left()) * fw / rect.width()
+        px_y = (pos.y() - rect.top()) * fh / rect.height()
+        return max(0.0, min(fw - 1.0, px_x)), max(0.0, min(fh - 1.0, px_y))
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        mapped = self._widget_to_camera_px(event.position())
+        if mapped is not None:
+            px_x, px_y = mapped
+            bearing_mrad = pixel_bearing_mrad(px_x, self._meta.get("camera"))
+            self.cursor_moved.emit(px_x, px_y, bearing_mrad)
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            mapped = self._widget_to_camera_px(event.position())
+            if mapped is not None:
+                px_x, px_y = mapped
+                blobs = self._meta.get("blobs") or []
+                hits: List[Tuple[int, int]] = []
+                for idx, b in enumerate(blobs):
+                    if b["x"] <= px_x <= b["x"] + b["w"] and b["y"] <= px_y <= b["y"] + b["h"]:
+                        hits.append((max(1, int(b["w"]) * int(b["h"])), idx))
+                if hits:
+                    hits.sort()
+                    best_idx = hits[0][1]
+                    self._selected_blob_index = best_idx
+                    self.blob_selected.emit(best_idx)
+                    self.update()
+                else:
+                    self._selected_blob_index = -1
+                    self.blob_selected.emit(-1)
+                    self.update()
+        super().mousePressEvent(event)
+
+
+class MaixCamGuiWindow(QMainWindow):
+    """Main PC graphical console for MaixCAM snapshot analysis and remote control."""
+
+    _async_result = pyqtSignal(str, bool, object)
+
+    def __init__(
+        self,
+        *,
+        initial_host: str = "",
+        initial_port: int = 8765,
+        save_dir: Optional[Path] = None,
+        auto_discover: bool = True,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle("MaixCAM-Pro 救援小车视觉与远程控制台")
+        self.resize(1360, 840)
+        self.setStyleSheet(_APP_STYLE)
+
+        self._tunnel = SshTunnelManager()
+        self._save_dir = save_dir or (REPO_ROOT / "build" / "maixcam_snaps")
+        self._latest_snapshot: Optional[Dict[str, Any]] = None
+        self._inflight: set[str] = set()
+        self._config_locked = False
+        self._run_mode_is_bench = False
+
+        self._live_timer = QTimer(self)
+        self._live_timer.timeout.connect(self._on_live_tick)
+        self._async_result.connect(self._handle_async_result)
+
+        self._build_ui(initial_host, initial_port)
+        self._on_conn_mode_changed()
+        if auto_discover and not initial_host.strip():
+            QTimer.singleShot(150, self.request_discover)
+
+    def _build_ui(self, initial_host: str, initial_port: int) -> None:
+        root = QWidget(self)
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(6)
+
+        # ---- 1. Top Connection Bar ----
+        conn_bar = QFrame()
+        conn_bar.setStyleSheet("QFrame { background-color: #1c222e; border: 1px solid #2c3444; border-radius: 6px; }")
+        conn_layout = QHBoxLayout(conn_bar)
+        conn_layout.setContentsMargins(8, 6, 8, 6)
+        conn_layout.setSpacing(6)
+
+        self.cmb_conn_mode = QComboBox()
+        self.cmb_conn_mode.addItems(["直连 (IP:调试端口)", "SSH 隧道 (经22转发)"])
+        self.cmb_conn_mode.currentIndexChanged.connect(self._on_conn_mode_changed)
+
+        self.cmb_host = QComboBox()
+        self.cmb_host.setEditable(True)
+        self.cmb_host.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.cmb_host.setFixedWidth(165)
+        self.edt_host = self.cmb_host.lineEdit()
+        self.edt_host.setPlaceholderText("输入或自动发现 MaixCAM IP")
+        if initial_host.strip():
+            self.cmb_host.addItem(initial_host.strip())
+            self.edt_host.setText(initial_host.strip())
+
+        self.btn_discover = QPushButton("自动发现")
+        self.btn_discover.setToolTip(f"向局域网广播 UDP {DISCOVERY_UDP_PORT} 自动搜索正在运行的 MaixCAM IP")
+        self.btn_discover.clicked.connect(self.request_discover)
+
+        self.spn_remote_port = QSpinBox()
+        self.spn_remote_port.setRange(1, 65535)
+        self.spn_remote_port.setValue(initial_port)
+        self.spn_remote_port.setFixedWidth(68)
+        self.spn_remote_port.setToolTip("MaixCAM 视觉程序内建的 HTTP 调试端口（默认 8765，不是 SSH 22 端口）")
+
+        self.spn_ssh_port = QSpinBox()
+        self.spn_ssh_port.setRange(1, 65535)
+        self.spn_ssh_port.setValue(22)
+        self.spn_ssh_port.setFixedWidth(56)
+        self.spn_ssh_port.setToolTip("MaixCAM Linux SSH 端口（默认 22，仅 SSH 隧道模式使用）")
+
+        self.edt_ssh_user = QLineEdit("root")
+        self.edt_ssh_user.setFixedWidth(56)
+
+        self.spn_local_port = QSpinBox()
+        self.spn_local_port.setRange(1, 65535)
+        self.spn_local_port.setValue(initial_port)
+        self.spn_local_port.setFixedWidth(68)
+        self.spn_local_port.setToolTip("电脑本机 127.0.0.1 的转发监听端口（默认 8765）")
+
+        self.btn_ping = QPushButton("测试连接")
+        self.btn_ping.clicked.connect(self.request_status)
+        self.btn_tunnel_bg = QPushButton("后台建隧道")
+        self.btn_tunnel_bg.clicked.connect(self._start_bg_tunnel)
+        self.btn_tunnel_term = QPushButton("终端开隧道(输密码)")
+        self.btn_tunnel_term.clicked.connect(self._start_term_tunnel)
+        self.btn_tunnel_stop = QPushButton("断开隧道")
+        self.btn_tunnel_stop.clicked.connect(self._stop_tunnel)
+
+        self.lbl_conn_status = QLabel("未连接")
+        self.lbl_conn_status.setStyleSheet("color: #f39c12; font-weight: 700; padding: 0 6px;")
+
+        conn_layout.addWidget(QLabel("模式:"))
+        conn_layout.addWidget(self.cmb_conn_mode)
+        conn_layout.addWidget(QLabel("IP:"))
+        conn_layout.addWidget(self.cmb_host)
+        conn_layout.addWidget(self.btn_discover)
+        conn_layout.addWidget(QLabel("调试端口:"))
+        conn_layout.addWidget(self.spn_remote_port)
+        self.lbl_ssh_port = QLabel("SSH端口:")
+        self.lbl_ssh_user = QLabel("用户:")
+        self.lbl_local_port = QLabel("本地端口:")
+        conn_layout.addWidget(self.lbl_ssh_port)
+        conn_layout.addWidget(self.spn_ssh_port)
+        conn_layout.addWidget(self.lbl_ssh_user)
+        conn_layout.addWidget(self.edt_ssh_user)
+        conn_layout.addWidget(self.lbl_local_port)
+        conn_layout.addWidget(self.spn_local_port)
+        conn_layout.addWidget(self.btn_tunnel_bg)
+        conn_layout.addWidget(self.btn_tunnel_term)
+        conn_layout.addWidget(self.btn_tunnel_stop)
+        conn_layout.addWidget(self.btn_ping)
+        conn_layout.addStretch(1)
+        conn_layout.addWidget(self.lbl_conn_status)
+        outer.addWidget(conn_bar)
+
+        # ---- 2. Live Telemetry Pill Strip ----
+        hud_bar = QFrame()
+        hud_bar.setStyleSheet("QFrame { background-color: #12161f; border: 1px solid #262e3d; border-radius: 5px; }")
+        hud_layout = QHBoxLayout(hud_bar)
+        hud_layout.setContentsMargins(10, 4, 10, 4)
+        hud_layout.setSpacing(14)
+
+        self.lbl_hud_team = QLabel("队色: --")
+        self.lbl_hud_state = QLabel("状态: --")
+        self.lbl_hud_lock = QLabel("SETUP")
+        self.lbl_hud_view = QLabel("视角: --")
+        self.lbl_hud_light = QLabel("补光: --")
+        self.lbl_hud_batt = QLabel("电池: --V")
+        self.lbl_hud_link = QLabel("链路: --")
+        self.lbl_hud_fault = QLabel("故障: 0x0")
+        for lbl in (
+            self.lbl_hud_team,
+            self.lbl_hud_state,
+            self.lbl_hud_lock,
+            self.lbl_hud_view,
+            self.lbl_hud_light,
+            self.lbl_hud_batt,
+            self.lbl_hud_link,
+            self.lbl_hud_fault,
+        ):
+            lbl.setStyleSheet("font-weight: 600; color: #cbd5e1;")
+            hud_layout.addWidget(lbl)
+        hud_layout.addStretch(1)
+        outer.addWidget(hud_bar)
+
+        # ---- 3. Main Horizontal Splitter (Left Vision+Data | Right Controls) ----
+        h_split = QSplitter(Qt.Orientation.Horizontal)
+        outer.addWidget(h_split, 1)
+
+        # Left vertical splitter: Canvas+Toolbar on top, Blobs/Telemetry/JSON tabs below
+        left_split = QSplitter(Qt.Orientation.Vertical)
+        h_split.addWidget(left_split)
+
+        canvas_wrap = QWidget()
+        canvas_v = QVBoxLayout(canvas_wrap)
+        canvas_v.setContentsMargins(0, 0, 0, 0)
+        canvas_v.setSpacing(5)
+
+        self.canvas = VisionCanvasWidget()
+        self.canvas.cursor_moved.connect(self._on_cursor_moved)
+        self.canvas.blob_selected.connect(self._on_canvas_blob_selected)
+        canvas_v.addWidget(self.canvas, 1)
+
+        # Canvas action toolbar
+        tb1 = QHBoxLayout()
+        tb1.setSpacing(6)
+        self.btn_grab = QPushButton("单帧抓拍")
+        self.btn_grab.setStyleSheet("background-color: #1f6feb; border-color: #388bfd;")
+        self.btn_grab.clicked.connect(self.request_snapshot)
+
+        self.btn_live = QPushButton("开启连拍")
+        self.btn_live.setCheckable(True)
+        self.btn_live.toggled.connect(self._on_live_toggled)
+
+        self.cmb_live_rate = QComboBox()
+        self.cmb_live_rate.addItems(["1 Hz (1.0s)", "2 Hz (0.5s)", "5 Hz (0.2s)", "0.5 Hz (2.0s)"])
+        self.cmb_live_rate.setCurrentIndex(1)
+        self.cmb_live_rate.currentIndexChanged.connect(self._update_live_interval)
+
+        self.btn_save = QPushButton("保存本帧")
+        self.btn_save.clicked.connect(self.save_current_snapshot)
+        self.chk_auto_save = QCheckBox("连拍自动保存")
+        self.btn_load = QPushButton("加载离线快照")
+        self.btn_load.clicked.connect(self._load_offline_snapshot)
+        self.btn_pick_dir = QPushButton("保存目录")
+        self.btn_pick_dir.clicked.connect(self._pick_save_dir)
+
+        tb1.addWidget(self.btn_grab)
+        tb1.addWidget(self.btn_live)
+        tb1.addWidget(self.cmb_live_rate)
+        tb1.addWidget(self.btn_save)
+        tb1.addWidget(self.chk_auto_save)
+        tb1.addWidget(self.btn_load)
+        tb1.addWidget(self.btn_pick_dir)
+        tb1.addStretch(1)
+        canvas_v.addLayout(tb1)
+
+        # Layer checkboxes + live cursor pixel/geometry readout
+        tb2 = QHBoxLayout()
+        tb2.setSpacing(10)
+        self.chk_boxes = QCheckBox("检测框")
+        self.chk_boxes.setChecked(True)
+        self.chk_rois = QCheckBox("近视 ROI")
+        self.chk_rois.setChecked(True)
+        self.chk_divider = QCheckBox("安全区中线")
+        self.chk_divider.setChecked(True)
+        self.chk_guides = QCheckBox("中心准星")
+        self.chk_guides.setChecked(True)
+        for chk in (self.chk_boxes, self.chk_rois, self.chk_divider, self.chk_guides):
+            chk.toggled.connect(self._sync_canvas_layers)
+            tb2.addWidget(chk)
+        tb2.addStretch(1)
+        self.lbl_cursor = QLabel("光标: px=(--, --) | 偏角: -- mrad")
+        self.lbl_cursor.setStyleSheet("color: #7dd3fc; font-family: Consolas, monospace;")
+        tb2.addWidget(self.lbl_cursor)
+        canvas_v.addLayout(tb2)
+
+        left_split.addWidget(canvas_wrap)
+
+        # Bottom Data Tabs
+        self.tabs = QTabWidget()
+        self.tbl_blobs = QTableWidget(0, 8)
+        self.tbl_blobs.setHorizontalHeaderLabels(
+            ["#", "类别", "来源", "置信度", "框 (x,y,w,h)", "底中 (cx,y2)", "偏角 mrad", "围框/中线"]
+        )
+        self.tbl_blobs.verticalHeader().setVisible(False)
+        self.tbl_blobs.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_blobs.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_blobs.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_blobs.horizontalHeader().setStretchLastSection(True)
+        self.tbl_blobs.itemSelectionChanged.connect(self._on_table_selection_changed)
+        self.tabs.addTab(self.tbl_blobs, "检测框 (0)")
+
+        self.txt_state = QPlainTextEdit()
+        self.txt_state.setReadOnly(True)
+        self.txt_state.setFont(QFont("Consolas", 10))
+        self.tabs.addTab(self.txt_state, "视觉与遥测详情")
+
+        json_tab = QWidget()
+        json_v = QVBoxLayout(json_tab)
+        json_v.setContentsMargins(4, 4, 4, 4)
+        btn_copy_json = QPushButton("复制当前帧完整 JSON（可直接发给分析脚本）")
+        btn_copy_json.clicked.connect(self._copy_json_to_clipboard)
+        self.txt_json = QPlainTextEdit()
+        self.txt_json.setReadOnly(True)
+        self.txt_json.setFont(QFont("Consolas", 9))
+        json_v.addWidget(btn_copy_json)
+        json_v.addWidget(self.txt_json, 1)
+        self.tabs.addTab(json_tab, "原始 JSON")
+
+        left_split.addWidget(self.tabs)
+        left_split.setSizes([500, 240])
+
+        # ---- Right Scrollable Control Panel ----
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_panel = QWidget()
+        right_v = QVBoxLayout(right_panel)
+        right_v.setContentsMargins(4, 0, 4, 4)
+        right_v.setSpacing(8)
+        scroll.setWidget(right_panel)
+        h_split.addWidget(scroll)
+        h_split.setSizes([880, 450])
+
+        # Group 1: Pre-match setup controls
+        self.grp_prematch = QGroupBox("赛前配置（发车 LOCKED 后自动只读）")
+        g1 = QGridLayout(self.grp_prematch)
+        g1.setSpacing(6)
+        self.btn_red = QPushButton("红方 RED")
+        self.btn_red.setStyleSheet("background-color: #9e2a2b; border-color: #e05a5b;")
+        self.btn_red.clicked.connect(lambda: self.send_control({"action": "set_team", "team": "red"}))
+        self.btn_blue = QPushButton("蓝方 BLUE")
+        self.btn_blue.setStyleSheet("background-color: #1d4ed8; border-color: #60a5fa;")
+        self.btn_blue.clicked.connect(lambda: self.send_control({"action": "set_team", "team": "blue"}))
+        g1.addWidget(self.btn_red, 0, 0, 1, 2)
+        g1.addWidget(self.btn_blue, 0, 2, 1, 2)
+
+        self.zone_buttons: List[QPushButton] = []
+        for idx, z in enumerate((1, 2, 3, 4)):
+            btn_z = QPushButton(f"Z{z}")
+            btn_z.clicked.connect(lambda _chk=False, zone=z: self.send_control({"action": "set_zone", "zone": zone}))
+            g1.addWidget(btn_z, 1, idx)
+            self.zone_buttons.append(btn_z)
+
+        self.btn_mode_match = QPushButton("比赛 MATCH")
+        self.btn_mode_match.clicked.connect(lambda: self.send_control({"action": "set_mode", "mode": "match"}))
+        self.btn_mode_bench = QPushButton("台架 BENCH 1M")
+        self.btn_mode_bench.clicked.connect(lambda: self.send_control({"action": "set_mode", "mode": "bench"}))
+        g1.addWidget(self.btn_mode_match, 2, 0, 1, 2)
+        g1.addWidget(self.btn_mode_bench, 2, 2, 1, 2)
+
+        for idx, cnt in enumerate((1, 2, 3)):
+            btn_l = QPushButton(f"LOAD:{cnt}")
+            btn_l.clicked.connect(lambda _chk=False, c=cnt: self.send_control({"action": "set_max_mat", "count": c}))
+            g1.addWidget(btn_l, 3, idx)
+        self.btn_vis_hyb = QPushButton("HYB")
+        self.btn_vis_hyb.clicked.connect(lambda: self.send_control({"action": "set_vision_mode", "backend": "hybrid"}))
+        self.btn_vis_yolo = QPushButton("YOLO")
+        self.btn_vis_yolo.clicked.connect(lambda: self.send_control({"action": "set_vision_mode", "backend": "yolo"}))
+        self.btn_vis_lab = QPushButton("LAB")
+        self.btn_vis_lab.clicked.connect(lambda: self.send_control({"action": "set_vision_mode", "backend": "lab"}))
+        g1.addWidget(self.btn_vis_hyb, 4, 0)
+        g1.addWidget(self.btn_vis_yolo, 4, 1)
+        g1.addWidget(self.btn_vis_lab, 4, 2, 1, 2)
+        right_v.addWidget(self.grp_prematch)
+
+        # Group 2: Bench actuator controls
+        self.grp_bench = QGroupBox("台架执行器（切至 BENCH 1M 后生效）")
+        g2 = QGridLayout(self.grp_bench)
+        g2.setSpacing(6)
+        self.btn_gate_open = QPushButton("前杆抬起 (OPEN)")
+        self.btn_gate_open.clicked.connect(lambda: self.send_control({"action": "bench_gate", "state": "open"}))
+        self.btn_gate_close = QPushButton("前杆放平 (CLOSED)")
+        self.btn_gate_close.clicked.connect(lambda: self.send_control({"action": "bench_gate", "state": "closed"}))
+        self.btn_pitch_far = QPushButton("相机平视 (FAR)")
+        self.btn_pitch_far.clicked.connect(lambda: self.send_control({"action": "bench_pitch", "state": "far"}))
+        self.btn_pitch_near = QPushButton("相机低头 (NEAR)")
+        self.btn_pitch_near.clicked.connect(lambda: self.send_control({"action": "bench_pitch", "state": "near"}))
+        g2.addWidget(self.btn_gate_open, 0, 0)
+        g2.addWidget(self.btn_gate_close, 0, 1)
+        g2.addWidget(self.btn_pitch_far, 1, 0)
+        g2.addWidget(self.btn_pitch_near, 1, 1)
+        right_v.addWidget(self.grp_bench)
+
+        # Group 3: MaixCAM-Pro Fill Light controls
+        self.grp_light = QGroupBox("MaixCAM-Pro 板载补光灯 (B3 / GPIOB3)")
+        g3 = QHBoxLayout(self.grp_light)
+        self.btn_light_auto = QPushButton("低头自动 (AUTO)")
+        self.btn_light_auto.clicked.connect(lambda: self.send_control({"action": "set_light", "mode": "auto"}))
+        self.btn_light_on = QPushButton("常亮 (ON)")
+        self.btn_light_on.clicked.connect(lambda: self.send_control({"action": "set_light", "mode": "on"}))
+        self.btn_light_off = QPushButton("关闭 (OFF)")
+        self.btn_light_off.clicked.connect(lambda: self.send_control({"action": "set_light", "mode": "off"}))
+        g3.addWidget(self.btn_light_auto)
+        g3.addWidget(self.btn_light_on)
+        g3.addWidget(self.btn_light_off)
+        right_v.addWidget(self.grp_light)
+
+        # Group 4: Live config tuning
+        self.grp_cfg = QGroupBox("关键视觉参数在线微调")
+        cfg_v = QVBoxLayout(self.grp_cfg)
+        form = QFormLayout()
+        form.setSpacing(5)
+
+        self.spn_yolo_conf = QDoubleSpinBox()
+        self.spn_yolo_conf.setRange(0.05, 0.99)
+        self.spn_yolo_conf.setSingleStep(0.05)
+        self.spn_yolo_conf.setValue(0.45)
+        self.spn_hazard_conf = QDoubleSpinBox()
+        self.spn_hazard_conf.setRange(0.05, 0.99)
+        self.spn_hazard_conf.setSingleStep(0.05)
+        self.spn_hazard_conf.setValue(0.25)
+        self.edt_drop_roi = QLineEdit("24,0,256,66")
+        self.edt_corral_roi = QLineEdit("30,108,236,116")
+        self.chk_cfg_light_near = QCheckBox("低头自动开补光灯 (fill_light_on_near)")
+        self.chk_cfg_light_near.setChecked(True)
+        self.chk_cfg_motion = QCheckBox("启用光流打滑估算 (耗 CPU，默认关)")
+        self.chk_cfg_motion.setChecked(False)
+
+        form.addRow("YOLO 置信度阈值:", self.spn_yolo_conf)
+        form.addRow("浅蓝危险块阈值:", self.spn_hazard_conf)
+        form.addRow("杆前 ROI (x,y,w,h):", self.edt_drop_roi)
+        form.addRow("围框 ROI (x,y,w,h):", self.edt_corral_roi)
+        cfg_v.addLayout(form)
+        cfg_v.addWidget(self.chk_cfg_light_near)
+        cfg_v.addWidget(self.chk_cfg_motion)
+
+        cfg_btns = QHBoxLayout()
+        self.btn_cfg_pull = QPushButton("拉取配置")
+        self.btn_cfg_pull.clicked.connect(self.request_config)
+        self.btn_cfg_apply = QPushButton("应用(内存)")
+        self.btn_cfg_apply.clicked.connect(lambda: self._push_config(save=False))
+        self.btn_cfg_save = QPushButton("应用并写盘")
+        self.btn_cfg_save.clicked.connect(lambda: self._push_config(save=True))
+        cfg_btns.addWidget(self.btn_cfg_pull)
+        cfg_btns.addWidget(self.btn_cfg_apply)
+        cfg_btns.addWidget(self.btn_cfg_save)
+        cfg_v.addLayout(cfg_btns)
+        right_v.addWidget(self.grp_cfg)
+
+        # Group 5: Console log
+        grp_log = QGroupBox("运行与操作日志")
+        log_v = QVBoxLayout(grp_log)
+        self.txt_log = QPlainTextEdit()
+        self.txt_log.setReadOnly(True)
+        self.txt_log.setMaximumBlockCount(300)
+        self.txt_log.setFont(QFont("Consolas", 9))
+        self.txt_log.setMinimumHeight(130)
+        log_v.addWidget(self.txt_log)
+        right_v.addWidget(grp_log, 1)
+
+        self._log(f"默认抓拍保存目录: {self._save_dir}")
+
+    # ---- Connection & SSH helpers ----
+
+    def _is_ssh_mode(self) -> bool:
+        return self.cmb_conn_mode.currentIndex() == 1
+
+    def _base_url(self) -> Optional[str]:
+        if self._is_ssh_mode():
+            return f"http://127.0.0.1:{self.spn_local_port.value()}"
+        raw = self.edt_host.text().strip()
+        if not raw:
+            self._log("请先在 IP 框输入 MaixCAM IP，或点击「自动发现」。")
+            return None
+        if raw.startswith(("http://", "https://")):
+            return raw.rstrip("/")
+        if ":" in raw and raw.count(":") == 1:
+            h, p = raw.split(":", 1)
+            if p.isdigit():
+                return f"http://{h}:{p}"
+        return f"http://{raw}:{self.spn_remote_port.value()}"
+
+    def _on_conn_mode_changed(self) -> None:
+        ssh_mode = self._is_ssh_mode()
+        for w in (
+            self.lbl_ssh_port,
+            self.spn_ssh_port,
+            self.lbl_ssh_user,
+            self.edt_ssh_user,
+            self.lbl_local_port,
+            self.spn_local_port,
+            self.btn_tunnel_bg,
+            self.btn_tunnel_term,
+            self.btn_tunnel_stop,
+        ):
+            w.setVisible(ssh_mode)
+
+    def _start_bg_tunnel(self) -> None:
+        host = self.edt_host.text().strip()
+        user = self.edt_ssh_user.text().strip() or "root"
+        lp = self.spn_local_port.value()
+        rp = self.spn_remote_port.value()
+        sp = self.spn_ssh_port.value()
+        self._log(f"正在后台建立 SSH 隧道: {user}@{host}:{sp} (127.0.0.1:{lp} -> :{rp}) ...")
+        self._run_async(
+            "tunnel",
+            lambda: self._tunnel.start_background(
+                host, user=user, local_port=lp, remote_port=rp, ssh_port=sp
+            ),
+        )
+
+    def _start_term_tunnel(self) -> None:
+        ok, msg = self._tunnel.open_terminal_tunnel(
+            self.edt_host.text().strip(),
+            user=self.edt_ssh_user.text().strip() or "root",
+            local_port=self.spn_local_port.value(),
+            remote_port=self.spn_remote_port.value(),
+            ssh_port=self.spn_ssh_port.value(),
+        )
+        self._log(msg)
+        if not ok:
+            QMessageBox.warning(self, "SSH 隧道", msg)
+
+    def request_discover(self) -> None:
+        self._log("正在局域网自动搜索 MaixCAM（UDP 8766）...")
+        self._run_async("discover", lambda: discover_maixcam_devices(timeout_s=1.2))
+
+    def _stop_tunnel(self) -> None:
+        self._tunnel.stop()
+        self._log("已关闭本程序托管的 SSH 隧道。")
+
+    # ---- Async HTTP workers ----
+
+    def _run_async(self, tag: str, fn: Callable[[], Any]) -> None:
+        if tag in self._inflight:
+            return
+        self._inflight.add(tag)
+
+        def _worker() -> None:
+            try:
+                res = fn()
+                self._async_result.emit(tag, True, res)
+            except Exception as exc:
+                self._async_result.emit(tag, False, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def request_status(self) -> None:
+        url = self._base_url()
+        if url is None:
+            return
+        self._run_async("status", lambda: MaixDebugClient(url, timeout_s=2.5).get_status())
+
+    def request_snapshot(self) -> None:
+        url = self._base_url()
+        if url is None:
+            return
+        self._run_async("snapshot", lambda: MaixDebugClient(url, timeout_s=3.5).get_snapshot(quality=84))
+
+    def request_config(self) -> None:
+        url = self._base_url()
+        if url is None:
+            return
+        self._run_async("config_get", lambda: MaixDebugClient(url, timeout_s=2.5).get_config())
+
+    def send_control(self, payload: Dict[str, Any]) -> None:
+        url = self._base_url()
+        if url is None:
+            return
+        self._run_async(
+            f"ctrl:{payload.get('action', '')}",
+            lambda: MaixDebugClient(url, timeout_s=2.5).send_control(payload),
+        )
+
+    def _parse_roi_text(self, text: str, name: str) -> List[int]:
+        parts = [p.strip() for p in text.replace("，", ",").split(",") if p.strip()]
+        if len(parts) != 4:
+            raise ValueError(f"{name} 必须是 4 个整数 x,y,w,h")
+        return [int(p) for p in parts]
+
+    def _push_config(self, *, save: bool) -> None:
+        try:
+            updates = {
+                "yolo_conf_th": round(float(self.spn_yolo_conf.value()), 3),
+                "yolo_hazard_conf_th": round(float(self.spn_hazard_conf.value()), 3),
+                "near_drop_roi": self._parse_roi_text(self.edt_drop_roi.text(), "杆前 ROI"),
+                "near_corral_roi": self._parse_roi_text(self.edt_corral_roi.text(), "围框 ROI"),
+                "fill_light_on_near": bool(self.chk_cfg_light_near.isChecked()),
+                "enable_motion_stall_estimator": bool(self.chk_cfg_motion.isChecked()),
+            }
+        except ValueError as exc:
+            QMessageBox.warning(self, "参数格式错误", str(exc))
+            return
+        url = self._base_url()
+        if url is None:
+            return
+        self._run_async(
+            "config_set",
+            lambda: MaixDebugClient(url, timeout_s=3.0).update_config(updates, save=save),
+        )
+
+    def _handle_async_result(self, tag: str, ok: bool, payload: Any) -> None:
+        self._inflight.discard(tag)
+        if tag == "discover":
+            if not ok:
+                self._log(f"自动发现出错: {payload}")
+                return
+            devices = list(payload or [])
+            if not devices:
+                self._log("未搜索到 MaixCAM（请确认同局域网/热点且 MaixCAM 程序已运行，或看触屏左下角 IP 手动输入）。")
+                return
+            current_txt = self.edt_host.text().strip()
+            existing = {self.cmb_host.itemText(i) for i in range(self.cmb_host.count())}
+            for dev in devices:
+                ip = str(dev["ip"])
+                if ip not in existing:
+                    self.cmb_host.addItem(ip)
+                    existing.add(ip)
+                self._log(f"发现设备: {ip}:{dev['port']} ({dev.get('hostname', 'maixcam')})")
+            if not current_txt:
+                self.edt_host.setText(str(devices[0]["ip"]))
+                self.spn_remote_port.setValue(int(devices[0]["port"]))
+                if not self._is_ssh_mode():
+                    self.request_status()
+            return
+
+        if tag == "tunnel":
+            if ok:
+                t_ok, msg = payload
+                self._log(msg)
+                if t_ok:
+                    self.request_status()
+            else:
+                self._log(f"隧道异常: {payload}")
+            return
+
+        if not ok:
+            self.lbl_conn_status.setText("连接异常")
+            self.lbl_conn_status.setStyleSheet("color: #ef4444; font-weight: 700; padding: 0 6px;")
+            self._log(f"[{tag}] 失败: {payload}")
+            return
+
+        self.lbl_conn_status.setText(f"已连接 ({self._base_url()})")
+        self.lbl_conn_status.setStyleSheet("color: #22c55e; font-weight: 700; padding: 0 6px;")
+
+        if tag == "status":
+            meta = payload.get("meta")
+            if meta:
+                self._apply_meta_to_ui(meta)
+                self._log("状态同步成功。")
+            else:
+                self._log("服务在线，等待首帧视觉输出...")
+            return
+
+        if tag == "snapshot":
+            self.apply_snapshot(payload, auto_save=self.chk_auto_save.isChecked())
+            return
+
+        if tag == "config_get":
+            cfg = payload.get("config") or {}
+            self._populate_config_form(cfg)
+            self._log("已拉取设备 config.json 配置。")
+            return
+
+        if tag == "config_set":
+            saved = payload.get("saved", False)
+            self._log(f"配置已应用{'并写入 config.json' if saved else '（仅内存生效）'}。")
+            self.request_snapshot()
+            return
+
+        if tag.startswith("ctrl:"):
+            self._log(f"指令成功 ({tag[5:]}): {json.dumps(payload, ensure_ascii=False)}")
+            self.request_status()
+
+    # ---- Snapshot rendering, selection & persistence ----
+
+    def apply_snapshot(self, snapshot: Dict[str, Any], *, auto_save: bool = False) -> None:
+        self._latest_snapshot = snapshot
+        meta = snapshot.get("meta") or {}
+        image_bytes = snapshot.get("image_bytes") or b""
+        self.canvas.set_snapshot(image_bytes, meta)
+        self._apply_meta_to_ui(meta)
+        if auto_save:
+            self.save_current_snapshot(silent=True)
+
+    def _apply_meta_to_ui(self, meta: Dict[str, Any]) -> None:
+        tel = meta.get("telemetry") or {}
+        vis = meta.get("vision_state") or {}
+        ui = meta.get("ui") or {}
+        light = meta.get("light") or {}
+        link = meta.get("link") or {}
+        blobs = meta.get("blobs") or []
+
+        team_name = tel.get("team_name") if tel.get("team") else ui.get("team_name", "UNSET")
+        zone = tel.get("start_zone") or ui.get("start_zone", 0)
+        locked = bool(tel.get("config_locked"))
+        self._config_locked = locked
+        self._run_mode_is_bench = (ui.get("run_mode_name") == "BENCH") or (tel.get("run_mode_name") == "BENCH")
+
+        self.lbl_hud_team.setText(f"队色: {team_name} Z{zone}")
+        self.lbl_hud_state.setText(f"状态: {tel.get('mission_state_name', '--')}")
+        self.lbl_hud_lock.setText("LOCKED" if locked else "SETUP")
+        self.lbl_hud_lock.setStyleSheet(
+            "font-weight: 700; color: #f87171;" if locked else "font-weight: 700; color: #4ade80;"
+        )
+        self.lbl_hud_view.setText(
+            f"视角: {vis.get('camera_view_name', '--')} ({'NEAR' if tel.get('camera_near') else 'FAR'})"
+        )
+        light_str = f"{'ON' if light.get('is_on') else 'OFF'}[{str(light.get('mode', 'auto')).upper()}]"
+        self.lbl_hud_light.setText(f"补光: {light_str}")
+        self.lbl_hud_light.setStyleSheet(
+            "font-weight: 700; color: #facc15;" if light.get("is_on") else "font-weight: 600; color: #94a3b8;"
+        )
+        self.lbl_hud_batt.setText(f"电池: {tel.get('battery_v', 0.0):.2f}V")
+        self.lbl_hud_link.setText(
+            f"链路: {link.get('tag', '--')} | {meta.get('backend', '--')} {meta.get('fps', 0.0):.1f}fps"
+        )
+        faults = tel.get("fault_flags", 0)
+        self.lbl_hud_fault.setText(f"故障: 0x{faults:x}")
+        self.lbl_hud_fault.setStyleSheet(
+            "font-weight: 700; color: #ef4444;" if faults else "font-weight: 600; color: #4ade80;"
+        )
+
+        # Lock/enable control panels cleanly
+        self.grp_prematch.setEnabled(not locked)
+        self.grp_light.setEnabled(not locked)
+        self.grp_cfg.setEnabled(not locked)
+        self.grp_bench.setEnabled((not locked) and self._run_mode_is_bench)
+
+        # Populate blobs table
+        self.tabs.setTabText(0, f"检测框 ({len(blobs)})")
+        self.tbl_blobs.blockSignals(True)
+        self.tbl_blobs.setRowCount(len(blobs))
+        for row, b in enumerate(blobs):
+            score = b.get("score")
+            score_txt = f"{float(score):.2f}" if score is not None else "-"
+            extra_parts: List[str] = []
+            if b.get("in_drop"):
+                extra_parts.append("FRONT")
+            if b.get("in_corral"):
+                extra_parts.append("CORRAL")
+            if b.get("divider_x") is not None:
+                extra_parts.append(f"div={b['divider_x']:.1f}")
+            bear_val = b.get("bearing_mrad")
+            vals = (
+                str(b.get("index", row)),
+                str(b.get("label", "")),
+                "YOLO" if b.get("from_yolo") else "LAB",
+                score_txt,
+                f"{b['x']},{b['y']},{b['w']}x{b['h']}",
+                f"{b.get('cx', 0):.1f},{b.get('y2', 0)}",
+                str(bear_val) if bear_val is not None else "-",
+                " ".join(extra_parts) or "-",
+            )
+            for col, text in enumerate(vals):
+                item = QTableWidgetItem(text)
+                if col == 1:
+                    col_q = _LABEL_COLORS.get(str(b.get("label", "")))
+                    if col_q is not None:
+                        item.setForeground(col_q)
+                self.tbl_blobs.setItem(row, col, item)
+        self.tbl_blobs.blockSignals(False)
+
+        # Structured VisionState + Telemetry summary
+        lines = [
+            f"=== VisionState (seq={vis.get('frame_seq')}, view={vis.get('camera_view_name')}, conf={vis.get('confidence')}) ===",
+            f"  Target : {vis.get('target_type_name')} | err_x={vis.get('target_err_x_mrad')} mrad | y2={vis.get('target_bottom_y', '-')}",
+            f"  Home   : err_x={vis.get('home_err_x_mrad')} mrad | y2={vis.get('home_bottom_y', '-')}",
+            f"  Corral : G={vis.get('corral_green_cnt')} B={vis.get('corral_black_cnt')} O={vis.get('corral_orange_cnt')} C={vis.get('corral_cyan_cnt')} U={vis.get('corral_unknown_cnt')}",
+            f"  Front  : cyan={vis.get('front_cyan_cnt', 0)} ({'CLEAR' if vis.get('front_path_cyan_clear', True) else 'HAZARD!'})",
+            f"  VIS Flags (0x{vis.get('flags', 0):04x}, gen={vis.get('settle_gen', 0)}): {', '.join(vis.get('flag_names') or ['NONE'])}",
+            "",
+            f"=== Telemetry (state={tel.get('mission_state_name')}, mode={tel.get('run_mode_name')}, match={tel.get('match_elapsed_ms', 0)/1000.0:.1f}s) ===",
+            f"  Chassis: vx={tel.get('vx_mm_s')} mm/s | omega={tel.get('omega_mrad_s')} mrad/s | yaw={tel.get('yaw_deg')} deg",
+            f"  Score  : G={tel.get('delivered_green')} B={tel.get('delivered_black')} O={tel.get('delivered_orange')} | max_mat={tel.get('max_materials_per_trip')}",
+            f"  Battery: {tel.get('battery_v')} V ({tel.get('battery_mv')} mV)",
+            f"  TEL Flags (0x{tel.get('status_flags', 0):04x}, gen={tel.get('settle_gen', 0)}): {', '.join(tel.get('status_flag_names') or ['NONE'])}",
+            f"  Faults    (0x{tel.get('fault_flags', 0):04x}): {', '.join(tel.get('fault_flag_names') or ['NONE'])}",
+            "",
+            f"=== Fill Light & UI ===",
+            f"  Light  : mode={light.get('mode')} is_on={light.get('is_on')} available={light.get('available')} pin={light.get('pin')}/{light.get('gpio')}",
+            f"  UI     : team={ui.get('team_name')} Z{ui.get('start_zone')} mode={ui.get('run_mode_name')} vis={ui.get('vision_mode')}",
+        ]
+        self.txt_state.setPlainText("\n".join(lines))
+        self.txt_json.setPlainText(json.dumps(meta, indent=2, ensure_ascii=False))
+
+    def _populate_config_form(self, cfg: Dict[str, Any]) -> None:
+        if "yolo_conf_th" in cfg:
+            self.spn_yolo_conf.setValue(float(cfg["yolo_conf_th"]))
+        if "yolo_hazard_conf_th" in cfg:
+            self.spn_hazard_conf.setValue(float(cfg["yolo_hazard_conf_th"]))
+        if isinstance(cfg.get("near_drop_roi"), list) and len(cfg["near_drop_roi"]) == 4:
+            self.edt_drop_roi.setText(",".join(str(int(v)) for v in cfg["near_drop_roi"]))
+        if isinstance(cfg.get("near_corral_roi"), list) and len(cfg["near_corral_roi"]) == 4:
+            self.edt_corral_roi.setText(",".join(str(int(v)) for v in cfg["near_corral_roi"]))
+        if "fill_light_on_near" in cfg:
+            self.chk_cfg_light_near.setChecked(bool(cfg["fill_light_on_near"]))
+        if "enable_motion_stall_estimator" in cfg:
+            self.chk_cfg_motion.setChecked(bool(cfg["enable_motion_stall_estimator"]))
+
+    def _sync_canvas_layers(self) -> None:
+        self.canvas.set_layers(
+            boxes=self.chk_boxes.isChecked(),
+            rois=self.chk_rois.isChecked(),
+            divider=self.chk_divider.isChecked(),
+            guides=self.chk_guides.isChecked(),
+        )
+
+    def _on_cursor_moved(self, px_x: float, px_y: float, bearing_mrad: int) -> None:
+        meta = (self._latest_snapshot or {}).get("meta") or {}
+        tel = meta.get("telemetry") or {}
+        if tel.get("camera_near"):
+            cam = meta.get("camera") or {}
+            zone_tag = "OUT"
+            drop = cam.get("near_drop_roi")
+            corral = cam.get("near_corral_roi")
+            if corral and len(corral) == 4 and corral[0] <= px_x <= corral[0] + corral[2] and corral[1] <= px_y <= corral[1] + corral[3]:
+                zone_tag = "CORRAL(围框内)"
+            elif drop and len(drop) == 4 and drop[0] <= px_x <= drop[0] + drop[2] and drop[1] <= px_y <= drop[1] + drop[3]:
+                zone_tag = "FRONT(杆前区)"
+            self.lbl_cursor.setText(f"光标: px=({px_x:5.1f}, {px_y:5.1f}) | 区域: {zone_tag}")
+        else:
+            self.lbl_cursor.setText(
+                f"光标: px=({px_x:5.1f}, {px_y:5.1f}) | 偏角: {bearing_mrad:+4d} mrad"
+            )
+
+    def _on_canvas_blob_selected(self, index: int) -> None:
+        self.tbl_blobs.blockSignals(True)
+        if 0 <= index < self.tbl_blobs.rowCount():
+            self.tbl_blobs.selectRow(index)
+        else:
+            self.tbl_blobs.clearSelection()
+        self.tbl_blobs.blockSignals(False)
+
+    def _on_table_selection_changed(self) -> None:
+        rows = self.tbl_blobs.selectionModel().selectedRows()
+        self.canvas.set_selected_blob(rows[0].row() if rows else -1)
+
+    def _live_interval_ms(self) -> int:
+        return (1000, 500, 200, 2000)[self.cmb_live_rate.currentIndex()]
+
+    def _update_live_interval(self) -> None:
+        if self._live_timer.isActive():
+            self._live_timer.setInterval(self._live_interval_ms())
+
+    def _on_live_toggled(self, active: bool) -> None:
+        if active:
+            self.btn_live.setText("停止连拍")
+            self._live_timer.start(self._live_interval_ms())
+            self.request_snapshot()
+        else:
+            self.btn_live.setText("开启连拍")
+            self._live_timer.stop()
+
+    def _on_live_tick(self) -> None:
+        self.request_snapshot()
+
+    def save_current_snapshot(self, *, silent: bool = False) -> Optional[Path]:
+        if self._latest_snapshot is None:
+            if not silent:
+                QMessageBox.information(self, "保存本帧", "当前没有可保存的抓拍帧，请先抓拍。")
+            return None
+        overlay_png = self.canvas.render_overlay_png_bytes(scale=2)
+        saved_dir = save_snapshot_bundle(self._save_dir, self._latest_snapshot, overlay_png_bytes=overlay_png)
+        self._log(f"已保存抓拍包: {saved_dir}")
+        return saved_dir
+
+    def _pick_save_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择抓拍保存目录", str(self._save_dir))
+        if chosen:
+            self._save_dir = Path(chosen)
+            self._log(f"保存目录已切换为: {self._save_dir}")
+
+    def _load_offline_snapshot(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "打开已保存的快照 meta.json",
+            str(self._save_dir),
+            "Snapshot Meta (meta.json);;JSON (*.json)",
+        )
+        if not path:
+            return
+        try:
+            bundle = load_snapshot_bundle(Path(path))
+            self.apply_snapshot(bundle, auto_save=False)
+            self._log(f"已加载离线快照: {path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "加载失败", str(exc))
+
+    def _copy_json_to_clipboard(self) -> None:
+        QApplication.clipboard().setText(self.txt_json.toPlainText())
+        self._log("已复制当前帧 meta.json 到剪贴板。")
+
+    def _log(self, text: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.txt_log.appendPlainText(f"[{ts}] {text}")
+
+    def closeEvent(self, event) -> None:
+        self._live_timer.stop()
+        self._tunnel.stop()
+        super().closeEvent(event)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="MaixCAM-Pro 图形化抓图与远程调试控制台")
+    parser.add_argument("--host", default="", help="可选：预设 MaixCAM IP（留空则自动发现或界面手动输入）")
+    parser.add_argument("--port", type=int, default=8765, help="MaixCAM HTTP 调试端口 (默认 8765，非 SSH 22 端口)")
+    parser.add_argument("--save-dir", type=Path, default=None, help="抓拍保存根目录")
+    args = parser.parse_args(argv)
+
+    app = QApplication(sys.argv)
+    win = MaixCamGuiWindow(
+        initial_host=args.host,
+        initial_port=args.port,
+        save_dir=args.save_dir,
+    )
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

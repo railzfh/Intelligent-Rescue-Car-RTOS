@@ -23,6 +23,16 @@ class RescueVisionConfig:
     uart_tx_pin: str = "A19"
     uart_rx_pin: str = "A18"
 
+    # MaixCAM-Pro onboard fill light (active-high GPIO on B3/GPIOB3), auto-enabled in NEAR (low-pitch) state.
+    fill_light_on_near: bool = True
+    fill_light_pin: str = "B3"
+    fill_light_gpio: str = "GPIOB3"
+
+    # Lightweight HTTP debug/control server (for PC GUI direct LAN/USB-RNDIS or SSH tunnel access).
+    debug_server_enabled: bool = True
+    debug_server_host: str = "0.0.0.0"
+    debug_server_port: int = 8765
+
     # On-site adjustable LAB thresholds: (L_min, L_max, A_min, A_max, B_min, B_max).
     # Defaults are starting points for 3D-printed PLA blocks under indoor lighting;
     # always verify on the competition arena during the 3-minute debugging window.
@@ -71,6 +81,8 @@ class RescueVisionConfig:
     near_ramp_band_y: List[int] = field(default_factory=lambda: [95, 145])
 
     # Spatial motion estimator thresholds (16x12 zero-mean grid, exposure-invariant).
+    # Disabled by default because DM-MC02 currently uses motor torque stall instead of visual slip.
+    enable_motion_stall_estimator: bool = False
     motion_grid_w: int = 16
     motion_grid_h: int = 12
     motion_min_texture_std: float = 6.0
@@ -151,6 +163,13 @@ class RescueVisionConfig:
             raise ValueError("far_lane_min_pixels must fit inside far_lane_roi")
         if self.serial_mode not in ("auto", "usb", "uart"):
             raise ValueError(f"unsupported serial_mode: {self.serial_mode!r}")
+        if self.fill_light_on_near and (not str(self.fill_light_pin).strip() or not str(self.fill_light_gpio).strip()):
+            raise ValueError("fill_light_pin and fill_light_gpio must be non-empty when fill_light_on_near is enabled")
+        if self.debug_server_enabled:
+            if not str(self.debug_server_host).strip():
+                raise ValueError("debug_server_host must be non-empty when debug_server_enabled is true")
+            if not (1 <= int(self.debug_server_port) <= 65535):
+                raise ValueError(f"debug_server_port must be in [1, 65535], got {self.debug_server_port}")
         if self.vision_backend not in ("hybrid", "yolo", "lab"):
             raise ValueError(f"unsupported vision_backend: {self.vision_backend!r}")
         if self.yolo_arch not in ("yolo11", "yolov8", "yolo5"):

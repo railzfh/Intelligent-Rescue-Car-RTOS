@@ -1044,6 +1044,103 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertFalse(bool(close_states[6].flags & VIS_FLAG_CORRAL_SAFE))
         self.assertEqual((close_states[9].flags & VIS_FLAG_SETTLE_GEN_MASK) >> VIS_FLAG_SETTLE_GEN_SHIFT, 1)
 
+    def test_pro_fill_light_follows_near_pitch_state_and_turns_off_on_stale_or_exit(self) -> None:
+        # 1. Config validation rejects empty pin/gpio when fill_light_on_near=True.
+        with self.assertRaises(ValueError):
+            RescueVisionConfig(fill_light_on_near=True, fill_light_pin="").validate()
+        RescueVisionConfig(fill_light_on_near=False, fill_light_pin="", fill_light_gpio="").validate()
+
+        # 2. FillLightController handles disabled mode and pinmap error gracefully.
+        pinmap_calls: list[tuple[str, str]] = []
+        gpio_writes: list[int] = []
+
+        class _FakeGpioPin:
+            def __init__(self, name: str, mode: int) -> None:
+                self.name = name
+                self.mode = mode
+
+            def value(self, v: int) -> None:
+                gpio_writes.append(int(v))
+
+        fake_gpio_mod = SimpleNamespace(Mode=SimpleNamespace(OUT=1), GPIO=_FakeGpioPin)
+
+        def _fake_check_raise(ret, msg: str = "") -> None:
+            if ret != 0:
+                raise RuntimeError(f"{msg}: {ret}")
+
+        fake_err_mod = SimpleNamespace(Err=SimpleNamespace(ERR_NONE=0), check_raise=_fake_check_raise)
+
+        disabled_ctrl = maix_main.FillLightController(
+            "B3",
+            "GPIOB3",
+            enabled=False,
+            gpio_mod=fake_gpio_mod,
+            pinmap_mod=SimpleNamespace(set_pin_function=lambda p, g: pinmap_calls.append((p, g)) or 0),
+            err_mod=fake_err_mod,
+        )
+        self.assertFalse(disabled_ctrl.available)
+        self.assertEqual(pinmap_calls, [])
+        self.assertFalse(disabled_ctrl.set_enabled(True))
+        self.assertEqual(gpio_writes, [])
+
+        err_ctrl = maix_main.FillLightController(
+            "B3",
+            "GPIOB3",
+            enabled=True,
+            gpio_mod=fake_gpio_mod,
+            pinmap_mod=SimpleNamespace(set_pin_function=lambda p, g: -1),
+            err_mod=fake_err_mod,
+        )
+        self.assertFalse(err_ctrl.available)
+        self.assertIsNotNone(err_ctrl.init_error)
+        self.assertFalse(err_ctrl.set_enabled(True))
+
+        # 3. End-to-end run_maixcam(): FAR -> NEAR (unsettled) -> NEAR (settled) -> FAR -> NEAR -> stale -> NEAR exit.
+        tel_far = encode_telemetry(1, Telemetry(status_flags=TEL_FLAG_CAMERA_SETTLED))
+        tel_near_moving = encode_telemetry(2, Telemetry(status_flags=TEL_FLAG_CAMERA_NEAR))
+        tel_near_settled = encode_telemetry(3, Telemetry(status_flags=TEL_FLAG_CAMERA_NEAR | TEL_FLAG_CAMERA_SETTLED))
+        rx_seq = [
+            tel_far,          # t=1.00: FAR -> stays OFF
+            tel_near_moving,  # t=1.06: entering NEAR (before settled) -> turns ON immediately
+            tel_near_settled, # t=1.12: NEAR settled -> stays ON (no duplicate write)
+            tel_far,          # t=1.18: back to FAR -> turns OFF immediately
+            tel_near_settled, # t=1.24: NEAR again -> turns ON
+            b"",              # t=3.00: telemetry stale (> 1.5s) -> turns OFF safely
+            tel_near_settled, # t=3.06: telemetry resumes in NEAR -> turns ON, then exits -> finally turns OFF
+        ]
+        mono_seq = [0.0, 1.00, 1.06, 1.12, 1.18, 1.24, 3.00, 3.06]
+        frames = [SimpleNamespace(resize=lambda *_: None) for _ in rx_seq]
+        pinmap_calls.clear()
+        gpio_writes.clear()
+
+        def _fake_set_pin(pin: str, func: str) -> int:
+            pinmap_calls.append((pin, func))
+            return 0
+
+        fake_maix = SimpleNamespace(
+            app=SimpleNamespace(need_exit=iter([False] * len(rx_seq) + [True]).__next__),
+            camera=SimpleNamespace(Camera=lambda *_a, **_k: SimpleNamespace(read=iter(frames).__next__, buff_num=3)),
+            display=SimpleNamespace(Display=lambda: SimpleNamespace(width=lambda: 480, height=lambda: 640, show=lambda _: None)),
+            pinmap=SimpleNamespace(set_pin_function=_fake_set_pin),
+            gpio=fake_gpio_mod,
+            err=fake_err_mod,
+            touchscreen=SimpleNamespace(TouchScreen=lambda: SimpleNamespace(read=lambda: (0, 0, False))),
+            uart=SimpleNamespace(UART=lambda *_: SimpleNamespace(read=iter(rx_seq).__next__, write=lambda _: None)),
+        )
+
+        with (
+            patch.dict(sys.modules, {"maix": fake_maix}),
+            patch.object(maix_main, "time", SimpleNamespace(monotonic=iter(mono_seq).__next__)),
+            patch.object(maix_main, "extract_blobs_from_maix_image", return_value=[]),
+            patch.object(maix_main, "_extract_motion_grid", return_value=[0] * (16 * 12)),
+            patch.object(maix_main, "render_touch_overlay"),
+        ):
+            maix_main.run_maixcam()
+
+        self.assertIn(("B3", "GPIOB3"), pinmap_calls)
+        # Startup OFF -> NEAR ON -> FAR OFF -> NEAR ON -> stale OFF -> NEAR ON -> exit cleanup OFF.
+        self.assertEqual(gpio_writes, [0, 1, 0, 1, 0, 1, 0])
+
 
 if __name__ == "__main__":
     unittest.main()
