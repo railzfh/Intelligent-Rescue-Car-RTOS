@@ -65,7 +65,8 @@ struct Struct_Mission_Config
     float approach_min_speed_mps = 0.052f;
     float search_omega_rad_s = 0.95f;          // Faster in-place search (~54 deg/s) with IMU yaw-rate PI control
     float align_kp_omega = 1.60f;
-    float align_min_omega_rad_s = 0.20f;       // Minimum turn floor to break static friction without hunting
+    float align_min_omega_rad_s = 0.20f;       // Minimum in-place turn floor to break static friction
+    float align_move_min_omega_rad_s = 0.08f;  // Gentler turn floor while rolling forward in APPROACH_HOME
     float align_max_omega_rad_s = 0.95f;
     float align_deadband_rad = 0.07f;          // ~4 deg center deadband to absorb camera/YOLO latency
     float approach_forward_err_rad = 0.18f;    // ~10 deg cone: center target first, then advance while tracking
@@ -83,8 +84,8 @@ struct Struct_Mission_Config
     float capture_creep_distance_m = 0.08f;    // Extra forward creep (8 cm) after target hits bottom edge before closing gate
     float capture_creep_speed_mps = 0.105f;
     uint16_t home_drop_bottom_y = 198U;        // Trigger drop pre-check once home bottom_y >= 198 px (in 224-px frame)
-    float home_align_gain = 0.80f;             // Runway-approach alignment gain from off-normal approach angle
-    float home_align_max_bias_rad = 0.30f;     // ~17 deg max aim offset (leaves ample margin inside +/-34 deg half-HFOV)
+    float home_align_gain = 0.50f;             // Runway-approach alignment gain from off-normal approach angle
+    float home_align_max_bias_rad = 0.30f;     // ~17.2 deg max aim offset (leaves margin inside +/-28.5 deg real 57 deg half-HFOV)
     uint16_t home_align_near_bottom_y = 176U;  // Bias tapers to zero at or below this bottom_y (closer) for visual centering
     uint16_t home_align_far_bottom_y = 119U;   // Full runway-approach bias applied at or above this bottom_y (farther)
 
@@ -208,7 +209,8 @@ private:
     void Engage_Standstill_Gate(uint32_t now_ms, const Struct_Mission_Inputs &in);
     void Output_Escape_Wiggle_Reverse(uint32_t elapsed_ms, Struct_Mission_Output &out) const;
     void Start_Escape(const Struct_Mission_Inputs &in, float reverse_abs_m, Struct_Mission_Output &out);
-    float Compute_Home_Align_Bias_Rad(const Struct_Mission_Inputs &in, float vis_err_rad) const;
+    void Reset_Home_Align_Filter();
+    float Update_Home_Align_Bias_Rad(const Struct_Mission_Inputs &in, float vis_err_rad);
 
     const Struct_Mission_Config Config;
 
@@ -298,6 +300,10 @@ private:
     uint8_t Launch_Retry_Count = 0U;
     bool Home_Heading_Valid = false;
     float Home_Entry_Heading_Rad = 0.0f;
+    bool Home_Align_Alpha_Valid = false;
+    bool Home_Align_Gate_Blocked = false;      // Hysteresis latch around ~103 deg anti-flip sanity guard
+    float Home_Align_Alpha_Rad = 0.0f;
+    uint32_t Last_Home_Align_Accept_Id = 0U;
     bool Standstill_Abrupt_Stop = false;
 
     // Post-settle gate check latches & global standstill interlock tracking reverse through braking.

@@ -925,6 +925,14 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         ui.handle_touch(0, 0, False, tel_setup)
         self.assertEqual(ui.config.start_zone, 3)
 
+        # Tapping the active zone button again toggles start_zone back to 0 (pure-vision fallback).
+        self.assertEqual(ui.handle_touch(btn_z3.x + 5, btn_z3.y + 5, True, tel_setup), "zone_3")
+        ui.handle_touch(0, 0, False, tel_setup)
+        self.assertEqual(ui.config.start_zone, 0)
+        self.assertEqual(ui.handle_touch(btn_z3.x + 5, btn_z3.y + 5, True, tel_setup), "zone_3")
+        ui.handle_touch(0, 0, False, tel_setup)
+        self.assertEqual(ui.config.start_zone, 3)
+
         self.assertIsNone(ui.handle_touch(btn_gate.x + 5, btn_gate.y + 5, True, tel_setup))
         ui.handle_touch(0, 0, False, tel_setup)
         self.assertEqual(ui.handle_touch(btn_mode.x + 5, btn_mode.y + 5, True, tel_setup), "mode_toggle")
