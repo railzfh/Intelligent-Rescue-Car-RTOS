@@ -816,6 +816,38 @@ class RescueVisionProcessor:
                 return False
         return True
 
+    def _has_front_conflicting_block(
+        self,
+        zones: List[Blob],
+        ramps: List[Blob],
+        blocks: List[Blob],
+        first_green_unlocked: bool,
+        carrying_casualty: bool,
+    ) -> bool:
+        """Detect conflicting blocks in near_drop_roi outside the corral and safe zones/ramps."""
+        if not first_green_unlocked:
+            conflict_labels = ("green", "black", "orange")
+        elif carrying_casualty:
+            conflict_labels = ("green", "black")
+        else:
+            conflict_labels = ("orange",)
+
+        corral_roi = self.cfg.near_corral_roi
+        drop_roi = self.cfg.near_drop_roi
+        excluded_regions = self._collect_safe_zone_regions(zones, ramps)
+        for b in blocks:
+            if b.label not in conflict_labels:
+                continue
+            in_corral = b.in_corral if b.in_corral is not None else _blob_in_roi(b, corral_roi)
+            if in_corral or not _blob_in_roi(b, drop_roi):
+                continue
+            # Use bottom-center ground contact so a block standing on the floor in front of
+            # the ramp is still caught even when its upper edge overlaps the zone/ramp box.
+            if any(rx1 <= b.cx <= rx2 and ry1 <= b.y2 <= ry2 for rx1, ry1, rx2, ry2 in excluded_regions):
+                continue
+            return True
+        return False
+
     def _update_drop_baseline(
         self,
         home: Optional[Blob],
@@ -1127,6 +1159,20 @@ class RescueVisionProcessor:
 
             _ = wheels_moving
             drop_path_hazards_clear = self._is_drop_path_hazards_clear(home, assoc_ramp, hazards, unknowns)
+            if (
+                drop_path_hazards_clear
+                and gate_closed is True
+                and mission_state == MISSION_DROP_OPEN_AND_PUSH
+                and not drop_pushing
+                and self._has_front_conflicting_block(
+                    zones=zones,
+                    ramps=ramps,
+                    blocks=blocks,
+                    first_green_unlocked=first_green_unlocked,
+                    carrying_casualty=carrying_casualty,
+                )
+            ):
+                drop_path_hazards_clear = False
 
             baseline_ok, mis_cnt = self._update_drop_baseline(
                 home=home,

@@ -20,6 +20,7 @@ from maixcam.protocol import (
     CAMERA_VIEW_TRANSITION,
     MISSION_DROP_BACKOUT_VERIFY,
     MISSION_DROP_OPEN_AND_PUSH,
+    MISSION_INSPECT_CORRAL,
     MISSION_SEARCH_TARGET,
     MODE_BENCH_STRAIGHT,
     MODE_COMPETITION,
@@ -848,6 +849,75 @@ class MaixcamVisionAndUITest(unittest.TestCase):
             mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True,
         )
         self.assertFalse(st_seam.flags & VIS_FLAG_DROP_PATH_CLEAR)
+
+    def test_pre_drop_closed_gate_blocks_front_conflicting_blocks_only(self) -> None:
+        cfg = RescueVisionConfig(
+            frame_width=320,
+            frame_height=224,
+            near_corral_roi=[30, 108, 236, 116],
+            near_drop_roi=[24, 0, 256, 66],
+            vision_backend="hybrid",
+            hybrid_lab_unknown_backup=False,
+        )
+        proc = RescueVisionProcessor(cfg)
+        green_corral = Blob("green", 120, 140, 40, 40, 1600, from_yolo=True, score=0.9)
+        orange_corral = Blob("orange", 120, 140, 40, 40, 1600, from_yolo=True, score=0.9)
+        front_box = lambda lbl, y=20, h=36, x=130, w=28: Blob(lbl, x, y, w, h, w * h, from_yolo=True, score=0.88)
+
+        def _is_clear(
+            extra: list[Blob],
+            *,
+            unlocked: bool = False,
+            casualty: bool = False,
+            gate_closed: bool = True,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            drop_pushing: bool = False,
+        ) -> bool:
+            cargo = orange_corral if casualty else green_corral
+            st = proc.process(
+                [cargo, *extra], True, True, TEAM_BLUE, unlocked,
+                carrying_casualty=casualty,
+                mission_state=mission_state,
+                gate_closed=gate_closed,
+                gate_settled=True,
+                drop_pushing=drop_pushing,
+            )
+            return bool(st.flags & VIS_FLAG_DROP_PATH_CLEAR)
+
+        # 1. Before first green is unlocked: green/black/orange in front all block.
+        for lbl in ("green", "black", "orange"):
+            self.assertFalse(_is_clear([front_box(lbl)], unlocked=False), msg=lbl)
+
+        # 2. Unlocked, carrying material: only orange blocks; green/black allowed.
+        self.assertFalse(_is_clear([front_box("orange")], unlocked=True, casualty=False))
+        self.assertTrue(_is_clear([front_box("green")], unlocked=True, casualty=False))
+        self.assertTrue(_is_clear([front_box("black")], unlocked=True, casualty=False))
+
+        # 3. Unlocked, carrying casualty: green/black block; orange allowed.
+        self.assertFalse(_is_clear([front_box("green")], unlocked=True, casualty=True))
+        self.assertFalse(_is_clear([front_box("black")], unlocked=True, casualty=True))
+        self.assertTrue(_is_clear([front_box("orange")], unlocked=True, casualty=True))
+
+        # 4. Block inside safe zone or on ramp is ignored; block on floor in front of ramp (even if top overlaps) blocks.
+        zone = Blob("blue_zone", 40, 0, 220, 32, 7040, from_yolo=True, score=0.95)
+        ramp = Blob("purple_ramp", 40, 28, 220, 12, 2640, from_yolo=False)
+        inside_zone = front_box("orange", y=4, h=20)    # y2=24 <= 32
+        on_ramp = front_box("orange", y=22, h=16)       # y2=38 <= 40
+        in_front_floor = front_box("orange", y=34, h=24)  # y2=58 > 40 (top overlaps ramp)
+        self.assertTrue(_is_clear([zone, ramp, inside_zone], unlocked=False))
+        self.assertTrue(_is_clear([zone, ramp, on_ramp], unlocked=False))
+        self.assertFalse(_is_clear([zone, ramp, in_front_floor], unlocked=False))
+
+        # 5. Outside near_drop_roi (gap y=76..100 or left edge x=0..18) does NOT block.
+        self.assertTrue(_is_clear([front_box("orange", y=76, h=20)], unlocked=False))
+        self.assertTrue(_is_clear([front_box("orange", x=0, w=18)], unlocked=False))
+
+        # 6. Inactive outside closed-gate pre-push review (INSPECT_CORRAL, open gate, drop_pushing, BACKOUT_VERIFY, None).
+        self.assertTrue(_is_clear([front_box("orange")], mission_state=MISSION_INSPECT_CORRAL))
+        self.assertTrue(_is_clear([front_box("orange")], gate_closed=False))
+        self.assertTrue(_is_clear([front_box("orange")], drop_pushing=True))
+        self.assertTrue(_is_clear([front_box("orange")], mission_state=MISSION_DROP_BACKOUT_VERIFY))
+        self.assertTrue(_is_clear([front_box("orange")], mission_state=None))
 
     def test_home_half_match_checks_full_corral_width_and_opponent_zone(self) -> None:
         blobs = [
