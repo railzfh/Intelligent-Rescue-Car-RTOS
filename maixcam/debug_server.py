@@ -140,12 +140,15 @@ def detect_local_ipv4s() -> List[str]:
         except OSError:
             continue
 
-    # 3. Hostname lookup fallback (Windows / desktop tests).
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            _add(str(info[4][0]), 4)
-    except OSError:
-        pass
+    # 3. Hostname lookup fallback only on non-Linux hosts without SIOCGIFADDR when nothing was found.
+    #    On Linux (MaixCAM/musl), SIOCGIFADDR already enumerates interfaces and getaddrinfo(hostname)
+    #    can block for seconds waiting on offline DNS timeouts.
+    if fcntl is None and not found:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                _add(str(info[4][0]), 4)
+        except OSError:
+            pass
 
     found.sort(key=lambda item: item[0])
     return [ip for _prio, ip in found]
@@ -418,13 +421,24 @@ def serialize_frame_meta(
     }
 
 
+_FLOAT_CONFIG_KEYS = frozenset(
+    {
+        "yolo_conf_th",
+        "yolo_hazard_conf_th",
+        "yolo_opponent_conf_th",
+        "yolo_surface_conf_th",
+        "yolo_iou_th",
+    }
+)
+
+
 def apply_config_updates(
     cfg: RescueVisionConfig,
     updates: Dict[str, Any],
     *,
     save_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Validate and atomically apply tunable config updates, optionally saving to disk."""
+    """Validate and atomically apply tunable config updates, saving before mutating live config."""
     if not isinstance(updates, dict) or not updates:
         raise ValueError("updates must be a non-empty JSON object")
     unknown = [k for k in updates if k not in TUNABLE_CONFIG_KEYS]
@@ -433,16 +447,31 @@ def apply_config_updates(
 
     candidate = RescueVisionConfig(**asdict(cfg))
     for key, value in updates.items():
-        setattr(candidate, key, value)
+        if key == "lab_thresholds":
+            if not isinstance(value, dict) or not value:
+                raise ValueError("lab_thresholds update must be a non-empty JSON object")
+            bad_labels = [str(k) for k in value if not isinstance(k, str) or k not in candidate.lab_thresholds]
+            if bad_labels:
+                raise ValueError(f"unsupported lab_thresholds keys: {', '.join(sorted(bad_labels))}")
+            merged = dict(candidate.lab_thresholds)
+            for lbl, band in value.items():
+                merged[lbl] = list(band) if isinstance(band, tuple) else band
+            candidate.lab_thresholds = merged
+        else:
+            setattr(candidate, key, list(value) if isinstance(value, tuple) else value)
     candidate.validate()
+    for key in updates:
+        if key in _FLOAT_CONFIG_KEYS:
+            setattr(candidate, key, float(getattr(candidate, key)))
+
+    if save_path is not None:
+        candidate.save(save_path)
 
     applied: Dict[str, Any] = {}
     for key in updates:
         new_val = getattr(candidate, key)
         setattr(cfg, key, new_val)
         applied[key] = new_val
-    if save_path is not None:
-        cfg.save(save_path)
     return applied
 
 
@@ -510,20 +539,26 @@ class MaixDebugServer:
         self._thread: Optional[threading.Thread] = None
         self._disc_sock: Optional[socket.socket] = None
         self._disc_thread: Optional[threading.Thread] = None
+        self._ip_thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
         self._cached_ips: List[str] = []
-        self._last_ip_scan_s: float = -1e9
+        self._config_locked: bool = False
         self.running = False
         self.start_error: Optional[str] = None
         self.jpeg_encode_count = 0
 
+    def set_config_locked(self, locked: bool) -> None:
+        with self._lock:
+            self._config_locked = bool(locked)
+
     def local_ips(self, refresh_interval_s: float = 5.0) -> List[str]:
-        now_s = time.monotonic()
-        if (now_s - self._last_ip_scan_s) >= refresh_interval_s:
-            self._last_ip_scan_s = now_s
-            self._cached_ips = detect_local_ipv4s()
-        return list(self._cached_ips)
+        """Return cached non-loopback IPv4s without ever blocking the caller."""
+        _ = refresh_interval_s
+        with self._lock:
+            return list(self._cached_ips)
 
     def display_address(self, refresh_interval_s: float = 5.0) -> str:
+        """Return cached ``<ip>:<port>`` (or ``:<port>`` before first scan) without blocking."""
         if not self.running:
             return ""
         ips = self.local_ips(refresh_interval_s=refresh_interval_s)
@@ -531,6 +566,25 @@ class MaixDebugServer:
         if ips:
             return f"{ips[0]}:{port}"
         return f":{port}"
+
+    def _start_ip_refresh(self) -> None:
+        def _loop() -> None:
+            while self.running and not self._stop_event.is_set():
+                with self._lock:
+                    locked = self._config_locked
+                if not locked:
+                    ips: Optional[List[str]] = None
+                    try:
+                        ips = detect_local_ipv4s()
+                    except Exception:
+                        pass
+                    if ips is not None:
+                        with self._lock:
+                            self._cached_ips = ips
+                self._stop_event.wait(5.0)
+
+        self._ip_thread = threading.Thread(target=_loop, name="maix-debug-ip", daemon=True)
+        self._ip_thread.start()
 
     def _start_discovery(self) -> None:
         if not self._discovery_enabled:
@@ -651,6 +705,7 @@ class MaixDebugServer:
 
         self._httpd = httpd
         self.bound_port = int(httpd.server_address[1])
+        self._stop_event.clear()
         self.running = True
         self._thread = threading.Thread(
             target=httpd.serve_forever,
@@ -659,11 +714,13 @@ class MaixDebugServer:
             daemon=True,
         )
         self._thread.start()
+        self._start_ip_refresh()
         self._start_discovery()
         return True
 
     def stop(self) -> None:
         self.running = False
+        self._stop_event.set()
         disc_sock = self._disc_sock
         self._disc_sock = None
         if disc_sock is not None:
@@ -675,6 +732,10 @@ class MaixDebugServer:
         self._disc_thread = None
         if disc_thread is not None and disc_thread.is_alive():
             disc_thread.join(timeout=0.6)
+        ip_thread = self._ip_thread
+        self._ip_thread = None
+        if ip_thread is not None and ip_thread.is_alive():
+            ip_thread.join(timeout=0.5)
         with self._lock:
             waiters = list(self._snap_waiters)
             self._snap_waiters.clear()

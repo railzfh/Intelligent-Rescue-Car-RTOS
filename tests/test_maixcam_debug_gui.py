@@ -19,9 +19,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from maixcam import debug_server as maix_debug_server
 from maixcam import main as maix_main
 from maixcam.config import RescueVisionConfig
-from maixcam.debug_server import MaixDebugServer, detect_local_ipv4s, encode_image_jpeg, serialize_frame_meta
+from maixcam.debug_server import (
+    MaixDebugServer,
+    PendingCommand,
+    apply_config_updates,
+    detect_local_ipv4s,
+    encode_image_jpeg,
+    serialize_frame_meta,
+)
 from maixcam.protocol import (
     MSG_BENCH_ACTUATOR,
     MSG_SET_CONFIG,
@@ -499,6 +507,219 @@ print("GUI_SMOKE_OK")
             )
             self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
             self.assertIn("GUI_SMOKE_OK", res.stdout)
+
+    def test_ip_detection_is_non_blocking_and_skips_dns_on_linux_and_when_locked(self) -> None:
+        # 1. On Linux (fcntl present), getaddrinfo is never called even when no interface IP is found.
+        class _FailSocket:
+            def __enter__(self) -> "_FailSocket":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def fileno(self) -> int:
+                return 3
+
+            def connect(self, _addr: object) -> None:
+                raise OSError("network unreachable")
+
+        with (
+            patch.object(maix_debug_server, "fcntl", SimpleNamespace(ioctl=lambda *_a: (_ for _ in ()).throw(OSError()))),
+            patch.object(maix_debug_server.socket, "socket", return_value=_FailSocket()),
+            patch.object(
+                maix_debug_server.socket,
+                "getaddrinfo",
+                side_effect=AssertionError("getaddrinfo must not be called on Linux"),
+            ),
+        ):
+            self.assertEqual(detect_local_ipv4s(), [])
+
+        # 2. On non-Linux, getaddrinfo is skipped once UDP route lookup already returned an IP.
+        class _OkRouteSocket:
+            def __enter__(self) -> "_OkRouteSocket":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def connect(self, _addr: object) -> None:
+                return None
+
+            def getsockname(self) -> tuple[str, int]:
+                return ("10.0.0.5", 12345)
+
+        with (
+            patch.object(maix_debug_server, "fcntl", None),
+            patch.object(maix_debug_server.socket, "socket", return_value=_OkRouteSocket()),
+            patch.object(
+                maix_debug_server.socket,
+                "getaddrinfo",
+                side_effect=AssertionError("getaddrinfo must be skipped when route lookup found an IP"),
+            ),
+        ):
+            self.assertEqual(detect_local_ipv4s(), ["10.0.0.5"])
+
+        # 3. display_address() / local_ips() never block while background IP scan is stalled.
+        gate = threading.Event()
+        entered = threading.Event()
+        calls = [0]
+
+        def _slow_detect() -> list[str]:
+            calls[0] += 1
+            entered.set()
+            gate.wait(timeout=2.0)
+            return ["192.168.50.9"]
+
+        srv = MaixDebugServer(host="127.0.0.1", port=0, discovery_enabled=False)
+        with patch.object(maix_debug_server, "detect_local_ipv4s", side_effect=_slow_detect):
+            t0 = time.monotonic()
+            self.assertTrue(srv.start())
+            try:
+                self.assertTrue(entered.wait(timeout=1.0))
+                addr_before = srv.display_address(refresh_interval_s=0.0)
+                ips_before = srv.local_ips(refresh_interval_s=0.0)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5)
+                self.assertEqual(addr_before, f":{srv.bound_port}")
+                self.assertEqual(ips_before, [])
+                self.assertEqual(calls[0], 1)
+
+                gate.set()
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and not srv.local_ips():
+                    time.sleep(0.01)
+                self.assertEqual(srv.local_ips(), ["192.168.50.9"])
+                self.assertEqual(srv.display_address(), f"192.168.50.9:{srv.bound_port}")
+            finally:
+                gate.set()
+                srv.stop()
+
+        # 4. Locked server skips IP refresh on startup.
+        locked_calls = [0]
+        srv_locked = MaixDebugServer(host="127.0.0.1", port=0, discovery_enabled=False)
+        srv_locked.set_config_locked(True)
+        with patch.object(
+            maix_debug_server,
+            "detect_local_ipv4s",
+            side_effect=lambda: locked_calls.__setitem__(0, locked_calls[0] + 1) or ["10.0.0.2"],
+        ):
+            self.assertTrue(srv_locked.start())
+            try:
+                time.sleep(0.08)
+                self.assertEqual(locked_calls[0], 0)
+            finally:
+                srv_locked.stop()
+
+    def test_config_updates_reject_bad_types_merge_lab_and_save_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam" / "config.json")
+            cfg.save(cfg_path)
+            orig_bytes = cfg_path.read_bytes()
+            orig_opp = cfg.opponent_near_y
+            orig_side = cfg.material_half_on_left_red
+            orig_purple = list(cfg.lab_thresholds["purple_ramp"])
+
+            bad_payloads = [
+                {"lab_thresholds": "oops"},
+                {"lab_thresholds": {}},
+                {"lab_thresholds": {"unknown_label": [0, 10, 0, 10, 0, 10]}},
+                {"lab_thresholds": {"cyan": [0, 10]}},
+                {"lab_thresholds": {"cyan": [0.5, 10, 0, 10, 0, 10]}},
+                {"lab_thresholds": {"cyan": [True, 10, 0, 10, 0, 10]}},
+                {"lab_thresholds": {"cyan": [80, 20, 0, 10, 0, 10]}},
+                {"lab_thresholds": {"cyan": [0, 120, 0, 10, 0, 10]}},
+                {"arena_floor_lab": [0, 10]},
+                {"opponent_near_y": "abc"},
+                {"opponent_near_y": True},
+                {"opponent_near_y": 120.5},
+                {"opponent_near_y": 999},
+                {"half_match_margin_px": -1},
+                {"material_half_on_left_red": "false"},
+                {"material_half_on_left_blue": 0},
+                {"fill_light_on_near": 1},
+                {"near_ramp_band_y": [1]},
+                {"near_ramp_band_y": [150, 90]},
+                {"near_ramp_band_y": [10.5, 20.5]},
+                {"near_drop_roi": [24.5, 0, 256, 66]},
+                {"near_drop_roi": [True, 0, 10, 10]},
+                {"near_drop_roi": ["24", "0", "10", "10"]},
+                {"near_drop_roi": [0, 0, 10]},
+                {"yolo_conf_th": True},
+                {"yolo_conf_th": "0.5"},
+                {"yolo_conf_th": float("nan")},
+            ]
+            for bad in bad_payloads:
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        apply_config_updates(cfg, bad, save_path=cfg_path)
+            self.assertEqual(cfg_path.read_bytes(), orig_bytes)
+            self.assertEqual(cfg.opponent_near_y, orig_opp)
+            self.assertEqual(cfg.material_half_on_left_red, orig_side)
+
+            # Partial lab_thresholds merges without dropping other required labels.
+            new_cyan = [44, 88, -46, -14, -40, -8]
+            applied = apply_config_updates(cfg, {"lab_thresholds": {"cyan": new_cyan}}, save_path=cfg_path)
+            self.assertEqual(applied["lab_thresholds"]["cyan"], new_cyan)
+            self.assertEqual(cfg.lab_thresholds["purple_ramp"], orig_purple)
+            reloaded = RescueVisionConfig.load(cfg_path)
+            reloaded.validate()
+            self.assertEqual(reloaded.lab_thresholds["cyan"], new_cyan)
+            self.assertEqual(reloaded.lab_thresholds["purple_ramp"], orig_purple)
+
+            # Failed atomic save leaves live config, existing file, and directory clean (no temp file).
+            before_fail_bytes = cfg_path.read_bytes()
+            before_fail_opp = cfg.opponent_near_y
+            with patch("maixcam.config.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    apply_config_updates(cfg, {"opponent_near_y": 160}, save_path=cfg_path)
+            self.assertEqual(cfg.opponent_near_y, before_fail_opp)
+            self.assertEqual(cfg_path.read_bytes(), before_fail_bytes)
+            self.assertEqual(sorted(p.name for p in Path(tmpdir).iterdir()), ["config.json"])
+
+            # Reloading a config missing required LAB keys or non-object JSON fails cleanly.
+            broken_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            broken_data["lab_thresholds"].pop("purple_ramp")
+            broken_path = Path(tmpdir) / "broken.json"
+            broken_path.write_text(json.dumps(broken_data), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                RescueVisionConfig.load(broken_path).validate()
+            non_obj_path = Path(tmpdir) / "non_obj.json"
+            non_obj_path.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                RescueVisionConfig.load(non_obj_path)
+
+            # Non-boolean save flag is rejected with HTTP 400; disk save OSError returns HTTP 500 without mutating cfg.
+            cmd = PendingCommand(kind="config", payload={"updates": {"opponent_near_y": 150}, "save": "false"})
+            ui = TouchUIController(width=480, height=640)
+            dummy_light = SimpleNamespace(available=False, is_on=False, set_enabled=lambda _v: False)
+            maix_main._apply_debug_command(
+                cmd,
+                ui=ui,
+                telemetry=Telemetry(),
+                cfg=cfg,
+                cfg_file=cfg_path,
+                light_mode="auto",
+                fill_light=dummy_light,
+                auto_light_desired=False,
+            )
+            self.assertEqual(cmd.status_code, 400)
+            self.assertEqual(cfg.opponent_near_y, before_fail_opp)
+
+            cmd_err = PendingCommand(kind="config", payload={"updates": {"opponent_near_y": 162}, "save": True})
+            with patch("maixcam.config.os.replace", side_effect=OSError("disk full")):
+                maix_main._apply_debug_command(
+                    cmd_err,
+                    ui=ui,
+                    telemetry=Telemetry(),
+                    cfg=cfg,
+                    cfg_file=cfg_path,
+                    light_mode="auto",
+                    fill_light=dummy_light,
+                    auto_light_desired=False,
+                )
+            self.assertEqual(cmd_err.status_code, 500)
+            self.assertEqual(cfg.opponent_near_y, before_fail_opp)
 
 
 if __name__ == "__main__":

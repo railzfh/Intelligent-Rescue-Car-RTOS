@@ -242,13 +242,19 @@ def _apply_debug_command(
             cmd.resolve(501, {"ok": False, "error": "config update handler unavailable"})
             return light_mode
         raw_payload = cmd.payload
-        save = bool(raw_payload.get("save", False))
+        raw_save = raw_payload.get("save", False)
+        if not isinstance(raw_save, bool):
+            cmd.resolve(400, {"ok": False, "error": "save must be a boolean"})
+            return light_mode
+        save = raw_save
         updates = raw_payload.get("updates")
         if updates is None:
             updates = {k: v for k, v in raw_payload.items() if k != "save"}
         try:
             applied = apply_config_updates(cfg, updates, save_path=cfg_file if save else None)
             cmd.resolve(200, {"ok": True, "applied": applied, "saved": save})
+        except OSError as exc:
+            cmd.resolve(500, {"ok": False, "error": f"failed to save config: {exc}"})
         except Exception as exc:
             cmd.resolve(400, {"ok": False, "error": str(exc)})
         return light_mode
@@ -596,6 +602,7 @@ def run_maixcam(config_path: Path | None = None) -> None:
             if config_locked and light_mode != "auto":
                 light_mode = "auto"
             if debug_server is not None:
+                debug_server.set_config_locked(config_locked)
                 for pending_cmd in debug_server.pop_commands():
                     light_mode = _apply_debug_command(
                         pending_cmd,
@@ -829,12 +836,17 @@ def run_maixcam(config_path: Path | None = None) -> None:
             # 5. Render camera feed + detections + calibrated ROIs + touchscreen UI.
             #    Throttle software resize/overlay redraws (10 Hz while match-locked, 20 Hz in setup)
             #    so CPU time goes to capture, inference, and 20 Hz protocol TX.
-            disp_interval = 0.10 if (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED) else 0.05
+            config_locked_disp = bool(telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED)
+            disp_interval = 0.10 if config_locked_disp else 0.05
             if touch_evt is not None or (now_s - last_disp_s) >= disp_interval:
                 last_disp_s = now_s
                 disp_img = aligned_img.resize(disp.width(), disp.height())
                 backend_tag = f"{extractor.status_tag} {fps_ema:.0f}fps {serial.link_tag}"
-                debug_addr = debug_server.display_address() if debug_server is not None else ""
+                debug_addr = (
+                    debug_server.display_address()
+                    if (debug_server is not None and not config_locked_disp)
+                    else ""
+                )
                 render_touch_overlay(
                     disp_img,
                     ui,
