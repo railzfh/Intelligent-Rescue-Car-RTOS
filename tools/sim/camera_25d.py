@@ -173,15 +173,20 @@ class Camera25D:
         sin_t: float,
         cos_p: float,
         sin_p: float,
+        yaw_rad: float = 0.0,
     ) -> Optional[Tuple[int, int, int, int, float]]:
-        xs = (cx - half_w, cx + half_w)
-        ys = (cy - half_l, cy + half_l)
-        zs = (0.0, height)
+        cyaw = math.cos(yaw_rad)
+        syaw = math.sin(yaw_rad)
+        xy_corners = (
+            (cx - half_w * cyaw + half_l * syaw, cy - half_w * syaw - half_l * cyaw),
+            (cx + half_w * cyaw + half_l * syaw, cy + half_w * syaw - half_l * cyaw),
+            (cx + half_w * cyaw - half_l * syaw, cy + half_w * syaw + half_l * cyaw),
+            (cx - half_w * cyaw - half_l * syaw, cy - half_w * syaw + half_l * cyaw),
+        )
         cam_pts = [
             self._world_to_cam(wx, wy, wz, cam_wx, cam_wy, cos_t, sin_t, cos_p, sin_p)
-            for wx in xs
-            for wy in ys
-            for wz in zs
+            for wx, wy in xy_corners
+            for wz in (0.0, height)
         ]
         front_pts = [p for p in cam_pts if p[2] > 20.0]
         if len(front_pts) < 2:
@@ -306,9 +311,17 @@ class Camera25D:
         # 2. Project dynamic objects (opponent + 20 blocks) front-to-back for occlusion.
         dynamic_items: List[Tuple[float, str, int, int, int, int]] = []
         if arena.opponent.active:
+            opp = arena.opponent
+            if opp.shape == "wedge":
+                opp_hw, opp_hl = 140.0, 110.0
+            elif opp.shape == "wide_plow":
+                opp_hw, opp_hl = 130.0, 145.0
+            else:
+                opp_hw, opp_hl = 115.0, 115.0
             oproj = self._project_box_3d(
-                arena.opponent.x, arena.opponent.y, 115.0, 115.0, 150.0,
+                opp.x, opp.y, opp_hw, opp_hl, 150.0,
                 cam_wx, cam_wy, cos_t, sin_t, cos_p, sin_p,
+                yaw_rad=opp.theta,
             )
             if oproj is not None:
                 ox, oy, ow, oh, oz = oproj
@@ -319,6 +332,7 @@ class Camera25D:
             bproj = self._project_box_3d(
                 blk.x, blk.y, half_b, half_b, self.geom.block_height_mm,
                 cam_wx, cam_wy, cos_t, sin_t, cos_p, sin_p,
+                yaw_rad=blk.phi,
             )
             if bproj is not None:
                 bx, by, bw, bh, bz = bproj
@@ -343,7 +357,34 @@ class Camera25D:
                         max_cover = cover
             if max_cover > 0.72:
                 continue
+            # Opponent ALWAYS physically occludes blocks behind it even when YOLO fails to recognize it!
             occluders.append((x, y, x + w, y + h))
+
+            # Apply realistic YOLO opponent blindness & occasional false-class glint on unseen opponents.
+            if lbl == "opponent":
+                if p.opponent_detect_prob <= 0.0 or (p.opponent_detect_prob < 1.0 and self.rng.random() >= p.opponent_detect_prob):
+                    if p.opponent_false_class_prob > 0.0 and self.rng.random() < p.opponent_false_class_prob:
+                        # Unrecognized opponent's colored chassis/wedge occasionally flickers as a spurious
+                        # black/orange sub-patch to stress-test vision filtering!
+                        sub_w = max(8, int(w * 0.45))
+                        sub_h = max(8, int(h * 0.45))
+                        sub_x = x + (w - sub_w) // 2
+                        sub_y = y + (h - sub_h)
+                        jx, jy, jw, jh = self._jitter_rect(sub_x, sub_y, sub_w, sub_h, p.bbox_jitter_px)
+                        blobs.append(
+                            Blob(
+                                label=self.rng.choice(("black", "orange")),
+                                x=jx,
+                                y=jy,
+                                w=jw,
+                                h=jh,
+                                pixels=jw * jh,
+                                density=0.80,
+                                from_yolo=True,
+                                score=0.52,
+                            )
+                        )
+                    continue
 
             # Apply dirty-environment detection misses & class noise.
             if lbl == "cyan":

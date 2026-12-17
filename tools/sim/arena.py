@@ -106,7 +106,10 @@ class Block:
     y: float
     vx: float = 0.0
     vy: float = 0.0
-    radius: float = 25.0
+    radius: float = 25.0  # half-size (25 mm -> 50x50 mm square block)
+    phi: float = 0.0  # orientation in world frame (radians)
+    omega: float = 0.0  # angular velocity (rad/s)
+    last_touched_by: str = "none"  # "none", "ego", or "opponent" (fair referee attribution)
 
 
 @dataclass
@@ -126,8 +129,58 @@ class OpponentRobot:
     theta: float = 0.0
     radius: float = 125.0
     speed_mm_s: float = 160.0
+    mode: str = "patrol"
+    shape: str = "box"  # box, wedge, wide_plow
+    opp_is_red: bool = False
     waypoints: List[Tuple[float, float]] = field(default_factory=list)
     wp_idx: int = 0
+    ai_phase: int = 0
+    ai_timer_s: float = 0.0
+    target_xy: Tuple[float, float] = (1500.0, 1500.0)
+    target_block_id: int = -1
+    first_green_done: bool = False
+    blitz_done: bool = False
+    stuck_style: str = "twitch"  # "twitch" (oscillate/stall) or "spin" (lost-vision circle)
+    anchor_xy: Tuple[float, float] = (1500.0, 1500.0)
+
+    def local_polygon(self) -> Tuple[Tuple[float, float], ...]:
+        """CCW vertices in opponent local frame (used for both 2D SAT physics and visualizer)."""
+        if self.shape == "wedge":
+            # Sharp 45-deg V-nose snowplow wedge (splits dense 20-block clusters left & right).
+            return (
+                (-105.0, -100.0),
+                (65.0, -110.0),
+                (175.0, 0.0),
+                (65.0, 110.0),
+                (-105.0, 100.0),
+            )
+        if self.shape == "wide_plow":
+            # Wide 290 mm front bulldozer plow bar + chassis hull.
+            return (
+                (-105.0, -105.0),
+                (95.0, -105.0),
+                (95.0, -145.0),
+                (150.0, -145.0),
+                (150.0, 145.0),
+                (95.0, 145.0),
+                (95.0, 105.0),
+                (-105.0, 105.0),
+            )
+        return (
+            (-110.0, -110.0),
+            (115.0, -110.0),
+            (115.0, 110.0),
+            (-110.0, 110.0),
+        )
+
+    def local_collision_boxes(self) -> Tuple[Tuple[float, float, float, float], ...]:
+        """Axis-aligned local boxes for box/wide_plow shapes (wedge uses exact convex polygon SAT)."""
+        if self.shape == "wide_plow":
+            return (
+                (-105.0, -105.0, 95.0, 105.0),
+                (95.0, -145.0, 150.0, 145.0),
+            )
+        return ((-110.0, -110.0, 115.0, 110.0),)
 
 
 @dataclass
@@ -165,34 +218,290 @@ def _wrap_angle(a: float) -> float:
     return a
 
 
-def _push_circle_out_of_local_box(
-    lx: float, ly: float, r: float, x1: float, y1: float, x2: float, y2: float
-) -> Tuple[float, float, bool]:
-    """Resolve circle (lx, ly, r) against axis-aligned box [x1,x2]x[y1,y2] in local frame."""
-    nx = _clamp(lx, x1, x2)
-    ny = _clamp(ly, y1, y2)
-    dx = lx - nx
-    dy = ly - ny
-    dist_sq = dx * dx + dy * dy
-    if dist_sq >= r * r:
-        return lx, ly, False
-    if dist_sq > 1e-9:
-        dist = math.sqrt(dist_sq)
-        push = r - dist
-        return lx + (dx / dist) * push, ly + (dy / dist) * push, True
-    # Center is strictly inside box: push out along nearest edge.
-    pen_left = lx - x1
-    pen_right = x2 - lx
-    pen_bot = ly - y1
-    pen_top = y2 - ly
-    m = min(pen_left, pen_right, pen_bot, pen_top)
-    if m == pen_left:
-        return x1 - r, ly, True
-    if m == pen_right:
-        return x2 + r, ly, True
-    if m == pen_bot:
-        return lx, y1 - r, True
-    return lx, y2 + r, True
+def _square_corners(
+    cx: float, cy: float, h: float, c: float, s: float
+) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
+    hc = h * c
+    hs = h * s
+    return (
+        (cx - hc + hs, cy - hs - hc),
+        (cx + hc + hs, cy + hs - hc),
+        (cx + hc - hs, cy + hs + hc),
+        (cx - hc - hs, cy - hs + hc),
+    )
+
+
+def _resolve_square_vs_local_aabb(
+    lx: float,
+    ly: float,
+    h: float,
+    lphi: float,
+    bx1: float,
+    by1: float,
+    bx2: float,
+    by2: float,
+) -> Tuple[float, float, float, bool]:
+    """2D SAT + rigid-body contact resolution for an oriented square vs axis-aligned wall/hook box.
+
+    Returns (new_lx, new_ly, new_lphi, hit). Uses exact uniform-square inertia I = (2/3) * h^2
+    so off-center pushes (e.g. 20 mm front-left hook) produce realistic torque and slip/lock behavior.
+    """
+    c = math.cos(lphi)
+    s = math.sin(lphi)
+    ac = abs(c)
+    as_ = abs(s)
+    sh = h * (ac + as_)
+
+    bcx = 0.5 * (bx1 + bx2)
+    bcy = 0.5 * (by1 + by2)
+    bhx = 0.5 * (bx2 - bx1)
+    bhy = 0.5 * (by2 - by1)
+
+    dx = lx - bcx
+    dy = ly - bcy
+
+    # Fast AABB pre-reject before testing rotated axes.
+    pen_x = bhx + sh - abs(dx)
+    if pen_x <= 0.0:
+        return lx, ly, lphi, False
+    pen_y = bhy + sh - abs(dy)
+    if pen_y <= 0.0:
+        return lx, ly, lphi, False
+
+    pen_u = (bhx * ac + bhy * as_) + h - abs(dx * c + dy * s)
+    if pen_u <= 0.0:
+        return lx, ly, lphi, False
+    pen_v = (bhx * as_ + bhy * ac) + h - abs(-dx * s + dy * c)
+    if pen_v <= 0.0:
+        return lx, ly, lphi, False
+
+    # Select minimum-penetration axis (tiny preference for flat wall faces on near-ties).
+    best_pen = pen_x
+    axis_id = 0
+    if pen_y < best_pen:
+        best_pen = pen_y
+        axis_id = 1
+    if pen_u + 1e-4 < best_pen:
+        best_pen = pen_u
+        axis_id = 2
+    if pen_v + 1e-4 < best_pen:
+        best_pen = pen_v
+        axis_id = 3
+
+    if axis_id == 0:
+        nx = 1.0 if dx >= 0.0 else -1.0
+        ny = 0.0
+    elif axis_id == 1:
+        nx = 0.0
+        ny = 1.0 if dy >= 0.0 else -1.0
+    elif axis_id == 2:
+        sgn = 1.0 if (dx * c + dy * s) >= 0.0 else -1.0
+        nx, ny = sgn * c, sgn * s
+    else:
+        sgn = 1.0 if (-dx * s + dy * c) >= 0.0 else -1.0
+        nx, ny = -sgn * s, sgn * c
+
+    # Compute physical contact point (cx, cy) by clipping incident edge onto reference face.
+    tol = 1.5
+    if axis_id == 0:
+        x_face = bx2 if nx > 0.0 else bx1
+        sq_pts = _square_corners(lx, ly, h, c, s)
+        depths = [-(px * nx) for px, _ in sq_pts]
+        max_d = max(depths)
+        ys = [sq_pts[i][1] for i in range(4) if depths[i] >= max_d - tol]
+        lo = max(by1, min(ys))
+        hi = min(by2, max(ys))
+        cy = 0.5 * (lo + hi) if hi >= lo else _clamp(0.5 * (min(ys) + max(ys)), by1, by2)
+        cx = x_face
+    elif axis_id == 1:
+        y_face = by2 if ny > 0.0 else by1
+        sq_pts = _square_corners(lx, ly, h, c, s)
+        depths = [-(py * ny) for _, py in sq_pts]
+        max_d = max(depths)
+        xs = [sq_pts[i][0] for i in range(4) if depths[i] >= max_d - tol]
+        lo = max(bx1, min(xs))
+        hi = min(bx2, max(xs))
+        cx = 0.5 * (lo + hi) if hi >= lo else _clamp(0.5 * (min(xs) + max(xs)), bx1, bx2)
+        cy = y_face
+    else:
+        # Box corner(s) penetrating a flat face of the square: project deepest AABB corner(s).
+        box_pts = ((bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2))
+        projs = [px * nx + py * ny for px, py in box_pts]
+        max_p = max(projs)
+        tx, ty = -ny, nx
+        t_vals = [
+            (box_pts[i][0] - lx) * tx + (box_pts[i][1] - ly) * ty
+            for i in range(4)
+            if projs[i] >= max_p - tol
+        ]
+        lo = max(-h, min(t_vals))
+        hi = min(h, max(t_vals))
+        t_mid = 0.5 * (lo + hi) if hi >= lo else _clamp(0.5 * (min(t_vals) + max(t_vals)), -h, h)
+        cx = lx - h * nx + t_mid * tx
+        cy = ly - h * ny + t_mid * ty
+
+    # Rigid-body positional + angular separation (mass m = 1, uniform square inertia I = (2/3) h^2).
+    inertia = (2.0 / 3.0) * h * h
+    rx = cx - lx
+    ry = cy - ly
+    r_cross_n = rx * ny - ry * nx
+    lam = best_pen / (1.0 + (r_cross_n * r_cross_n) / inertia)
+    return lx + lam * nx, ly + lam * ny, _wrap_angle(lphi + lam * r_cross_n / inertia), True
+
+
+def _resolve_square_vs_convex_poly(
+    lx: float,
+    ly: float,
+    h: float,
+    lphi: float,
+    poly_ccw: Sequence[Tuple[float, float]],
+) -> Tuple[float, float, float, bool]:
+    """2D SAT + rigid-body separation for an oriented square vs a CCW convex polygon (e.g. sharp wedge)."""
+    c = math.cos(lphi)
+    s = math.sin(lphi)
+    sq_pts = _square_corners(lx, ly, h, c, s)
+
+    # Candidate separating axes: 2 square axes + outward normals of each convex polygon edge.
+    axes: List[Tuple[float, float]] = [(c, s), (-s, c)]
+    n_v = len(poly_ccw)
+    for i in range(n_v):
+        x1, y1 = poly_ccw[i]
+        x2, y2 = poly_ccw[(i + 1) % n_v]
+        ex, ey = x2 - x1, y2 - y1
+        elen = math.hypot(ex, ey)
+        if elen > 1e-6:
+            # Outward normal for CCW polygon edge (ex, ey) is (ey, -ex).
+            axes.append((ey / elen, -ex / elen))
+
+    best_pen = float("inf")
+    best_nx, best_ny = 1.0, 0.0
+    for ax, ay in axes:
+        p_min = min(px * ax + py * ay for px, py in poly_ccw)
+        p_max = max(px * ax + py * ay for px, py in poly_ccw)
+        s_min = min(qx * ax + qy * ay for qx, qy in sq_pts)
+        s_max = max(qx * ax + qy * ay for qx, qy in sq_pts)
+        overlap = min(p_max, s_max) - max(p_min, s_min)
+        if overlap <= 0.0:
+            return lx, ly, lphi, False
+        if overlap < best_pen:
+            best_pen = overlap
+            best_nx, best_ny = ax, ay
+
+    # Orient normal from polygon center toward square center.
+    pcx = sum(p[0] for p in poly_ccw) / float(n_v)
+    pcy = sum(p[1] for p in poly_ccw) / float(n_v)
+    if (lx - pcx) * best_nx + (ly - pcy) * best_ny < 0.0:
+        best_nx, best_ny = -best_nx, -best_ny
+
+    # Contact point from deepest penetrating square corner(s) along (-best_nx, -best_ny).
+    depths = [-(qx * best_nx + qy * best_ny) for qx, qy in sq_pts]
+    max_d = max(depths)
+    hit_pts = [sq_pts[i] for i in range(4) if depths[i] >= max_d - 2.0]
+    cx = sum(p[0] for p in hit_pts) / float(len(hit_pts))
+    cy = sum(p[1] for p in hit_pts) / float(len(hit_pts))
+
+    inertia = (2.0 / 3.0) * h * h
+    r_cross_n = (cx - lx) * best_ny - (cy - ly) * best_nx
+    lam = best_pen / (1.0 + (r_cross_n * r_cross_n) / inertia)
+    return lx + lam * best_nx, ly + lam * best_ny, _wrap_angle(lphi + lam * r_cross_n / inertia), True
+
+
+def _resolve_square_vs_square(a: Block, b: Block) -> bool:
+    """2D SAT + rigid-body separation for two 50x50 mm oriented square blocks."""
+    ha = a.radius
+    hb = b.radius
+    bound = 1.42 * (ha + hb)
+    dx = b.x - a.x
+    if dx >= bound or dx <= -bound:
+        return False
+    dy = b.y - a.y
+    if dy >= bound or dy <= -bound:
+        return False
+
+    ca, sa = math.cos(a.phi), math.sin(a.phi)
+    cb, sb = math.cos(b.phi), math.sin(b.phi)
+    # Cosine/sine of relative angle (b.phi - a.phi)
+    cr = ca * cb + sa * sb
+    sr = abs(ca * sb - sa * cb)
+    acr = abs(cr)
+
+    # 4 candidate axes: a's u, a's v, b's u, b's v.
+    p0 = ha + hb * (acr + sr) - abs(dx * ca + dy * sa)
+    if p0 <= 0.0:
+        return False
+    p1 = ha + hb * (sr + acr) - abs(-dx * sa + dy * ca)
+    if p1 <= 0.0:
+        return False
+    p2 = hb + ha * (acr + sr) - abs(dx * cb + dy * sb)
+    if p2 <= 0.0:
+        return False
+    p3 = hb + ha * (sr + acr) - abs(-dx * sb + dy * cb)
+    if p3 <= 0.0:
+        return False
+
+    best_pen = p0
+    axis_id = 0
+    if p1 < best_pen:
+        best_pen = p1
+        axis_id = 1
+    if p2 < best_pen:
+        best_pen = p2
+        axis_id = 2
+    if p3 < best_pen:
+        best_pen = p3
+        axis_id = 3
+
+    if axis_id == 0:
+        nx, ny = ca, sa
+    elif axis_id == 1:
+        nx, ny = -sa, ca
+    elif axis_id == 2:
+        nx, ny = cb, sb
+    else:
+        nx, ny = -sb, cb
+
+    if dx * nx + dy * ny < 0.0:
+        nx, ny = -nx, -ny
+
+    # Contact point from deepest corner(s) of incident square clipped to reference face.
+    tol = 1.5
+    tx, ty = -ny, nx
+    if axis_id in (0, 1):
+        # Reference face belongs to A; find deepest corners of B along (-nx, -ny).
+        pts = _square_corners(b.x, b.y, hb, cb, sb)
+        depths = [-(px * nx + py * ny) for px, py in pts]
+        max_d = max(depths)
+        t_vals = [(pts[i][0] - a.x) * tx + (pts[i][1] - a.y) * ty for i in range(4) if depths[i] >= max_d - tol]
+        lo = max(-ha, min(t_vals))
+        hi = min(ha, max(t_vals))
+        t_mid = 0.5 * (lo + hi) if hi >= lo else _clamp(0.5 * (min(t_vals) + max(t_vals)), -ha, ha)
+        cx = a.x + ha * nx + t_mid * tx
+        cy = a.y + ha * ny + t_mid * ty
+    else:
+        # Reference face belongs to B; find deepest corners of A along (+nx, +ny).
+        pts = _square_corners(a.x, a.y, ha, ca, sa)
+        depths = [px * nx + py * ny for px, py in pts]
+        max_d = max(depths)
+        t_vals = [(pts[i][0] - b.x) * tx + (pts[i][1] - b.y) * ty for i in range(4) if depths[i] >= max_d - tol]
+        lo = max(-hb, min(t_vals))
+        hi = min(hb, max(t_vals))
+        t_mid = 0.5 * (lo + hi) if hi >= lo else _clamp(0.5 * (min(t_vals) + max(t_vals)), -hb, hb)
+        cx = b.x - hb * nx + t_mid * tx
+        cy = b.y - hb * ny + t_mid * ty
+
+    inertia_a = (2.0 / 3.0) * ha * ha
+    inertia_b = (2.0 / 3.0) * hb * hb
+    ra_cn = (cx - a.x) * ny - (cy - a.y) * nx
+    rb_cn = (cx - b.x) * ny - (cy - b.y) * nx
+    lam = best_pen / (2.0 + (ra_cn * ra_cn) / inertia_a + (rb_cn * rb_cn) / inertia_b)
+
+    a.x -= lam * nx
+    a.y -= lam * ny
+    a.phi = _wrap_angle(a.phi - lam * ra_cn / inertia_a)
+    b.x += lam * nx
+    b.y += lam * ny
+    b.phi = _wrap_angle(b.phi + lam * rb_cn / inertia_b)
+    return True
 
 
 def create_block_layout(
@@ -336,14 +645,58 @@ def initial_robot_pose(scenario: ScenarioConfig, rng: random.Random) -> RobotPos
 
 
 def create_opponent(scenario: ScenarioConfig) -> OpponentRobot:
-    mode = scenario.resolved_profile().opponent_mode
+    prof = scenario.resolved_profile()
+    mode = prof.opponent_mode
     if mode == "none":
         return OpponentRobot(active=False)
 
     # Start opponent in opposite corner.
     opp_zone = {1: 4, 2: 3, 3: 2, 4: 1}[scenario.start_zone]
     z = START_ZONES[opp_zone]
-    if mode == "zone_blocker":
+    opp_is_red = scenario.team != TEAM_RED
+    shape = prof.opponent_shape
+
+    speed = 160.0
+    radius = 125.0
+    wps: List[Tuple[float, float]] = []
+    opp_rng = random.Random(scenario.seed ^ 0x51C0DE)
+    stuck_style = "twitch"
+    anchor_xy = (1500.0, 1500.0)
+    if mode == "wedge_rammer":
+        shape = "wedge"
+        speed = 380.0  # Fast ~0.38 m/s sharp-nose opening blitz, then switches to normal 1v1 scoring!
+        radius = 135.0
+        # Single opening blitz straight through center cluster (1500, 1500) + 260 mm overshoot.
+        dx, dy = 1500.0 - z.cx, 1500.0 - z.cy
+        d = max(1.0, math.hypot(dx, dy))
+        tx = _clamp(1500.0 + (dx / d) * 260.0, 400.0, 2600.0)
+        ty = _clamp(1500.0 + (dy / d) * 260.0, 450.0, 2550.0)
+        wps = [(tx, ty)]
+    elif mode == "wide_plow":
+        shape = "wide_plow"
+        speed = 250.0
+        radius = 150.0
+        wps = [(1500.0, 1500.0)]
+    elif mode == "collector":
+        speed = 270.0
+        radius = 125.0
+        wps = [(1500.0, 1500.0)]
+    elif mode == "stuck_mid":
+        # Poorly-coded 1v1 opponent: drives into midfield cluster then stalls/twitches or spins forever.
+        shape = "box"
+        speed = 200.0
+        radius = 125.0
+        ax = 1500.0 + opp_rng.uniform(-210.0, 210.0)
+        ay = 1500.0 + opp_rng.uniform(-210.0, 210.0)
+        anchor_xy = (ax, ay)
+        stuck_style = "twitch" if (scenario.seed % 2 == 0) else "spin"
+        wps = [anchor_xy]
+    elif mode == "zone_harasser":
+        speed = 230.0
+        radius = 125.0
+        own_y = 2280.0 if scenario.team == TEAM_RED else 720.0
+        wps = [(1100.0, own_y), (1900.0, own_y), (1500.0, 1650.0 if scenario.team == TEAM_RED else 1350.0)]
+    elif mode == "zone_blocker":
         own_y = 2350.0 if scenario.team == TEAM_RED else 650.0
         wps = [(1150.0, own_y), (1850.0, own_y), (1500.0, 1500.0)]
     elif mode == "aggressive":
@@ -367,7 +720,15 @@ def create_opponent(scenario: ScenarioConfig) -> OpponentRobot:
         x=z.cx,
         y=z.cy,
         theta=math.atan2(wps[0][1] - z.cy, wps[0][0] - z.cx),
+        radius=radius,
+        speed_mm_s=speed,
+        mode=mode,
+        shape=shape,
+        opp_is_red=opp_is_red,
         waypoints=wps,
+        target_xy=wps[0],
+        stuck_style=stuck_style,
+        anchor_xy=anchor_xy,
     )
 
 
@@ -458,6 +819,8 @@ class MatchReferee:
         for b in blocks:
             st = self._block_zone_status(b)
             if st in ("own_mat", "own_cas", "own_divider"):
+                if b.last_touched_by == "opponent":
+                    continue
                 if b.label == "cyan":
                     self._add_violation(
                         now_ms,
@@ -483,21 +846,22 @@ class MatchReferee:
                         f"orange casualty #{b.block_id} placed in material half",
                     )
             elif st == "opp_zone":
-                if b.label == "cyan":
-                    self._add_violation(
-                        now_ms,
-                        "CYAN_IN_SAFE_ZONE",
-                        f"cyan_opp_{b.block_id}",
-                        f"Cyan hazard #{b.block_id} pushed into opponent safe zone",
-                    )
-                else:
-                    self._add_violation(
-                        now_ms,
-                        "BLOCK_IN_OPP_ZONE",
-                        f"opp_blk_{b.block_id}",
-                        f"{b.label} block #{b.block_id} pushed into opponent safe zone",
-                        severity="warn",
-                    )
+                if b.last_touched_by != "opponent":
+                    if b.label == "cyan":
+                        self._add_violation(
+                            now_ms,
+                            "CYAN_IN_SAFE_ZONE",
+                            f"cyan_opp_{b.block_id}",
+                            f"Cyan hazard #{b.block_id} pushed into opponent safe zone",
+                        )
+                    else:
+                        self._add_violation(
+                            now_ms,
+                            "BLOCK_IN_OPP_ZONE",
+                            f"opp_blk_{b.block_id}",
+                            f"{b.label} block #{b.block_id} pushed into opponent safe zone",
+                            severity="warn",
+                        )
 
         if newly_entered and not self._first_delivery_checked:
             self._first_delivery_checked = True
@@ -523,6 +887,8 @@ class MatchReferee:
         opp_in = 0
         for b in blocks:
             st = self._block_zone_status(b)
+            if st in ("own_mat", "own_cas", "own_divider", "own_ramp") and b.last_touched_by == "opponent":
+                continue
             if st == "own_mat":
                 if b.label == "green":
                     scored_g += 1
@@ -547,10 +913,11 @@ class MatchReferee:
             elif st == "own_ramp":
                 on_ramp += 1
             elif st == "opp_zone":
-                if b.label == "cyan":
-                    cyan_in += 1
-                else:
-                    opp_in += 1
+                if b.last_touched_by != "opponent":
+                    if b.label == "cyan":
+                        cyan_in += 1
+                    else:
+                        opp_in += 1
 
         score = 5 * scored_g + 10 * scored_b + 15 * scored_o if self.first_green_legal else 0
         return RefereeSnapshot(
@@ -611,6 +978,7 @@ class Arena2D:
         """Count blocks physically inside the robot corral pocket right now."""
         c = math.cos(self.robot.theta)
         s = math.sin(self.robot.theta)
+        g = self.geom
         counts = {"green": 0, "black": 0, "orange": 0, "cyan": 0}
         for b in self.blocks:
             dx = b.x - self.robot.x
@@ -618,8 +986,8 @@ class Arena2D:
             lx = dx * c + dy * s
             ly = -dx * s + dy * c
             if (
-                self.geom.chassis_front_mm - 5.0 <= lx <= self.geom.corral_front_mm + 5.0
-                and abs(ly) <= self.geom.corral_inner_half_w_mm + 5.0
+                g.chassis_front_mm - 5.0 <= lx <= g.corral_front_mm + 5.0
+                and (g.right_wall_y_inner - 5.0) <= ly <= (g.left_wall_y_inner + 5.0)
             ):
                 counts[b.label] += 1
         return counts
@@ -627,36 +995,169 @@ class Arena2D:
     def _robot_footprint_corners_world(self, x: float, y: float, theta: float) -> List[Tuple[float, float]]:
         c, s = math.cos(theta), math.sin(theta)
         g = self.geom
+        t = g.corral_bar_thick_mm
         local = [
             (g.chassis_rear_mm, -g.chassis_half_w_mm),
             (g.chassis_rear_mm, g.chassis_half_w_mm),
             (g.chassis_front_mm, g.chassis_half_w_mm),
-            (g.corral_front_mm, g.corral_inner_half_w_mm + g.corral_wing_thick_mm),
-            (g.corral_front_mm, -(g.corral_inner_half_w_mm + g.corral_wing_thick_mm)),
+            (g.front_bar_x_outer, g.left_wall_y_inner + t),
+            (g.front_bar_x_outer, g.right_wall_y_inner - t),
             (g.chassis_front_mm, -g.chassis_half_w_mm),
         ]
         return [(x + lx * c - ly * s, y + lx * s + ly * c) for lx, ly in local]
 
-    def _step_opponent(self, dt_s: float) -> None:
-        opp = self.opponent
-        if not opp.active or not opp.waypoints:
-            return
-        tx, ty = opp.waypoints[opp.wp_idx]
+    def _move_opp_toward(self, opp: OpponentRobot, tx: float, ty: float, dt_s: float, speed_scale: float = 1.0) -> float:
         dx, dy = tx - opp.x, ty - opp.y
         dist = math.hypot(dx, dy)
-        if dist < 45.0:
+        if dist > 1e-3:
+            desired_theta = math.atan2(dy, dx)
+            # Smooth yaw turn rate (~2.8 rad/s) so opponent turns realistically rather than teleport-spinning.
+            dth = _wrap_angle(desired_theta - opp.theta)
+            max_turn = 2.8 * dt_s
+            opp.theta = _wrap_angle(opp.theta + _clamp(dth, -max_turn, max_turn))
+            if abs(dth) < 0.75:
+                step = min(dist, opp.speed_mm_s * speed_scale * dt_s)
+                nx = opp.x + math.cos(opp.theta) * step
+                ny = opp.y + math.sin(opp.theta) * step
+                nx = _clamp(nx, opp.radius + 25.0, ARENA_SIZE_MM - opp.radius - 25.0)
+                ny = _clamp(ny, opp.radius + 25.0, ARENA_SIZE_MM - opp.radius - 25.0)
+                # Opponent stays legally outside ego safe-zone outer ramp frame.
+                ego_outer = self.referee.own_outer
+                if not ego_outer.intersects_circle(nx, ny, opp.radius * 0.75):
+                    opp.x, opp.y = nx, ny
+                else:
+                    # Slide laterally around ego safe zone instead of entering it.
+                    opp.x = _clamp(nx + (60.0 if nx >= 1500.0 else -60.0) * dt_s * 3.0, opp.radius + 25.0, ARENA_SIZE_MM - opp.radius - 25.0)
+        return math.hypot(tx - opp.x, ty - opp.y)
+
+    def _step_opponent(self, dt_s: float) -> None:
+        opp = self.opponent
+        if not opp.active:
+            return
+        opp.ai_timer_s += dt_s
+        opp_zone_mat = RED_ZONE_MATERIAL if opp.opp_is_red else BLUE_ZONE_MATERIAL
+        opp_zone_cas = RED_ZONE_CASUALTY if opp.opp_is_red else BLUE_ZONE_CASUALTY
+
+        if opp.mode == "stuck_mid":
+            # Poorly-coded 1v1 opponent: enters midfield cluster, then malfunctions (twitches back/forth
+            # or spins in tight lost-vision circles), becoming a persistent live obstacle in midfield.
+            if opp.ai_phase == 0:
+                rem = self._move_opp_toward(opp, opp.anchor_xy[0], opp.anchor_xy[1], dt_s, speed_scale=1.0)
+                if rem < 65.0 or opp.ai_timer_s > 9.5:
+                    opp.ai_phase = 1
+                    opp.ai_timer_s = 0.0
+            else:
+                ax, ay = opp.anchor_xy
+                if opp.stuck_style == "spin":
+                    # Lost-vision tight spin / wobble around midfield anchor.
+                    opp.theta = _wrap_angle(opp.theta + 0.95 * dt_s)
+                    nx = opp.x + math.cos(opp.theta) * 32.0 * dt_s
+                    ny = opp.y + math.sin(opp.theta) * 32.0 * dt_s
+                    if math.hypot(nx - ax, ny - ay) <= 135.0:
+                        opp.x, opp.y = nx, ny
+                else:
+                    # Jammed back-and-forth twitch loop (stalls 1.1 s, twitches fwd/rev 1.5 s).
+                    cyc = opp.ai_timer_s % 2.6
+                    if 1.1 <= cyc < 1.85:
+                        opp.theta = _wrap_angle(opp.theta + 0.42 * dt_s)
+                        nx = opp.x + math.cos(opp.theta) * 40.0 * dt_s
+                        ny = opp.y + math.sin(opp.theta) * 40.0 * dt_s
+                        if math.hypot(nx - ax, ny - ay) <= 135.0:
+                            opp.x, opp.y = nx, ny
+                    elif cyc >= 1.85:
+                        opp.theta = _wrap_angle(opp.theta - 0.42 * dt_s)
+                        nx = opp.x - math.cos(opp.theta) * 40.0 * dt_s
+                        ny = opp.y - math.sin(opp.theta) * 40.0 * dt_s
+                        if math.hypot(nx - ax, ny - ay) <= 135.0:
+                            opp.x, opp.y = nx, ny
+            return
+
+        if opp.mode == "wedge_rammer" and not opp.blitz_done:
+            # Single fast opening blitz straight through center cluster to split 20 blocks apart,
+            # then immediately transitions into normal 1v1 scoring (first green -> high-value blocks)!
+            rem = self._move_opp_toward(opp, opp.target_xy[0], opp.target_xy[1], dt_s, speed_scale=1.0)
+            if rem < 60.0 or opp.ai_timer_s > 9.0:
+                opp.blitz_done = True
+                opp.speed_mm_s = 280.0
+                opp.ai_phase = 0
+                opp.ai_timer_s = 0.0
+                opp.target_block_id = -1
+            return
+
+        if opp.mode in ("wide_plow", "collector", "wedge_rammer"):
+            # True 1v1 competing robot: selects legal field block, aligns behind it relative to opponent's
+            # safe zone, and pushes it into opponent's safe zone!
+            def _pick_target_block() -> Optional[Block]:
+                cands = [
+                    b for b in self.blocks
+                    if b.label != "cyan"
+                    and not RED_ZONE_OUTER.contains_point(b.x, b.y)
+                    and not BLUE_ZONE_OUTER.contains_point(b.x, b.y)
+                ]
+                if not cands:
+                    return None
+                if opp.mode in ("collector", "wedge_rammer") and not opp.first_green_done:
+                    greens = [b for b in cands if b.label == "green"]
+                    if greens:
+                        cands = greens
+                prio = {"orange": 3, "black": 2, "green": 1}
+                return max(
+                    cands,
+                    key=lambda b: (
+                        prio.get(b.label, 0) if (opp.mode in ("collector", "wedge_rammer") and opp.first_green_done) else 1,
+                        -math.hypot(b.x - opp.x, b.y - opp.y) * 0.002,
+                    ),
+                )
+
+            blk = next((b for b in self.blocks if b.block_id == opp.target_block_id), None)
+            if blk is None or RED_ZONE_OUTER.contains_point(blk.x, blk.y) or BLUE_ZONE_OUTER.contains_point(blk.x, blk.y):
+                if blk is not None and (
+                    (opp.opp_is_red and RED_ZONE_INNER.contains_point(blk.x, blk.y))
+                    or ((not opp.opp_is_red) and BLUE_ZONE_INNER.contains_point(blk.x, blk.y))
+                ):
+                    if blk.label == "green":
+                        opp.first_green_done = True
+                blk = _pick_target_block()
+                opp.target_block_id = blk.block_id if blk is not None else -1
+                opp.ai_phase = 0
+                opp.ai_timer_s = 0.0
+
+            if blk is None:
+                self._move_opp_toward(opp, 1500.0, 1500.0, dt_s, speed_scale=0.6)
+                return
+
+            goal_rect = opp_zone_cas if blk.label == "orange" else opp_zone_mat
+            gx, gy = goal_rect.cx, goal_rect.cy
+            vx, vy = gx - blk.x, gy - blk.y
+            vd = max(1.0, math.hypot(vx, vy))
+            ux, uy = vx / vd, vy / vd
+
+            if opp.ai_phase == 0:
+                # Stage 240 mm behind the block along the push line toward opponent's safe zone.
+                sx = _clamp(blk.x - ux * 240.0, 220.0, 2780.0)
+                sy = _clamp(blk.y - uy * 240.0, 220.0, 2780.0)
+                rem = self._move_opp_toward(opp, sx, sy, dt_s, speed_scale=1.0)
+                if rem < 65.0 or opp.ai_timer_s > 7.5:
+                    opp.ai_phase = 1
+                    opp.ai_timer_s = 0.0
+            else:
+                # Push block toward opponent's safe zone!
+                rem = self._move_opp_toward(opp, gx, gy, dt_s, speed_scale=0.85)
+                if rem < 170.0 or opp.ai_timer_s > 9.0:
+                    opp.target_block_id = -1
+                    opp.ai_phase = 0
+                    opp.ai_timer_s = 0.0
+            return
+
+        # Default waypoint-following modes (patrol, aggressive, zone_blocker, zone_harasser).
+        if not opp.waypoints:
+            return
+        tx, ty = opp.waypoints[opp.wp_idx]
+        dist = math.hypot(tx - opp.x, ty - opp.y)
+        if dist < 55.0:
             opp.wp_idx = (opp.wp_idx + 1) % len(opp.waypoints)
             tx, ty = opp.waypoints[opp.wp_idx]
-            dx, dy = tx - opp.x, ty - opp.y
-            dist = math.hypot(dx, dy)
-        if dist > 1e-3:
-            step = min(dist, opp.speed_mm_s * dt_s)
-            opp.theta = math.atan2(dy, dx)
-            nx = opp.x + (dx / dist) * step
-            ny = opp.y + (dy / dist) * step
-            # Keep opponent away from colliding through walls.
-            opp.x = _clamp(nx, opp.radius + 20.0, ARENA_SIZE_MM - opp.radius - 20.0)
-            opp.y = _clamp(ny, opp.radius + 20.0, ARENA_SIZE_MM - opp.radius - 20.0)
+        self._move_opp_toward(opp, tx, ty, dt_s, speed_scale=1.0)
 
     def step_physics(
         self,
@@ -748,124 +1249,186 @@ class Arena2D:
         if math.hypot(self.robot.x - self.trajectory[-1][0], self.robot.y - self.trajectory[-1][1]) >= 18.0:
             self.trajectory.append((self.robot.x, self.robot.y))
 
-        # 4. Carry friction for blocks seated inside the corral when robot moves/turns.
-        c_prev, s_prev = math.cos(prev_theta), math.sin(prev_theta)
-        c_now, s_now = math.cos(self.robot.theta), math.sin(self.robot.theta)
-        for b in self.blocks:
-            # Floor friction damps free block sliding quickly on competition mat.
-            b.x += b.vx * dt_s
-            b.y += b.vy * dt_s
-            b.vx *= 0.45
-            b.vy *= 0.45
-
-            # Check if block was inside corral pocket before this step: apply mild floor-carry coupling
-            # when gate is closed so blocks ride smoothly during in-place turns.
-            if gate_closed_phys:
-                dxp = b.x - prev_x
-                dyp = b.y - prev_y
-                lxp = dxp * c_prev + dyp * s_prev
-                lyp = -dxp * s_prev + dyp * c_prev
-                if (
-                    g.chassis_front_mm - 5.0 <= lxp <= g.corral_front_mm + 5.0
-                    and abs(lyp) <= g.corral_inner_half_w_mm + 5.0
-                ):
-                    target_wx = self.robot.x + lxp * c_now - lyp * s_now
-                    target_wy = self.robot.y + lxp * s_now + lyp * c_now
-                    b.x += 0.65 * (target_wx - b.x)
-                    b.y += 0.65 * (target_wy - b.y)
-
-        # 5. Iterative rigid-body contact resolution (robot hull + corral wings + closed gate vs blocks,
-        #    block vs block, opponent vs block, purple ramp slope repulsion, arena walls).
+        # 4 & 5. Substepped 2D rigid-body contact resolution (asymmetric blue+orange corral vs
+        #        oriented 50x50 mm square blocks, block vs block, opponent vs block, arena walls).
+        #        Fixed left bar (85 mm + 20 mm inward hook) is ALWAYS at ground height.
+        #        Movable L-shaped right+front bar (100 mm x 150 mm) is present ONLY when gate is closed.
+        y_l = g.left_wall_y_inner
+        y_r = g.right_wall_y_inner
+        t = g.corral_bar_thick_mm
         boxes_local = [
             (g.chassis_rear_mm, -g.chassis_half_w_mm, g.chassis_front_mm, g.chassis_half_w_mm),
-            (
-                g.chassis_front_mm,
-                g.corral_inner_half_w_mm,
-                g.corral_front_mm,
-                g.corral_inner_half_w_mm + g.corral_wing_thick_mm,
-            ),
-            (
-                g.chassis_front_mm,
-                -(g.corral_inner_half_w_mm + g.corral_wing_thick_mm),
-                g.corral_front_mm,
-                -g.corral_inner_half_w_mm,
-            ),
+            # Fixed left bar (always down)
+            (g.chassis_front_mm, y_l, g.left_hook_x_outer, y_l + t),
+            # Fixed front-left inward hook (~20 mm rightward, always down)
+            (g.left_hook_x_inner, y_l - g.left_hook_inward_mm, g.left_hook_x_outer, y_l + t),
         ]
         if gate_closed_phys:
+            # Movable L-shaped right wall + front cross-bar (single pitch servo, drop together)
+            boxes_local.append((g.chassis_front_mm, y_r - t, g.front_bar_x_outer, y_r))
             boxes_local.append(
-                (
-                    g.corral_front_mm - 6.0,
-                    -g.corral_inner_half_w_mm,
-                    g.corral_front_mm + 6.0,
-                    g.corral_inner_half_w_mm,
-                )
+                (g.corral_front_mm, y_r - t, g.front_bar_x_outer, y_r + g.front_bar_clear_len_mm)
             )
 
-        pushed_blocks = 0
-        for it in range(8):
+        n_sub = 2
+        sub_dt = dt_s / float(n_sub)
+        step_dx = self.robot.x - prev_x
+        step_dy = self.robot.y - prev_y
+        step_dtheta = _wrap_angle(self.robot.theta - prev_theta)
+        pushed_block_ids: set[int] = set()
+        step_ego_touched: set[int] = set()
+        step_opp_touched: set[int] = set()
+        n_blk = len(self.blocks)
+
+        for sub in range(1, n_sub + 1):
+            frac = sub / float(n_sub)
+            rx_sub = prev_x + step_dx * frac
+            ry_sub = prev_y + step_dy * frac
+            rth_sub = _wrap_angle(prev_theta + step_dtheta * frac)
+            c_sub, s_sub = math.cos(rth_sub), math.sin(rth_sub)
+
+            pre_states = []
             for b in self.blocks:
-                # Robot body vs block in robot local frame.
-                dx = b.x - self.robot.x
-                dy = b.y - self.robot.y
-                lx = dx * c_now + dy * s_now
-                ly = -dx * s_now + dy * c_now
-                hit_any = False
-                for bx1, by1, bx2, by2 in boxes_local:
-                    nlx, nly, hit = _push_circle_out_of_local_box(lx, ly, b.radius, bx1, by1, bx2, by2)
-                    if hit:
-                        lx, ly = nlx, nly
-                        hit_any = True
-                if hit_any:
-                    if it == 0:
-                        pushed_blocks += 1
-                    new_wx = self.robot.x + lx * c_now - ly * s_now
-                    new_wy = self.robot.y + lx * s_now + ly * c_now
-                    if it == 0:
-                        b.vx = (new_wx - b.x) / max(1e-3, dt_s) * 0.25
-                        b.vy = (new_wy - b.y) / max(1e-3, dt_s) * 0.25
-                    b.x, b.y = new_wx, new_wy
+                # Dry competition-mat friction damps free sliding & spin quickly.
+                b.x += b.vx * sub_dt
+                b.y += b.vy * sub_dt
+                b.phi = _wrap_angle(b.phi + b.omega * sub_dt)
+                b.vx *= 0.40
+                b.vy *= 0.40
+                b.omega *= 0.30
+                pre_states.append((b.x, b.y, b.phi))
 
-                # Opponent vs block.
-                if self.opponent.active:
-                    odx = b.x - self.opponent.x
-                    ody = b.y - self.opponent.y
-                    od = math.hypot(odx, ody)
-                    min_d = b.radius + self.opponent.radius
-                    if od < min_d:
-                        nx, ny = (odx / od, ody / od) if od > 1e-6 else (1.0, 0.0)
-                        b.x = self.opponent.x + nx * min_d
-                        b.y = self.opponent.y + ny * min_d
-
-            # Block vs block collisions (fast AABB reject before sqrt).
-            n_blk = len(self.blocks)
+            # Broad-phase filter: only blocks within 300 mm of robot can contact robot walls.
+            near_robot_blocks = [
+                b
+                for b in self.blocks
+                if abs(b.x - rx_sub) < 300.0 and abs(b.y - ry_sub) < 300.0
+            ]
+            # Broad-phase pair list: only block pairs within 90 mm can collide during this substep.
+            near_pairs: List[Tuple[Block, Block]] = []
             for i in range(n_blk):
                 a = self.blocks[i]
-                ax, ay, ar = a.x, a.y, a.radius
+                ax, ay = a.x, a.y
                 for j in range(i + 1, n_blk):
-                    b = self.blocks[j]
-                    min_d = ar + b.radius
-                    dx = b.x - ax
-                    if dx >= min_d or dx <= -min_d:
-                        continue
-                    dy = b.y - ay
-                    if dy >= min_d or dy <= -min_d:
-                        continue
-                    d2 = dx * dx + dy * dy
-                    if d2 < min_d * min_d:
-                        d = math.sqrt(d2)
-                        nx, ny = (dx / d, dy / d) if d > 1e-6 else (1.0, 0.0)
-                        push = 0.5 * (min_d - d)
-                        ax -= nx * push
-                        ay -= ny * push
-                        a.x = ax
-                        a.y = ay
-                        b.x += nx * push
-                        b.y += ny * push
+                    bj = self.blocks[j]
+                    if abs(bj.x - ax) < 90.0 and abs(bj.y - ay) < 90.0:
+                        near_pairs.append((a, bj))
 
-            # Arena walls vs blocks.
-            for b in self.blocks:
-                b.x = _clamp(b.x, b.radius, ARENA_SIZE_MM - b.radius)
-                b.y = _clamp(b.y, b.radius, ARENA_SIZE_MM - b.radius)
+            for _ in range(6):
+                any_contact = False
+                for b in near_robot_blocks:
+                    # Robot body + asymmetric corral vs oriented square block in robot local frame.
+                    dx = b.x - rx_sub
+                    dy = b.y - ry_sub
+                    lx = dx * c_sub + dy * s_sub
+                    ly = -dx * s_sub + dy * c_sub
+                    lphi = _wrap_angle(b.phi - rth_sub)
+                    hit_any = False
+                    for bx1, by1, bx2, by2 in boxes_local:
+                        nlx, nly, nlphi, hit = _resolve_square_vs_local_aabb(
+                            lx, ly, b.radius, lphi, bx1, by1, bx2, by2
+                        )
+                        if hit:
+                            lx, ly, lphi = nlx, nly, nlphi
+                            hit_any = True
+                    if hit_any:
+                        any_contact = True
+                        pushed_block_ids.add(b.block_id)
+                        b.last_touched_by = "ego"
+                        step_ego_touched.add(b.block_id)
+                        b.x = rx_sub + lx * c_sub - ly * s_sub
+                        b.y = ry_sub + lx * s_sub + ly * c_sub
+                        b.phi = _wrap_angle(rth_sub + lphi)
+
+                # Opponent vs oriented square block (shape-accurate SAT: sharp wedge splits blocks laterally!).
+                if self.opponent.active:
+                    ox, oy = self.opponent.x, self.opponent.y
+                    co, so = math.cos(self.opponent.theta), math.sin(self.opponent.theta)
+                    is_wedge = self.opponent.shape == "wedge"
+                    opp_poly = self.opponent.local_polygon() if is_wedge else ()
+                    opp_boxes = () if is_wedge else self.opponent.local_collision_boxes()
+                    reach = 260.0
+                    for b in self.blocks:
+                        odx = b.x - ox
+                        ody = b.y - oy
+                        if abs(odx) >= reach or abs(ody) >= reach:
+                            continue
+                        blx = odx * co + ody * so
+                        bly = -odx * so + ody * co
+                        blphi = _wrap_angle(b.phi - self.opponent.theta)
+                        ohit = False
+                        if is_wedge:
+                            nblx, nbly, nblphi, ohit = _resolve_square_vs_convex_poly(
+                                blx, bly, b.radius, blphi, opp_poly
+                            )
+                            if ohit:
+                                blx, bly, blphi = nblx, nbly, nblphi
+                        else:
+                            for bx1, by1, bx2, by2 in opp_boxes:
+                                nblx, nbly, nblphi, h1 = _resolve_square_vs_local_aabb(
+                                    blx, bly, b.radius, blphi, bx1, by1, bx2, by2
+                                )
+                                if h1:
+                                    blx, bly, blphi = nblx, nbly, nblphi
+                                    ohit = True
+                        if ohit:
+                            any_contact = True
+                            b.last_touched_by = "opponent"
+                            step_opp_touched.add(b.block_id)
+                            b.x = ox + blx * co - bly * so
+                            b.y = oy + blx * so + bly * co
+                            b.phi = _wrap_angle(self.opponent.theta + blphi)
+
+                # Oriented square vs oriented square block collisions.
+                for a, bj in near_pairs:
+                    if _resolve_square_vs_square(a, bj):
+                        any_contact = True
+                        # Propagate push attribution across bulldozed block chains.
+                        if a.block_id in step_opp_touched and bj.block_id not in step_ego_touched:
+                            bj.last_touched_by = "opponent"
+                            step_opp_touched.add(bj.block_id)
+                        elif bj.block_id in step_opp_touched and a.block_id not in step_ego_touched:
+                            a.last_touched_by = "opponent"
+                            step_opp_touched.add(a.block_id)
+                        elif a.block_id in step_ego_touched and bj.block_id not in step_opp_touched:
+                            bj.last_touched_by = "ego"
+                            step_ego_touched.add(bj.block_id)
+                        elif bj.block_id in step_ego_touched and a.block_id not in step_opp_touched:
+                            a.last_touched_by = "ego"
+                            step_ego_touched.add(a.block_id)
+                        else:
+                            va2 = a.vx * a.vx + a.vy * a.vy
+                            vb2 = bj.vx * bj.vx + bj.vy * bj.vy
+                            if a.last_touched_by != "none" and va2 > vb2 + 100.0:
+                                bj.last_touched_by = a.last_touched_by
+                            elif bj.last_touched_by != "none" and vb2 > va2 + 100.0:
+                                a.last_touched_by = bj.last_touched_by
+
+                # Arena boundary walls vs oriented square blocks.
+                for b in self.blocks:
+                    if b.x < 40.0 or b.x > ARENA_SIZE_MM - 40.0 or b.y < 40.0 or b.y > ARENA_SIZE_MM - 40.0:
+                        ext = b.radius * (abs(math.cos(b.phi)) + abs(math.sin(b.phi)))
+                        b.x = _clamp(b.x, ext, ARENA_SIZE_MM - ext)
+                        b.y = _clamp(b.y, ext, ARENA_SIZE_MM - ext)
+
+                if not any_contact:
+                    break
+
+            # Transfer mild post-contact velocity & spin from substep impulse.
+            inv_sub_dt = 1.0 / max(1e-4, sub_dt)
+            for idx, b in enumerate(self.blocks):
+                px0, py0, pphi0 = pre_states[idx]
+                ddx = b.x - px0
+                ddy = b.y - py0
+                ddphi = _wrap_angle(b.phi - pphi0)
+                if ddx * ddx + ddy * ddy > 1e-4:
+                    b.vx = 0.22 * ddx * inv_sub_dt
+                    b.vy = 0.22 * ddy * inv_sub_dt
+                if abs(ddphi) > 1e-4:
+                    b.omega = 0.20 * ddphi * inv_sub_dt
+
+        pushed_blocks = len(pushed_block_ids)
+        c_now, s_now = math.cos(self.robot.theta), math.sin(self.robot.theta)
 
         # 6. Purple 20 mm triangular ramp ridge gravity effect on blocks sitting ON the slope.
         repel_mm = self.profile.ramp_slope_repel_mps * 1000.0 * dt_s
@@ -896,13 +1459,23 @@ class Arena2D:
             base_load += 0.12
         if fb.on_purple_ramp:
             base_load += self.profile.ramp_drag_nm
+        if fb.opponent_collided:
+            # Realistic physical crash load + lateral yaw shove felt by onboard motors & BMI088 IMU
+            # even when YOLO cannot visually identify the opponent robot!
+            base_load += 0.45
         fb.ext_load_right_nm = base_load
         fb.ext_load_left_nm = base_load
 
-        # Yaw disturbance: persistent track asymmetry + transient speed bump kick.
+        # Yaw disturbance: persistent track asymmetry + transient speed bump kick + opponent shove.
         yaw_dist = self._drift_sign * self.profile.heading_drift_rad_s
         if fb.on_speed_bump and abs(vx_mps) > 0.02:
             yaw_dist += self.rng.uniform(-self.profile.bump_yaw_kick_rad_s, self.profile.bump_yaw_kick_rad_s)
+        if fb.opponent_collided:
+            # Shove yaw direction away from side of impact.
+            odx = self.opponent.x - self.robot.x
+            ody = self.opponent.y - self.robot.y
+            side_y = -odx * s_now + ody * c_now
+            yaw_dist += (-1.15 if side_y >= 0.0 else 1.15)
         fb.yaw_drift_rad_s = yaw_dist
 
         # Random track/corral snag injection in dirty_stress / adversarial profiles.

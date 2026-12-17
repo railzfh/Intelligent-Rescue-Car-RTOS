@@ -92,6 +92,23 @@ struct SilInstance
     bool hardware_ready = true;
     uint32_t pre_match_rx_fences = 0U;
 
+    // Optional simulation-only tactical experiment override (inactive by default -> unmodified firmware).
+    bool ovr_active = false;
+    bool ovr_gate_closed = false;
+    bool ovr_camera_near = false;
+    uint16_t ovr_pitch_us = 0U; // 0 -> use ovr_camera_near ? kPitchNearUs : kPitchFarUs
+    float ovr_vx_mps = 0.0f;
+    float ovr_omega_rad_s = 0.0f;
+    bool enable_turn_pi = false;
+    bool turn_pi_active = false;
+    bool turn_pi_done = false;
+    bool turn_pi_aborted = false;
+    float turn_pi_target_yaw = 0.0f;
+    float turn_pi_max_omega = 0.95f;
+    uint32_t turn_pi_deadline_ms = 0U;
+    uint8_t fast_exit_mode = 0U; // 0=none, 1=finish INSPECT Sub0->Sub1, 2=finish BACK_OUT->SEARCH, 3=abort INSPECT->SEARCH
+    float drop_push_min_m = 0.0f; // 0 -> unmodified mission push distance; >0 -> enforce minimum push distance in DROP_OPEN_AND_PUSH
+
     SilInstance()
         : mission(Struct_Mission_Config{}),
           chassis(Make_Chassis_Config(), kLadrcB0, kLadrcB0)
@@ -128,11 +145,14 @@ struct SilInstance
 
     uint16_t Build_Telemetry_Status_Flags() const
     {
-        const uint16_t pub_gate_us = mission.Is_Gate_Closed_Cmd() ? kGateClosedUs : kGateOpenUs;
-        const bool pub_pitch_tracking = mission.Is_Pitch_Track_Active();
+        const bool eff_gate_cmd = ovr_active ? ovr_gate_closed : mission.Is_Gate_Closed_Cmd();
+        const bool eff_cam_near = ovr_active ? ovr_camera_near : mission.Is_Camera_Near_Cmd();
+        const uint16_t pub_gate_us = eff_gate_cmd ? kGateClosedUs : kGateOpenUs;
+        const bool pub_pitch_tracking = (!ovr_active) && mission.Is_Pitch_Track_Active();
         const uint16_t pub_pitch_us =
-            pub_pitch_tracking ? mission.Get_Pitch_Track_Us()
-                               : (mission.Is_Camera_Near_Cmd() ? kPitchNearUs : kPitchFarUs);
+            ovr_active ? ((ovr_pitch_us != 0U) ? ovr_pitch_us : (ovr_camera_near ? kPitchNearUs : kPitchFarUs))
+                       : (pub_pitch_tracking ? mission.Get_Pitch_Track_Us()
+                                             : (eff_cam_near ? kPitchNearUs : kPitchFarUs));
 
         uint16_t flags = 0U;
         if (mission.Is_Config_Locked()) { flags |= TEL_FLAG_CONFIG_LOCKED; }
@@ -142,12 +162,12 @@ struct SilInstance
         }
         if (mission.Is_Vision_Fresh(now_ms) && uart_rx_healthy) { flags |= TEL_FLAG_VISION_FRESH; }
         if (mission.Is_First_Green_Unlocked()) { flags |= TEL_FLAG_FIRST_GREEN_UNLOCKED; }
-        if (mission.Is_Gate_Closed_Cmd()) { flags |= TEL_FLAG_GATE_CLOSED; }
+        if (eff_gate_cmd) { flags |= TEL_FLAG_GATE_CLOSED; }
         if (gate_servo.Is_Settled() && gate_servo.Get_Target_Us() == pub_gate_us)
         {
             flags |= TEL_FLAG_GATE_SETTLED;
         }
-        if (mission.Is_Camera_Near_Cmd()) { flags |= TEL_FLAG_CAMERA_NEAR; }
+        if (eff_cam_near) { flags |= TEL_FLAG_CAMERA_NEAR; }
         if (pub_pitch_tracking || (pitch_servo.Is_Settled() && pitch_servo.Get_Target_Us() == pub_pitch_us))
         {
             flags |= TEL_FLAG_CAMERA_SETTLED;
@@ -295,6 +315,44 @@ SIL_EXPORT uint8_t sil_on_vision_state(void *handle, const SilVisionStateC *vis_
     return inst->mission.On_Vision_State(vis, inst->now_ms) ? 1U : 0U;
 }
 
+struct SilTacticOverrideC
+{
+    uint8_t active;
+    uint8_t gate_closed;
+    uint8_t camera_near;
+    uint8_t enable_turn_pi;
+    uint16_t pitch_us;
+    uint8_t fast_exit_mode; // 0=none, 1=finish INSPECT Sub0->Sub1, 2=finish BACK_OUT->SEARCH, 3=abort INSPECT->SEARCH
+    uint8_t _pad0;
+    float vx_mps;
+    float omega_rad_s;
+    float drop_push_min_m;
+};
+
+SIL_EXPORT void sil_set_tactic_override(void *handle, const SilTacticOverrideC *ovr)
+{
+    if (!handle || !ovr) { return; }
+    auto *inst = static_cast<SilInstance *>(handle);
+    inst->ovr_active = (ovr->active != 0U);
+    inst->ovr_gate_closed = (ovr->gate_closed != 0U);
+    inst->ovr_camera_near = (ovr->camera_near != 0U);
+    inst->enable_turn_pi = (ovr->enable_turn_pi != 0U);
+    inst->ovr_pitch_us = ovr->pitch_us;
+    inst->ovr_vx_mps = ovr->vx_mps;
+    inst->ovr_omega_rad_s = ovr->omega_rad_s;
+    inst->drop_push_min_m = ovr->drop_push_min_m;
+    if (ovr->fast_exit_mode != 0U)
+    {
+        inst->fast_exit_mode = ovr->fast_exit_mode;
+    }
+    if (inst->ovr_active)
+    {
+        inst->turn_pi_active = false;
+        inst->turn_pi_done = false;
+        inst->turn_pi_aborted = false;
+    }
+}
+
 SIL_EXPORT void sil_step(void *handle, uint32_t dt_ms, const SilPlantEnvC *env_in, SilStepOutputC *out)
 {
     if (!handle || !out) { return; }
@@ -348,71 +406,255 @@ SIL_EXPORT void sil_step(void *handle, uint32_t dt_ms, const SilPlantEnvC *env_i
             pitch_tracking_prev ? inst->mission.Get_Pitch_Track_Us()
                                 : (inst->mission.Is_Camera_Near_Cmd() ? kPitchNearUs : kPitchFarUs);
 
-        Struct_Mission_Inputs min{};
-        min.now_ms = inst->now_ms;
-        min.hardware_ready = inst->hardware_ready;
-        min.can_launch = inst->hardware_ready && wheels_still && inst->uart_rx_healthy;
-        min.uart_rx_healthy = inst->uart_rx_healthy;
-        min.button_pressed = (tick == 0U) && (env.button_pressed != 0U);
-        min.chassis_active = inst->chassis.Is_Active();
-        min.wheels_still = wheels_still;
-        min.chassis_motion_done = inst->chassis.Is_Motion_Done();
-        min.chassis_motion_aborted = inst->chassis.Is_Motion_Aborted();
-        min.chassis_stalled = inst->chassis.Is_Stalled();
-        min.gate_settled =
-            inst->gate_servo.Is_Settled() && (inst->gate_servo.Get_Target_Us() == desired_gate_us);
-        min.camera_settled =
-            pitch_tracking_prev ||
-            (inst->pitch_servo.Is_Settled() && (inst->pitch_servo.Get_Target_Us() == desired_pitch_us));
-        min.forward_delta_m = forward_delta_m;
-        min.yaw_delta_rad = yaw_delta_rad;
-        min.motor_feedback_seq[0] = inst->motor_fb_seq[0];
-        min.motor_feedback_seq[1] = inst->motor_fb_seq[1];
-        min.motor_feedback_ms[0] = inst->motor_fb_ms[0];
-        min.motor_feedback_ms[1] = inst->motor_fb_ms[1];
-        min.use_motor_feedback_seq = true;
-
-        const Enum_Mission_State prev_st = inst->mission.Get_State();
-        const Struct_Mission_Output cmd = inst->mission.Update(min);
-        last_cmd = cmd;
-        const Enum_Mission_State cur_st = inst->mission.Get_State();
-        if (cur_st != prev_st && out->trans_count < 8U)
+        // Optional clean state handoff when a simulation tactical maneuver returns control to mission.
+        if (!inst->ovr_active && inst->fast_exit_mode != 0U)
         {
-            out->trans_from[out->trans_count] = static_cast<uint8_t>(prev_st);
-            out->trans_to[out->trans_count] = static_cast<uint8_t>(cur_st);
-            out->trans_ms[out->trans_count] = inst->now_ms;
-            out->trans_count += 1U;
+            const Enum_Mission_State cur_m = inst->mission.Get_State();
+            if (inst->fast_exit_mode == 1U && cur_m == MISSION_INSPECT_CORRAL)
+            {
+                // Advance INSPECT_CORRAL Sub 0 -> Sub 1 without repeating the 8 cm creep.
+                Struct_Mission_Inputs fin{};
+                fin.now_ms = inst->now_ms;
+                fin.hardware_ready = inst->hardware_ready;
+                fin.can_launch = true;
+                fin.uart_rx_healthy = true;
+                fin.chassis_active = false;
+                fin.wheels_still = true;
+                fin.chassis_motion_done = true;
+                fin.gate_settled = true;
+                fin.camera_settled = true;
+                fin.use_motor_feedback_seq = false;
+                inst->mission.Update(fin);
+                inst->chassis.Emergency_Stop();
+                inst->fast_exit_mode = 0U;
+            }
+            else if (inst->fast_exit_mode == 2U && cur_m == MISSION_BACK_OUT_SEPARATE)
+            {
+                // Step BACK_OUT_SEPARATE cleanly through zero-motion transitions -> SEARCH_TARGET.
+                for (int k = 0; k < 8 && inst->mission.Get_State() == MISSION_BACK_OUT_SEPARATE; ++k)
+                {
+                    Struct_Mission_Inputs fin{};
+                    fin.now_ms = inst->now_ms;
+                    fin.hardware_ready = inst->hardware_ready;
+                    fin.can_launch = true;
+                    fin.uart_rx_healthy = true;
+                    fin.chassis_active = false;
+                    fin.wheels_still = true;
+                    fin.chassis_motion_done = true;
+                    fin.gate_settled = true;
+                    fin.camera_settled = true;
+                    fin.motor_feedback_seq[0] = inst->motor_fb_seq[0] + static_cast<uint32_t>(k + 2);
+                    fin.motor_feedback_seq[1] = inst->motor_fb_seq[1] + static_cast<uint32_t>(k + 2);
+                    fin.motor_feedback_ms[0] = inst->now_ms;
+                    fin.motor_feedback_ms[1] = inst->now_ms;
+                    fin.use_motor_feedback_seq = false;
+                    inst->mission.Update(fin);
+                }
+                inst->chassis.Emergency_Stop();
+                inst->fast_exit_mode = 0U;
+            }
+            else if (inst->fast_exit_mode == 3U &&
+                     (cur_m == MISSION_INSPECT_CORRAL || cur_m == MISSION_BACK_OUT_SEPARATE))
+            {
+                // Cleanly abort INSPECT_CORRAL (with caller's monotonic reject frame) -> BACK_OUT -> SEARCH in 0 ms.
+                for (int k = 0;
+                     k < 12 &&
+                     (inst->mission.Get_State() == MISSION_INSPECT_CORRAL ||
+                      inst->mission.Get_State() == MISSION_BACK_OUT_SEPARATE);
+                     ++k)
+                {
+                    Struct_Mission_Inputs fin{};
+                    fin.now_ms = inst->now_ms;
+                    fin.hardware_ready = inst->hardware_ready;
+                    fin.can_launch = true;
+                    fin.uart_rx_healthy = true;
+                    fin.chassis_active = false;
+                    fin.wheels_still = true;
+                    fin.chassis_motion_done = true;
+                    fin.gate_settled = true;
+                    fin.camera_settled = true;
+                    fin.motor_feedback_seq[0] = inst->motor_fb_seq[0] + static_cast<uint32_t>(k + 2);
+                    fin.motor_feedback_seq[1] = inst->motor_fb_seq[1] + static_cast<uint32_t>(k + 2);
+                    fin.motor_feedback_ms[0] = inst->now_ms;
+                    fin.motor_feedback_ms[1] = inst->now_ms;
+                    fin.use_motor_feedback_seq = false;
+                    inst->mission.Update(fin);
+                }
+                inst->chassis.Emergency_Stop();
+                inst->fast_exit_mode = 0U;
+            }
+            else if (inst->fast_exit_mode == 4U &&
+                     (cur_m == MISSION_DROP_OPEN_AND_PUSH || cur_m == MISSION_DROP_BACKOUT_VERIFY))
+            {
+                // Cleanly finalize a simulation closed-gate drop push + open-gate backout + 150-deg turn
+                // through firmware's real delivery accounting & first_green_unlocked -> SEARCH_TARGET.
+                for (int k = 0;
+                     k < 12 &&
+                     (inst->mission.Get_State() == MISSION_DROP_OPEN_AND_PUSH ||
+                      inst->mission.Get_State() == MISSION_DROP_BACKOUT_VERIFY);
+                     ++k)
+                {
+                    Struct_Mission_Inputs fin{};
+                    fin.now_ms = inst->now_ms;
+                    fin.hardware_ready = inst->hardware_ready;
+                    fin.can_launch = true;
+                    fin.uart_rx_healthy = true;
+                    fin.chassis_active = false;
+                    fin.wheels_still = true;
+                    fin.chassis_motion_done = true;
+                    fin.gate_settled = true;
+                    fin.camera_settled = true;
+                    fin.motor_feedback_seq[0] = inst->motor_fb_seq[0] + static_cast<uint32_t>(k + 2);
+                    fin.motor_feedback_seq[1] = inst->motor_fb_seq[1] + static_cast<uint32_t>(k + 2);
+                    fin.motor_feedback_ms[0] = inst->now_ms;
+                    fin.motor_feedback_ms[1] = inst->now_ms;
+                    fin.use_motor_feedback_seq = false;
+                    inst->mission.Update(fin);
+                }
+                inst->chassis.Emergency_Stop();
+                inst->fast_exit_mode = 0U;
+            }
+            else
+            {
+                inst->fast_exit_mode = 0U;
+            }
         }
-        if (inst->mission.Consume_Pre_Match_Rx_Fence())
+
+        // Update optional BMI088 yaw-rate PI turn controller before mission polls chassis flags.
+        if (!inst->ovr_active && inst->turn_pi_active)
         {
-            inst->pre_match_rx_fences += 1U;
-            fenced_any = true;
+            const float err = inst->turn_pi_target_yaw - inst->imu_heading_rad;
+            if (std::fabs(err) <= 0.05f)
+            {
+                inst->turn_pi_active = false;
+                inst->turn_pi_done = true;
+                inst->chassis.Request_Stop(inst->now_ms);
+            }
+            else if (static_cast<int32_t>(inst->now_ms - inst->turn_pi_deadline_ms) >= 0)
+            {
+                inst->turn_pi_active = false;
+                inst->turn_pi_aborted = true;
+                inst->chassis.Request_Stop(inst->now_ms);
+            }
+            else
+            {
+                const float mag = std::clamp(0.25f + 2.4f * std::fabs(err), 0.25f, inst->turn_pi_max_omega);
+                const float w_cmd = (err >= 0.0f) ? mag : -mag;
+                inst->chassis.Set_Velocity(0.0f, w_cmd, inst->wheel_speed, inst->now_ms);
+            }
         }
 
-        // Mirrors Drive_Compute_Chassis_Torque_Locked.
-        switch (cmd.drive_action)
+        Struct_Mission_Output cmd{};
+        if (inst->ovr_active)
         {
-        case DRIVE_ACTION_VELOCITY:
+            cmd.drive_action = DRIVE_ACTION_VELOCITY;
+            cmd.linear_mps = inst->ovr_vx_mps;
+            cmd.angular_rad_s = inst->ovr_omega_rad_s;
+            cmd.gate_closed = inst->ovr_gate_closed;
+            cmd.camera_near = inst->ovr_camera_near;
+            cmd.pitch_track_active = (inst->ovr_pitch_us != 0U);
+            cmd.pitch_track_us = inst->ovr_pitch_us;
+            last_cmd = cmd;
             inst->chassis.Set_Velocity(cmd.linear_mps, cmd.angular_rad_s, inst->wheel_speed, inst->now_ms);
-            break;
-        case DRIVE_ACTION_START_DISTANCE:
-            inst->chassis.Start_Distance(cmd.distance_m, cmd.speed_mps, inst->wheel_angle, inst->wheel_speed,
-                                         inst->imu_heading_rad, inst->now_ms, cmd.motion_timeout_ms);
-            break;
-        case DRIVE_ACTION_START_TURN:
-            inst->chassis.Start_Turn(cmd.delta_yaw_rad, cmd.angular_rad_s, inst->wheel_speed,
-                                     inst->imu_heading_rad, inst->now_ms, cmd.motion_timeout_ms);
-            break;
-        case DRIVE_ACTION_SOFT_STOP:
-            inst->chassis.Request_Stop(inst->now_ms);
-            break;
-        case DRIVE_ACTION_EMERGENCY_STOP:
-        case DRIVE_ACTION_IDLE:
-            inst->chassis.Emergency_Stop();
-            break;
-        case DRIVE_ACTION_KEEP:
-        default:
-            break;
+        }
+        else
+        {
+            Struct_Mission_Inputs min{};
+            min.now_ms = inst->now_ms;
+            min.hardware_ready = inst->hardware_ready;
+            min.can_launch = inst->hardware_ready && wheels_still && inst->uart_rx_healthy;
+            min.uart_rx_healthy = inst->uart_rx_healthy;
+            min.button_pressed = (tick == 0U) && (env.button_pressed != 0U);
+            min.chassis_active = inst->turn_pi_active || inst->chassis.Is_Active();
+            min.wheels_still = wheels_still;
+            min.chassis_motion_done = inst->turn_pi_done || inst->chassis.Is_Motion_Done();
+            min.chassis_motion_aborted = inst->turn_pi_aborted || inst->chassis.Is_Motion_Aborted();
+            min.chassis_stalled = inst->chassis.Is_Stalled();
+            min.gate_settled =
+                inst->gate_servo.Is_Settled() && (inst->gate_servo.Get_Target_Us() == desired_gate_us);
+            min.camera_settled =
+                pitch_tracking_prev ||
+                (inst->pitch_servo.Is_Settled() && (inst->pitch_servo.Get_Target_Us() == desired_pitch_us));
+            min.forward_delta_m = forward_delta_m;
+            min.yaw_delta_rad = yaw_delta_rad;
+            min.motor_feedback_seq[0] = inst->motor_fb_seq[0];
+            min.motor_feedback_seq[1] = inst->motor_fb_seq[1];
+            min.motor_feedback_ms[0] = inst->motor_fb_ms[0];
+            min.motor_feedback_ms[1] = inst->motor_fb_ms[1];
+            min.use_motor_feedback_seq = true;
+
+            const Enum_Mission_State prev_st = inst->mission.Get_State();
+            cmd = inst->mission.Update(min);
+            last_cmd = cmd;
+            const Enum_Mission_State cur_st = inst->mission.Get_State();
+            if (cur_st != prev_st && out->trans_count < 8U)
+            {
+                out->trans_from[out->trans_count] = static_cast<uint8_t>(prev_st);
+                out->trans_to[out->trans_count] = static_cast<uint8_t>(cur_st);
+                out->trans_ms[out->trans_count] = inst->now_ms;
+                out->trans_count += 1U;
+            }
+            if (inst->mission.Consume_Pre_Match_Rx_Fence())
+            {
+                inst->pre_match_rx_fences += 1U;
+                fenced_any = true;
+            }
+
+            if (cmd.drive_action != DRIVE_ACTION_KEEP)
+            {
+                inst->turn_pi_done = false;
+                inst->turn_pi_aborted = false;
+                if (cmd.drive_action != DRIVE_ACTION_START_TURN)
+                {
+                    inst->turn_pi_active = false;
+                }
+            }
+
+            // Mirrors Drive_Compute_Chassis_Torque_Locked.
+            switch (cmd.drive_action)
+            {
+            case DRIVE_ACTION_VELOCITY:
+                inst->chassis.Set_Velocity(cmd.linear_mps, cmd.angular_rad_s, inst->wheel_speed, inst->now_ms);
+                break;
+            case DRIVE_ACTION_START_DISTANCE:
+            {
+                float dist_m = cmd.distance_m;
+                if (inst->drop_push_min_m > 0.0f && cur_st == MISSION_DROP_OPEN_AND_PUSH && dist_m > 0.0f)
+                {
+                    dist_m = std::max(dist_m, inst->drop_push_min_m);
+                }
+                inst->chassis.Start_Distance(dist_m, cmd.speed_mps, inst->wheel_angle, inst->wheel_speed,
+                                             inst->imu_heading_rad, inst->now_ms, cmd.motion_timeout_ms);
+                break;
+            }
+            case DRIVE_ACTION_START_TURN:
+                if (inst->enable_turn_pi)
+                {
+                    inst->turn_pi_active = true;
+                    inst->turn_pi_done = false;
+                    inst->turn_pi_aborted = false;
+                    inst->turn_pi_target_yaw = inst->imu_heading_rad + cmd.delta_yaw_rad;
+                    inst->turn_pi_max_omega = std::max(0.35f, std::fabs(cmd.angular_rad_s));
+                    inst->turn_pi_deadline_ms =
+                        inst->now_ms + ((cmd.motion_timeout_ms > 0U) ? cmd.motion_timeout_ms : 4000U);
+                }
+                else
+                {
+                    inst->chassis.Start_Turn(cmd.delta_yaw_rad, cmd.angular_rad_s, inst->wheel_speed,
+                                             inst->imu_heading_rad, inst->now_ms, cmd.motion_timeout_ms);
+                }
+                break;
+            case DRIVE_ACTION_SOFT_STOP:
+                inst->chassis.Request_Stop(inst->now_ms);
+                break;
+            case DRIVE_ACTION_EMERGENCY_STOP:
+            case DRIVE_ACTION_IDLE:
+                inst->chassis.Emergency_Stop();
+                break;
+            case DRIVE_ACTION_KEEP:
+            default:
+                break;
+            }
         }
 
         const float measured_yaw_rate = inst->imu_yaw_rate_rad_s + env.gyro_bias_rad_s + env.gyro_noise_rad_s;
@@ -541,9 +783,9 @@ SIL_EXPORT void sil_step(void *handle, uint32_t dt_ms, const SilPlantEnvC *env_i
     out->mission_state = static_cast<uint8_t>(inst->mission.Get_State());
     out->chassis_mode = static_cast<uint8_t>(inst->chassis.Get_Mode());
     out->drive_action = static_cast<uint8_t>(last_cmd.drive_action);
-    out->gate_closed_cmd = inst->mission.Is_Gate_Closed_Cmd() ? 1U : 0U;
-    out->camera_near_cmd = inst->mission.Is_Camera_Near_Cmd() ? 1U : 0U;
-    out->pitch_track_active = inst->mission.Is_Pitch_Track_Active() ? 1U : 0U;
+    out->gate_closed_cmd = (inst->ovr_active ? inst->ovr_gate_closed : inst->mission.Is_Gate_Closed_Cmd()) ? 1U : 0U;
+    out->camera_near_cmd = (inst->ovr_active ? inst->ovr_camera_near : inst->mission.Is_Camera_Near_Cmd()) ? 1U : 0U;
+    out->pitch_track_active = ((!inst->ovr_active) && inst->mission.Is_Pitch_Track_Active()) ? 1U : 0U;
     out->gate_settled = ((tel_flags & TEL_FLAG_GATE_SETTLED) != 0U) ? 1U : 0U;
     out->camera_settled = ((tel_flags & TEL_FLAG_CAMERA_SETTLED) != 0U) ? 1U : 0U;
     out->stalled = inst->chassis.Is_Stalled() ? 1U : 0U;

@@ -116,25 +116,50 @@ def render_composite_frame(sim: SilSimulator, snap: SimFrameSnapshot, speed: flo
         pts = np.array([_w2p(x, y, arena_px) for x, y in traj[-600:]], dtype=np.int32)
         cv2.polylines(left, [pts], False, (190, 165, 95), 1, cv2.LINE_AA)
 
-    # 5. Blocks (50x50 mm cubes).
+    # 5. Blocks (oriented 50x50 mm cubes).
     for blk in sim.arena.blocks:
-        p = _w2p(blk.x, blk.y, arena_px)
-        half_px = max(3, int(round(blk.radius * arena_px / ARENA_SIZE_MM)))
+        bc, bs = math.cos(blk.phi), math.sin(blk.phi)
+        h = blk.radius
+        pts = np.array(
+            [
+                _w2p(blk.x - h * bc + h * bs, blk.y - h * bs - h * bc, arena_px),
+                _w2p(blk.x + h * bc + h * bs, blk.y + h * bs - h * bc, arena_px),
+                _w2p(blk.x + h * bc - h * bs, blk.y + h * bs + h * bc, arena_px),
+                _w2p(blk.x - h * bc - h * bs, blk.y - h * bs + h * bc, arena_px),
+            ],
+            dtype=np.int32,
+        )
         col = _BLOCK_BGR.get(blk.label, (120, 120, 120))
-        cv2.rectangle(left, (p[0] - half_px, p[1] - half_px), (p[0] + half_px, p[1] + half_px), col, -1)
+        cv2.fillPoly(left, [pts], col)
         border = (0, 0, 200) if blk.label == "cyan" else (25, 25, 25)
-        cv2.rectangle(left, (p[0] - half_px, p[1] - half_px), (p[0] + half_px, p[1] + half_px), border, 1)
+        cv2.polylines(left, [pts], True, border, 1, cv2.LINE_AA)
 
-    # 6. Opponent robot (if active).
+    # 6. Opponent robot (if active — shape-accurate polygon: wedge / wide_plow / box).
     opp = sim.arena.opponent
     if opp.active:
+        oc, os_ = math.cos(opp.theta), math.sin(opp.theta)
+        opoly = np.array(
+            [_w2p(opp.x + lx * oc - ly * os_, opp.y + lx * os_ + ly * oc, arena_px) for lx, ly in opp.local_polygon()],
+            dtype=np.int32,
+        )
+        opp_col = (
+            (180, 45, 165)
+            if opp.shape == "wedge"
+            else (
+                (45, 115, 175)
+                if opp.shape == "wide_plow"
+                else ((105, 115, 125) if opp.mode == "stuck_mid" else (140, 50, 120))
+            )
+        )
+        cv2.fillPoly(left, [opoly], opp_col)
+        cv2.polylines(left, [opoly], True, (35, 10, 45), 2, cv2.LINE_AA)
         op = _w2p(opp.x, opp.y, arena_px)
-        orad = int(round(opp.radius * arena_px / ARENA_SIZE_MM))
-        cv2.circle(left, op, orad, (140, 50, 120), -1)
-        cv2.circle(left, op, orad, (50, 10, 50), 2)
-        tip = _w2p(opp.x + 150.0 * math.cos(opp.theta), opp.y + 150.0 * math.sin(opp.theta), arena_px)
+        tip = _w2p(opp.x + 145.0 * oc, opp.y + 145.0 * os_, arena_px)
         cv2.line(left, op, tip, (255, 255, 255), 2)
-        cv2.putText(left, "OPP", (op[0] - 14, op[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1)
+        tag = "STK" if opp.mode == "stuck_mid" else {"wedge": "WDG", "wide_plow": "PLW"}.get(opp.shape, "OPP")
+        cv2.putText(left, tag, (op[0] - 14, op[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 255, 255), 1)
+        if sim.profile.opponent_detect_prob <= 0.0:
+            cv2.putText(left, "YOLO-BLIND", (op[0] - 32, op[1] - 24), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (60, 40, 210), 1)
 
     # 7. Ego robot (camera FOV frustum + chassis + corral wings + live gate bar).
     r = sim.arena.robot
@@ -174,28 +199,37 @@ def render_composite_frame(sim: SilSimulator, snap: SimFrameSnapshot, speed: flo
     cv2.fillPoly(left, [chassis_poly], body_col)
     cv2.polylines(left, [chassis_poly], True, (25, 25, 25), 2)
 
-    # Corral wings.
-    for sign in (-1.0, 1.0):
-        y_in = sign * g.corral_inner_half_w_mm
-        y_out = sign * (g.corral_inner_half_w_mm + g.corral_wing_thick_mm)
-        wing = np.array(
-            [
-                to_world_px(g.chassis_front_mm, y_in),
-                to_world_px(g.corral_front_mm, y_in),
-                to_world_px(g.corral_front_mm, y_out),
-                to_world_px(g.chassis_front_mm, y_out),
-            ],
+    # Asymmetric corral arms matching real-car hardware:
+    # 1) Fixed left bar (blue, always down) + 20 mm rightward inward hook.
+    y_l = g.left_wall_y_inner
+    y_r = g.right_wall_y_inner
+    t = g.corral_bar_thick_mm
+
+    def draw_local_box(x1: float, y1: float, x2: float, y2: float, color: Tuple[int, int, int], fill: bool = True) -> None:
+        poly = np.array(
+            [to_world_px(x1, y1), to_world_px(x2, y1), to_world_px(x2, y2), to_world_px(x1, y2)],
             dtype=np.int32,
         )
-        cv2.fillPoly(left, [wing], (70, 70, 75))
+        if fill:
+            cv2.fillPoly(left, [poly], color)
+        else:
+            cv2.polylines(left, [poly], True, color, 1, cv2.LINE_AA)
 
-    # Front gate bar: bright solid yellow when closed, faint green dots when lifted open.
-    gp1 = to_world_px(g.corral_front_mm, -g.corral_inner_half_w_mm)
-    gp2 = to_world_px(g.corral_front_mm, g.corral_inner_half_w_mm)
-    if snap.fw.gate_us <= g.gate_closed_threshold_us:
-        cv2.line(left, gp1, gp2, (0, 225, 255), 3, cv2.LINE_AA)
-    else:
-        cv2.line(left, gp1, gp2, (80, 200, 110), 1, cv2.LINE_AA)
+    draw_local_box(g.chassis_front_mm, y_l, g.left_hook_x_outer, y_l + t, (205, 115, 35), fill=True)
+    draw_local_box(g.left_hook_x_inner, y_l - g.left_hook_inward_mm, g.left_hook_x_outer, y_l + t, (205, 115, 35), fill=True)
+
+    # 2) Movable L-shaped right+front bar (solid orange when closed; faint green outline when lifted open).
+    gate_closed = snap.fw.gate_us <= g.gate_closed_threshold_us
+    arm_col = (20, 145, 245) if gate_closed else (95, 205, 115)
+    draw_local_box(g.chassis_front_mm, y_r - t, g.front_bar_x_outer, y_r, arm_col, fill=gate_closed)
+    draw_local_box(
+        g.corral_front_mm,
+        y_r - t,
+        g.front_bar_x_outer,
+        y_r + g.front_bar_clear_len_mm,
+        arm_col,
+        fill=gate_closed,
+    )
 
     # Heading arrow.
     cv2.arrowedLine(left, to_world_px(-30.0, 0.0), to_world_px(95.0, 0.0), (255, 255, 255), 2, tipLength=0.35)

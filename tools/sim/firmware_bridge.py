@@ -86,6 +86,21 @@ class SilPlantEnvC(ctypes.Structure):
     ]
 
 
+class SilTacticOverrideC(ctypes.Structure):
+    _fields_ = [
+        ("active", ctypes.c_uint8),
+        ("gate_closed", ctypes.c_uint8),
+        ("camera_near", ctypes.c_uint8),
+        ("enable_turn_pi", ctypes.c_uint8),
+        ("pitch_us", ctypes.c_uint16),
+        ("fast_exit_mode", ctypes.c_uint8),
+        ("_pad0", ctypes.c_uint8),
+        ("vx_mps", ctypes.c_float),
+        ("omega_rad_s", ctypes.c_float),
+        ("drop_push_min_m", ctypes.c_float),
+    ]
+
+
 class SilStepOutputC(ctypes.Structure):
     _fields_ = [
         ("now_ms", ctypes.c_uint32),
@@ -245,6 +260,11 @@ def _load_sil_lib(force_rebuild: bool = False) -> ctypes.CDLL:
         ctypes.POINTER(SilStepOutputC),
     ]
     lib.sil_step.restype = None
+    lib.sil_set_tactic_override.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(SilTacticOverrideC),
+    ]
+    lib.sil_set_tactic_override.restype = None
     _CACHED_LIB = lib
     return lib
 
@@ -271,6 +291,33 @@ class SilFirmwareSession:
 
     def send_heartbeat(self, vision_uptime_ms: int, camera_ok: int = 1, ui_state: int = 0) -> None:
         self._lib.sil_on_heartbeat(self._handle, vision_uptime_ms, camera_ok, ui_state)
+
+    def set_tactic_override(
+        self,
+        *,
+        active: bool = False,
+        gate_closed: bool = False,
+        camera_near: bool = False,
+        enable_turn_pi: bool = False,
+        pitch_us: int = 0,
+        fast_exit_mode: int = 0,
+        vx_mps: float = 0.0,
+        omega_rad_s: float = 0.0,
+        drop_push_min_m: float = 0.0,
+    ) -> None:
+        ovr = SilTacticOverrideC(
+            active=1 if active else 0,
+            gate_closed=1 if gate_closed else 0,
+            camera_near=1 if camera_near else 0,
+            enable_turn_pi=1 if enable_turn_pi else 0,
+            pitch_us=int(pitch_us) & 0xFFFF,
+            fast_exit_mode=int(fast_exit_mode) & 0xFF,
+            _pad0=0,
+            vx_mps=float(vx_mps),
+            omega_rad_s=float(omega_rad_s),
+            drop_push_min_m=float(drop_push_min_m),
+        )
+        self._lib.sil_set_tactic_override(self._handle, ctypes.byref(ovr))
 
     def send_vision_state(self, state: VisionState) -> bool:
         vis = SilVisionStateC(
