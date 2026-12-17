@@ -852,6 +852,7 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         cfg = RescueVisionConfig.load(cfg_path)
         cfg.validate()
         self.assertEqual((cfg.frame_width, cfg.frame_height), (320, 224))
+        self.assertAlmostEqual(cfg.camera_hfov_deg, 57.0)
         self.assertEqual(cfg.serial_mode, "auto")
         self.assertEqual(cfg.vision_backend, "hybrid")
         self.assertEqual(cfg.yolo_arch, "yolo11")

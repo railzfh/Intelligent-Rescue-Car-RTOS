@@ -1090,11 +1090,15 @@ static void Test_Home_Runway_Alignment_With_BMI088_Heading()
         assert(out.drive_action == DRIVE_ACTION_VELOCITY);
         assert(out.angular_rad_s == 0.0f && out.linear_mps > 0.14f);
 
-        // Symmetric check from left side: heading = +45 deg, vis_err = 0 -> alpha = -45 deg < 0 -> -bias -> turn RIGHT (-omega).
-        h.in.heading_rad = half_pi - 0.785398f;
-        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
-        out = h.tick(40U);
-        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.angular_rad_s < -0.20f);
+        // Symmetric check from left side (fresh approach): heading = +45 deg, vis_err = 0 -> alpha = -45 deg -> turn RIGHT (-omega).
+        {
+            Mission_Harness hl;
+            setup_at_find_home(hl, RESCUE_TEAM_RED, 1U, -half_pi);
+            hl.in.heading_rad = half_pi - 0.785398f;
+            assert(hl.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+            const auto out_l = hl.tick(40U);
+            assert(out_l.drive_action == DRIVE_ACTION_VELOCITY && out_l.angular_rad_s < -0.20f);
+        }
 
         // Missing home_bottom_y (0) must yield zero bias (never underflow to full bias).
         h.in.heading_rad = half_pi + 0.785398f;
@@ -1115,11 +1119,105 @@ static void Test_Home_Runway_Alignment_With_BMI088_Heading()
         out = h.tick(40U);
         assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.angular_rad_s == 0.0f && out.linear_mps > 0.14f);
 
-        // 180-deg flipped launch sanity guard (alpha == pi > 1.80 rad): bias is zero, pure visual approach preserved.
-        h.in.heading_rad = -half_pi;
-        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
-        out = h.tick(40U);
-        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.angular_rad_s == 0.0f && out.linear_mps > 0.14f);
+        // 180-deg flipped launch sanity guard (fresh approach, alpha == pi > 1.80 rad): bias is zero, pure visual approach preserved.
+        {
+            Mission_Harness hf;
+            setup_at_find_home(hf, RESCUE_TEAM_RED, 1U, -half_pi);
+            hf.in.heading_rad = -half_pi;
+            assert(hf.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+            (void)hf.tick(1U); // FIND_HOME -> APPROACH_HOME (transition tick holds linear == 0)
+            assert(hf.m.Get_State() == MISSION_APPROACH_HOME);
+            const auto out_f = hf.tick(1U);
+            assert(out_f.drive_action == DRIVE_ACTION_VELOCITY && out_f.angular_rad_s == 0.0f && out_f.linear_mps > 0.14f);
+        }
+
+        // Between vision frames (same frame_seq / Vision_Accept_Counter), 1 kHz heading drift must NOT shift the held bias.
+        {
+            Mission_Harness hh;
+            setup_at_find_home(hh, RESCUE_TEAM_RED, 1U, -half_pi);
+            hh.in.heading_rad = half_pi + 0.30f; // alpha = 0.30 -> bias = 0.15 rad (unsaturated)
+            assert(hh.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+            (void)hh.tick(1U); // FIND_HOME -> APPROACH_HOME
+            const auto out0 = hh.tick(1U);
+            assert(out0.angular_rad_s > 0.0f && out0.linear_mps > 0.0f);
+            hh.in.heading_rad = half_pi + 0.55f; // no new vision frame yet!
+            const auto out1 = hh.tick(1U);
+            assert(std::fabs(out1.angular_rad_s - out0.angular_rad_s) < 1e-6f);
+            assert(std::fabs(out1.linear_mps - out0.linear_mps) < 1e-6f);
+            // A single-frame vision jitter spike shifts alpha by LPF=0.20 (not 100%).
+            hh.in.heading_rad = half_pi + 0.30f;
+            assert(hh.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 200)); // raw_alpha = 0.50 -> filtered = 0.34, bias = 0.17, steer = 0.37
+            const auto out_jit = hh.tick(50U);
+            const float expect_jit = 0.20f + 1.60f * (0.37f - 0.07f);
+            assert(std::fabs(out_jit.angular_rad_s - expect_jit) < 1e-3f);
+        }
+
+        // Anti-flip hysteresis (trips > 1.80 rad, stays blocked at 1.70 rad, resumes < 1.60 rad) + wrap across +/-pi.
+        {
+            Mission_Harness hg;
+            setup_at_find_home(hg, RESCUE_TEAM_RED, 1U, -half_pi);
+            hg.in.heading_rad = half_pi + 3.00f;
+            assert(hg.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+            assert(hg.tick(40U).angular_rad_s == 0.0f);
+            // Crossing across +/-pi to -3.00 must stay blocked (shortest arc goes through pi, not 0).
+            hg.in.heading_rad = half_pi - 3.00f;
+            assert(hg.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+            assert(hg.tick(40U).angular_rad_s == 0.0f);
+            // Pull filtered alpha to ~1.70 rad: still blocked by 1.60 rad resume threshold.
+            Mission_Harness hg2;
+            setup_at_find_home(hg2, RESCUE_TEAM_RED, 1U, -half_pi);
+            hg2.in.heading_rad = half_pi + 1.85f;
+            assert(hg2.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+            assert(hg2.tick(40U).angular_rad_s == 0.0f);
+            for (int k = 0; k < 2; ++k)
+            {
+                hg2.in.heading_rad = half_pi + 1.45f; // after 2 frames: 1.85 -> 1.77 -> 1.706
+                assert(hg2.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+                assert(hg2.tick(40U).angular_rad_s == 0.0f);
+            }
+            for (int k = 0; k < 4; ++k)
+            {
+                hg2.in.heading_rad = half_pi + 1.30f; // pulls below 1.60 -> resumes
+                assert(hg2.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+                (void)hg2.tick(40U);
+            }
+            hg2.in.heading_rad = half_pi + 1.30f;
+            assert(hg2.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+            assert(hg2.tick(40U).angular_rad_s > 0.20f);
+        }
+
+        // Tightened 0.37 rad raw visual bearing guardrail for 57 deg (+/-28.5 deg) HFOV + softer moving min omega.
+        {
+            Mission_Harness hm;
+            setup_at_find_home(hm, RESCUE_TEAM_RED, 1U, -half_pi);
+            // vis_err = -0.38 rad exceeds 0.37 rad guardrail -> linear == 0, uses in-place 0.20 rad/s floor.
+            hm.in.heading_rad = half_pi + 1.0f;
+            assert(hm.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, -380));
+            (void)hm.tick(1U); // FIND_HOME -> APPROACH_HOME
+            const auto out_stop = hm.tick(1U);
+            assert(out_stop.linear_mps == 0.0f);
+            assert(std::fabs(out_stop.angular_rad_s + (0.20f + 1.60f * (0.08f - 0.07f))) < 1e-3f);
+
+            // vis_err = -0.36 rad passes guardrail (bias=+0.30 -> steer_err=-0.06 inside deadband) -> drives forward.
+            Mission_Harness hm2;
+            setup_at_find_home(hm2, RESCUE_TEAM_RED, 1U, -half_pi);
+            hm2.in.heading_rad = half_pi + 1.0f;
+            assert(hm2.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, -360));
+            (void)hm2.tick(1U); // FIND_HOME -> APPROACH_HOME
+            const auto out_go = hm2.tick(1U);
+            assert(out_go.linear_mps > 0.05f && out_go.angular_rad_s == 0.0f);
+
+            // Advancing with steer_err = +0.12 rad uses softer 0.08 rad/s floor (not 0.20 rad/s).
+            Mission_Harness hm3;
+            setup_at_find_home(hm3, RESCUE_TEAM_RED, 1U, -half_pi);
+            hm3.in.heading_rad = half_pi; // alpha = +0.08 -> bias = +0.04, steer = 0.12
+            assert(hm3.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 80));
+            (void)hm3.tick(1U); // FIND_HOME -> APPROACH_HOME
+            const auto out_mv = hm3.tick(1U);
+            assert(out_mv.linear_mps > 0.05f);
+            const float expect_mv = 0.08f + 1.60f * (0.12f - 0.07f);
+            assert(std::fabs(out_mv.angular_rad_s - expect_mv) < 1e-3f);
+        }
     }
 
     // 3. Closed-loop 2D kinematic approach simulation: oblique 45 deg approaches converge toward perpendicular
@@ -1140,7 +1238,7 @@ static void Test_Home_Runway_Alignment_With_BMI088_Heading()
             const float psi_los = std::atan2(-y, -x);
             const float vis_err = Wrap_Test_Angle_Rad(psi_los - th);
             max_vis_err = std::max(max_vis_err, std::fabs(vis_err));
-            assert(std::fabs(vis_err) < 0.48f); // Well inside +/-0.593 rad (34 deg) half-HFOV
+            assert(std::fabs(vis_err) < 0.48f); // Inside +/-0.497 rad (28.5 deg) real 57 deg half-HFOV
             const uint16_t home_y2 = static_cast<uint16_t>(std::clamp(std::lround(40.0f + 30.0f / std::max(0.08f, r_m)), 1L, 224L));
             const int16_t err_mrad = static_cast<int16_t>(std::lround(vis_err * 1000.0f));
             h.in.heading_rad = th;

@@ -354,7 +354,7 @@ def pixel_bearing_mrad(
     """Compute horizontal bearing_mrad (left-positive) for a camera pixel matching vision.py."""
     cam = camera_meta or {}
     frame_w = max(1.0, float(cam.get("width", 320)))
-    hfov_deg = float(cam.get("hfov_deg", 68.0))
+    hfov_deg = float(cam.get("hfov_deg", 57.0))
     half_w = 0.5 * frame_w
     norm = (half_w - float(px_x)) / max(1.0, half_w)
     return int(round(norm * 0.5 * math.radians(hfov_deg) * 1000.0))

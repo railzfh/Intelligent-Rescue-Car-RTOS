@@ -6,8 +6,10 @@
 static constexpr float Millirad_To_Rad = 0.001f;
 static constexpr float Pi_Rad = 3.14159265359f;
 static constexpr float Two_Pi_Rad = 6.28318530718f;
-static constexpr float Home_Align_Max_Alpha_Rad = 1.80f;   // ~103 deg sanity gate (guards against 180 deg flipped zone)
-static constexpr float Home_Align_Max_Vis_Err_Rad = 0.42f; // ~24 deg max raw visual bearing while advancing with bias
+static constexpr float Home_Align_Max_Alpha_Rad = 1.80f;    // ~103 deg trip threshold (guards against 180 deg flipped zone)
+static constexpr float Home_Align_Resume_Alpha_Rad = 1.60f; // ~92 deg resume threshold (hysteresis against boundary chatter)
+static constexpr float Home_Align_Alpha_Lpf = 0.20f;        // Per-vision-frame LPF gain (~0.20 s tau at 20 Hz)
+static constexpr float Home_Align_Max_Vis_Err_Rad = 0.37f;  // ~21.2 deg max raw visual bearing inside real 57 deg (+/-28.5 deg) HFOV
 static constexpr float Pitch_Track_Gate_Drop_Us = 1150.0f; // Must match Pitch_Open_Gate_Min_Us in tsk_config_and_callback.cpp
 static constexpr float Pitch_Track_Low_Zone_Max_Us = 1145.0f; // Stays below 1150 us once lowered so open gate does not chatter
 static constexpr uint32_t Proven_Corridor_Expiry_Ms = 3000U;
@@ -437,6 +439,7 @@ void Class_Rescue_Mission::Invalidate_Vision_Session()
 {
     Restart_Candidate_Count = 0U;
     Reset_Confirm_Streak();
+    Reset_Home_Align_Filter();
 
     // Even settled servos must re-advertise a new generation and wait for the camera to drain.
     Pre_Match_Settled_Latched = false;
@@ -484,6 +487,10 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
         Pitch_Track_Low_Zone = false;
         Pitch_Track_Us = static_cast<float>(Config.pitch_track_init_us);
         Pitch_Track_Target_Us = Config.pitch_track_init_us;
+    }
+    if (next != MISSION_APPROACH_HOME)
+    {
+        Reset_Home_Align_Filter();
     }
     if (next == MISSION_PRE_MATCH || next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
     {
@@ -642,20 +649,56 @@ void Class_Rescue_Mission::Start_Escape(const Struct_Mission_Inputs &in, float r
     }
 }
 
-float Class_Rescue_Mission::Compute_Home_Align_Bias_Rad(const Struct_Mission_Inputs &in, float vis_err_rad) const
+void Class_Rescue_Mission::Reset_Home_Align_Filter()
 {
-    if (!Home_Heading_Valid || !in.heading_valid || !std::isfinite(in.heading_rad) ||
-        Config.home_align_gain <= 0.0f || Config.home_align_max_bias_rad <= 0.0f ||
+    Home_Align_Alpha_Valid = false;
+    Home_Align_Gate_Blocked = false;
+    Home_Align_Alpha_Rad = 0.0f;
+    Last_Home_Align_Accept_Id = 0U;
+}
+
+float Class_Rescue_Mission::Update_Home_Align_Bias_Rad(const Struct_Mission_Inputs &in, float vis_err_rad)
+{
+    if (!Home_Heading_Valid || !in.heading_valid || !std::isfinite(in.heading_rad))
+    {
+        Reset_Home_Align_Filter();
+        return 0.0f;
+    }
+    if (Config.home_align_gain <= 0.0f || Config.home_align_max_bias_rad <= 0.0f ||
         Latest_Vision.home_bottom_y == 0U ||
         Latest_Vision.home_bottom_y >= Config.home_align_near_bottom_y)
     {
         return 0.0f;
     }
 
-    // 视线世界角 psi_los = heading + vis_err；alpha 为偏离己方安全区垂直入坡法线的角度。
-    // alpha > 0（偏在跑道右侧）时给正向偏置让车头略向左外切回中线；alpha < 0（偏在左侧）对称反向。
-    const float alpha = Wrap_Angle_Rad((in.heading_rad + vis_err_rad) - Home_Entry_Heading_Rad);
-    if (std::fabs(alpha) > Home_Align_Max_Alpha_Rad)
+    // 仅在新视觉帧到来时更新并低通滤波 alpha = wrap(heading + vis_err - Home_Entry_Heading_Rad)，
+    // 避免 1 kHz 实时 IMU 航向与 20 Hz + dual_buff 滞后视觉角之间产生短时正反馈画龙。
+    if (!Home_Align_Alpha_Valid || Vision_Accept_Counter != Last_Home_Align_Accept_Id)
+    {
+        const float raw_alpha = Wrap_Angle_Rad((in.heading_rad + vis_err_rad) - Home_Entry_Heading_Rad);
+        if (!Home_Align_Alpha_Valid)
+        {
+            Home_Align_Alpha_Rad = raw_alpha;
+            Home_Align_Alpha_Valid = true;
+        }
+        else
+        {
+            Home_Align_Alpha_Rad = Wrap_Angle_Rad(
+                Home_Align_Alpha_Rad + Home_Align_Alpha_Lpf * Wrap_Angle_Rad(raw_alpha - Home_Align_Alpha_Rad));
+        }
+        Last_Home_Align_Accept_Id = Vision_Accept_Counter;
+    }
+
+    const float abs_alpha = std::fabs(Home_Align_Alpha_Rad);
+    if (abs_alpha > Home_Align_Max_Alpha_Rad)
+    {
+        Home_Align_Gate_Blocked = true;
+    }
+    else if (Home_Align_Gate_Blocked && abs_alpha < Home_Align_Resume_Alpha_Rad)
+    {
+        Home_Align_Gate_Blocked = false;
+    }
+    if (Home_Align_Gate_Blocked)
     {
         return 0.0f;
     }
@@ -668,7 +711,7 @@ float Class_Rescue_Mission::Compute_Home_Align_Bias_Rad(const Struct_Mission_Inp
         static_cast<float>(Config.home_align_near_bottom_y - Latest_Vision.home_bottom_y) / span_px,
         0.0f, 1.0f);
     const float raw_bias = std::clamp(
-        Config.home_align_gain * alpha,
+        Config.home_align_gain * Home_Align_Alpha_Rad,
         -Config.home_align_max_bias_rad, Config.home_align_max_bias_rad);
     return y_weight * raw_bias;
 }
@@ -1674,7 +1717,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         {
             const float err_rad =
                 Config.target_yaw_sign * static_cast<float>(Latest_Vision.home_err_x_mrad) * Millirad_To_Rad;
-            const float steer_err_rad = err_rad + Compute_Home_Align_Bias_Rad(in, err_rad);
+            const float steer_err_rad = err_rad + Update_Home_Align_Bias_Rad(in, err_rad);
             Last_Target_Seen_Ms = in.now_ms;
             Last_Target_Err_Rad = err_rad;
             Has_Last_Target_Err = true;
@@ -1748,16 +1791,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 out.drive_action = DRIVE_ACTION_SOFT_STOP;
                 break;
             }
-            const float steer_err_rad = err_rad + Compute_Home_Align_Bias_Rad(in, err_rad);
+            const float steer_err_rad = err_rad + Update_Home_Align_Bias_Rad(in, err_rad);
             const float abs_steer_err = std::fabs(steer_err_rad);
-            float omega = 0.0f;
-            if (abs_steer_err > Config.align_deadband_rad)
-            {
-                const float raw_mag =
-                    Config.align_min_omega_rad_s + Config.align_kp_omega * (abs_steer_err - Config.align_deadband_rad);
-                const float mag = std::min(raw_mag, Config.align_max_omega_rad_s);
-                omega = (steer_err_rad >= 0.0f) ? mag : -mag;
-            }
             float linear = 0.0f;
             if (abs_steer_err <= Config.approach_forward_err_rad && abs_err <= Home_Align_Max_Vis_Err_Rad)
             {
@@ -1765,6 +1800,17 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                     std::clamp(1.0f - abs_steer_err / std::max(0.01f, Config.approach_forward_err_rad), 0.0f, 1.0f);
                 linear = Config.approach_min_speed_mps +
                          align_scale * (Config.approach_max_speed_mps - Config.approach_min_speed_mps);
+            }
+            float omega = 0.0f;
+            if (abs_steer_err > Config.align_deadband_rad)
+            {
+                // 前进时履带已在滚动，使用更低的最小角速度下限抑制死区边界阶跃画龙；原地转向仍用 align_min_omega_rad_s。
+                const float min_omega =
+                    (linear > 0.0f) ? Config.align_move_min_omega_rad_s : Config.align_min_omega_rad_s;
+                const float raw_mag =
+                    min_omega + Config.align_kp_omega * (abs_steer_err - Config.align_deadband_rad);
+                const float mag = std::min(raw_mag, Config.align_max_omega_rad_s);
+                omega = (steer_err_rad >= 0.0f) ? mag : -mag;
             }
             out.drive_action = DRIVE_ACTION_VELOCITY;
             out.linear_mps = linear;
