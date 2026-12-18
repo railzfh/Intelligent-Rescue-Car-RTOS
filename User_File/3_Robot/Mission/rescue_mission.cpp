@@ -177,6 +177,10 @@ bool Class_Rescue_Mission::On_Vision_State(const Struct_Vision_State &vis, uint3
     else
     {
         const Enum_Corral_Verdict v = Validate_Corral(vis);
+        if (vis.corral_cyan_cnt > 0U)
+        {
+            Pending_Near_Cyan_Event = true;
+        }
         if (v == CORRAL_ILLEGAL_HAZARD_OR_EXCESS)
         {
             // Latch any accepted NEAR hazard frame so a subsequent clean frame in the same drain
@@ -224,7 +228,8 @@ bool Class_Rescue_Mission::On_Vision_State(const Struct_Vision_State &vis, uint3
             }
         }
     }
-    if (vis.camera_view != CAMERA_VIEW_NEAR || (vis.flags & VIS_FLAG_DROP_CONFIRMED) == 0U)
+    if ((vis.camera_view != CAMERA_VIEW_FAR && vis.camera_view != CAMERA_VIEW_NEAR) ||
+        (vis.flags & VIS_FLAG_DROP_CONFIRMED) == 0U)
     {
         Pending_Drop_Unconfirmed_Event = true;
     }
@@ -282,6 +287,7 @@ void Class_Rescue_Mission::Fault_Stop(uint32_t now_ms)
     const bool is_competition_active =
         State >= MISSION_LAUNCH_CROSS_BUMPS && State <= MISSION_ESCAPE_RECOVERY;
     Clear_Cargo();
+    Reset_Drop_Recovery();
     Proven_Rear_Clear_M = 0.0f;
     Proven_Rear_Yaw_Accum_Rad = 0.0f;
     Gate_Closed_Cmd = false;
@@ -289,6 +295,7 @@ void Class_Rescue_Mission::Fault_Stop(uint32_t now_ms)
     Pending_Non_Near_View_Event = false;
     Pending_Non_Far_View_Event = false;
     Pending_Near_Hazard_Event = false;
+    Pending_Near_Cyan_Event = false;
     Pending_Near_Non_Valid_Corral_Event = false;
     Pending_Opponent_Alert_Event = false;
     Pending_Rear_Clear_Lost_Event = false;
@@ -320,6 +327,7 @@ void Class_Rescue_Mission::Abort_Failed_Launch(uint32_t now_ms, bool enter_fault
     Match_Start_Ms = 0U;
     Match_Final_Elapsed_Ms = 0U;
     Clear_Cargo();
+    Reset_Drop_Recovery();
     Proven_Rear_Clear_M = 0.0f;
     Proven_Rear_Yaw_Accum_Rad = 0.0f;
     Gate_Closed_Cmd = false;
@@ -430,9 +438,19 @@ void Class_Rescue_Mission::Reset_Confirm_Streak()
     Confirm_Count = 0U;
     Drop_Blocked_Count = 0U;
     Drop_Empty_Count = 0U;
+    Drop_Excess_Count = 0U;
+    Drop_Residual_Count = 0U;
     // Anchor confirmation boundary at the current accepted vision counter so any post-interruption
     // or post-settle confirmation MUST come from strictly newer accepted frames.
     Confirm_Boundary_Accept_Id = Vision_Accept_Counter;
+}
+
+void Class_Rescue_Mission::Reset_Drop_Recovery()
+{
+    Drop_Repush_Count = 0U;
+    Drop_Recovery_Mode = DROP_RECOVERY_NONE;
+    Drop_Reposition_Sign = 1.0f;
+    Drop_Recovery_Target_Type = TARGET_NONE;
 }
 
 void Class_Rescue_Mission::Invalidate_Vision_Session()
@@ -462,9 +480,23 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     State_Enter_Ms = now_ms;
     Sub_Phase = 0U;
     Reset_Confirm_Streak();
+    Drop_Verify_Saw_Residual = false;
+    Drop_Precheck_Blocked_With_Valid_Cargo = false;
+    Drop_Precheck_Blocker_Err_Rad = 0.0f;
     Visual_Stall_Counter_Ms = 0U;
     Pending_Escape_Reverse_M = 0.0f;
     Escape_Reversed_M = 0.0f;
+    Escape_Straight_Reverse = false;
+    Pending_Escape_Turn_Sign = 1.0f;
+    Pending_Escape_Turn_Rad = Config.escape_turn_rad;
+    Pending_Escape_Arc_M = 0.0f;
+    Pending_Escape_Arc_Omega_Rad_S = 0.0f;
+    Pending_Escape_Forward_M = 0.0f;
+    Escape_Relocate_On_Done = false;
+    Pending_Separate_Turn_Rad = 0.0f;
+    Pending_Separate_Turn_Sign = 0.0f;
+    Escape_Arc_Travelled_M = 0.0f;
+    Escape_Arc_Turned_Rad = 0.0f;
     Launch_Travelled_M = 0.0f;
     Launch_Retry_Count = 0U;
     Standstill_Abrupt_Stop = false;
@@ -492,6 +524,15 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     {
         Reset_Home_Align_Filter();
     }
+    if (next == MISSION_PRE_MATCH || next == MISSION_SEARCH_TARGET || next == MISSION_INSPECT_CORRAL)
+    {
+        Drop_Detour_Attempts = 0U;
+    }
+    if (next == MISSION_PRE_MATCH || next == MISSION_SEARCH_TARGET || next == MISSION_BACK_OUT_SEPARATE ||
+        next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
+    {
+        Reset_Drop_Recovery();
+    }
     if (next == MISSION_PRE_MATCH || next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
     {
         Has_Last_Target_Err = false;
@@ -507,6 +548,7 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     Pending_Non_Near_View_Event = false;
     Pending_Non_Far_View_Event = false;
     Pending_Near_Hazard_Event = false;
+    Pending_Near_Cyan_Event = false;
     Pending_Near_Non_Valid_Corral_Event = false;
     Pending_Opponent_Alert_Event = false;
     Pending_Rear_Clear_Lost_Event = false;
@@ -524,6 +566,7 @@ void Class_Rescue_Mission::Clear_Cargo()
     Cargo_Green = 0U;
     Cargo_Black = 0U;
     Cargo_Orange = 0U;
+    Drop_Detour_Attempts = 0U;
 }
 
 void Class_Rescue_Mission::Record_Progress(uint32_t now_ms, bool reset_escapes)
@@ -602,14 +645,15 @@ void Class_Rescue_Mission::Output_Escape_Wiggle_Reverse(uint32_t elapsed_ms,
 {
     const uint32_t half_period = std::max<uint32_t>(100U, Config.escape_wiggle_half_period_ms);
     const bool flip = ((elapsed_ms / half_period) % 2U) != 0U;
-    const float wiggle_sign = flip ? -Escape_Sign : Escape_Sign;
+    const float wiggle_sign = flip ? -Pending_Escape_Turn_Sign : Pending_Escape_Turn_Sign;
     out.drive_action = DRIVE_ACTION_VELOCITY;
     out.linear_mps = -std::fabs(Config.drop_backout_speed_mps);
     out.angular_rad_s = wiggle_sign * Config.escape_wiggle_omega_rad_s;
 }
 
 void Class_Rescue_Mission::Start_Escape(const Struct_Mission_Inputs &in, float reverse_abs_m,
-                                        Struct_Mission_Output &out)
+                                        Struct_Mission_Output &out, bool straight_reverse, float turn_sign,
+                                        float turn_rad, float arc_m, float arc_omega)
 {
     if (Consecutive_Escapes < 255U)
     {
@@ -618,6 +662,19 @@ void Class_Rescue_Mission::Start_Escape(const Struct_Mission_Inputs &in, float r
 
     const bool was_reversing = Is_Active_Reverse_State();
     Enter_State(MISSION_ESCAPE_RECOVERY, in.now_ms);
+    Escape_Straight_Reverse = straight_reverse;
+    if (turn_sign == 0.0f)
+    {
+        Pending_Escape_Turn_Sign = Escape_Sign;
+        Escape_Sign = -Escape_Sign;
+    }
+    else
+    {
+        Pending_Escape_Turn_Sign = (turn_sign >= 0.0f) ? 1.0f : -1.0f;
+    }
+    Pending_Escape_Turn_Rad = (turn_rad > 0.0f) ? turn_rad : Config.escape_turn_rad;
+    Pending_Escape_Arc_M = (arc_m > 0.01f) ? arc_m : 0.0f;
+    Pending_Escape_Arc_Omega_Rad_S = (arc_omega > 0.0f) ? arc_omega : Config.drop_detour_arc_omega_rad_s;
     Pending_Escape_Reverse_M = (reverse_abs_m >= Config.min_proven_reverse_m) ? reverse_abs_m : 0.0f;
     if (was_reversing || in.chassis_active || !in.wheels_still ||
         (in.chassis_motion_aborted && in.use_motor_feedback_seq))
@@ -636,17 +693,162 @@ void Class_Rescue_Mission::Start_Escape(const Struct_Mission_Inputs &in, float r
     {
         Sub_Phase = 0U;
         Escape_Reversed_M = 0.0f;
-        Output_Escape_Wiggle_Reverse(0U, out);
+        if (Escape_Straight_Reverse)
+        {
+            out.drive_action = DRIVE_ACTION_START_DISTANCE;
+            out.distance_m = -Pending_Escape_Reverse_M;
+            out.speed_mps = Config.drop_backout_speed_mps;
+            out.motion_timeout_ms = 4000U;
+        }
+        else
+        {
+            Output_Escape_Wiggle_Reverse(0U, out);
+        }
     }
     else
     {
         Sub_Phase = 2U;
         out.drive_action = DRIVE_ACTION_START_TURN;
-        out.delta_yaw_rad = Escape_Sign * Config.escape_turn_rad;
+        out.delta_yaw_rad = Pending_Escape_Turn_Sign * Pending_Escape_Turn_Rad;
         out.angular_rad_s = Config.align_max_omega_rad_s;
         out.motion_timeout_ms = 4000U;
+    }
+}
+
+void Class_Rescue_Mission::Start_Drop_Detour(const Struct_Mission_Inputs &in, float reverse_abs_m,
+                                             Struct_Mission_Output &out)
+{
+    // 冲坡前闭杆受阻绕角：首轮优先朝背离框前阻挡块的一侧画弧线绕开（障碍居正中则偏向目标半区外侧：
+    // 物资往左 +1、伤员往右 -1）；若仍受阻，第 2 轮自动换向并加大弧线跨过原中线到另一侧。
+    float detour_sign = 1.0f;
+    float turn_rad = Config.drop_detour_turn_rad;
+    float arc_m = Config.drop_detour_arc_distance_m;
+    float arc_omega = Config.drop_detour_arc_omega_rad_s;
+    if (Drop_Detour_Attempts == 0U)
+    {
+        if (std::fabs(Drop_Precheck_Blocker_Err_Rad) >= 0.05f)
+        {
+            // Blocker err < 0 means blocker on RIGHT -> detour LEFT (+1); err > 0 means blocker on LEFT -> RIGHT (-1).
+            detour_sign = (Drop_Precheck_Blocker_Err_Rad < 0.0f) ? 1.0f : -1.0f;
+        }
+        else
+        {
+            detour_sign = Cargo_Is_Casualty ? -1.0f : 1.0f;
+        }
+    }
+    else
+    {
+        detour_sign = -Last_Drop_Detour_Sign;
+        if (Drop_Detour_Attempts == 1U)
+        {
+            turn_rad = std::min(1.30f, Config.drop_detour_turn_rad + 0.09f);
+            arc_m = Config.drop_detour_arc_distance_m + 0.08f;
+            arc_omega = std::max(0.35f, Config.drop_detour_arc_omega_rad_s - 0.06f);
+        }
+    }
+    Last_Drop_Detour_Sign = detour_sign;
+    if (Drop_Detour_Attempts < 255U)
+    {
+        ++Drop_Detour_Attempts;
+    }
+    Camera_Near_Cmd = false;
+    Start_Escape(in, reverse_abs_m, out, true, detour_sign, turn_rad, arc_m, arc_omega);
+}
+
+void Class_Rescue_Mission::Start_Drop_Turn_Away(const Struct_Mission_Inputs &in, Struct_Mission_Output &out)
+{
+    Camera_Near_Cmd = false;
+    if (Config.drop_turn_away_rad > 0.0f)
+    {
+        Sub_Phase = 3U;
+        State_Enter_Ms = in.now_ms;
+        out.drive_action = DRIVE_ACTION_START_TURN;
+        out.delta_yaw_rad = Escape_Sign * Config.drop_turn_away_rad;
+        out.angular_rad_s = Config.align_max_omega_rad_s;
+        out.motion_timeout_ms = 8000U;
         Escape_Sign = -Escape_Sign;
     }
+    else
+    {
+        Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+        out.drive_action = DRIVE_ACTION_SOFT_STOP;
+    }
+}
+
+void Class_Rescue_Mission::Handle_Drop_Residual_Detected(const Struct_Mission_Inputs &in,
+                                                         Struct_Mission_Output &out)
+{
+    // 退回后正前方坡脚外仍有本趟同色残留：严禁计入送达或解锁首单，不掉头，按分级复推/清门处理。
+    uint8_t expected_type = TARGET_NONE;
+    if (Cargo_Is_Casualty)
+    {
+        expected_type = TARGET_ORANGE_CASUALTY;
+    }
+    else if (Cargo_Green > 0U && Cargo_Black == 0U)
+    {
+        expected_type = TARGET_GREEN_MATERIAL;
+    }
+    else if (Cargo_Black > 0U && Cargo_Green == 0U)
+    {
+        expected_type = TARGET_BLACK_CORE;
+    }
+    Drop_Recovery_Target_Type = expected_type;
+    Clear_Cargo();
+    if (Drop_Repush_Count < 255U)
+    {
+        ++Drop_Repush_Count;
+    }
+    if (Drop_Repush_Count <= Config.drop_repush_max_straight)
+    {
+        Drop_Recovery_Mode = DROP_RECOVERY_REPUSH;
+    }
+    else if (Drop_Repush_Count == static_cast<uint8_t>(Config.drop_repush_max_straight + 1U))
+    {
+        Drop_Recovery_Mode = DROP_RECOVERY_REPOSITION;
+    }
+    else
+    {
+        Drop_Recovery_Mode = DROP_RECOVERY_RELOCATE;
+    }
+
+    Gate_Closed_Cmd = false;
+    Camera_Near_Cmd = false;
+    Last_Target_Seen_Ms = in.now_ms;
+    if ((Latest_Vision.flags & VIS_FLAG_TARGET_VALID) != 0U && Is_Target_Eligible(Latest_Vision.target_type))
+    {
+        Last_Target_Err_Rad =
+            Config.target_yaw_sign * static_cast<float>(Latest_Vision.target_err_x_mrad) * Millirad_To_Rad;
+    }
+    else
+    {
+        Last_Target_Err_Rad = 0.0f;
+    }
+    Has_Last_Target_Err = true;
+    Enter_State(MISSION_APPROACH_TARGET, in.now_ms);
+    out.drive_action = DRIVE_ACTION_SOFT_STOP;
+}
+
+void Class_Rescue_Mission::Start_Drop_Reposition(const Struct_Mission_Inputs &in, Struct_Mission_Output &out)
+{
+    // 第 3 次复推（2 次方式 B 仍未进）：闭杆带货直线倒退 15 cm → 朝安全区中心侧偏转 55° → 前进 13 cm
+    // （横向平移 >10 cm 且留足坡前转向余量）→ 回转对正安全区再推一次。
+    const float turn_sign = (Drop_Reposition_Sign >= 0.0f) ? 1.0f : -1.0f;
+    Drop_Recovery_Mode = DROP_RECOVERY_NONE;
+    Camera_Near_Cmd = false;
+    Start_Escape(in, std::fabs(Config.drop_reposition_backout_m), out, true, turn_sign,
+                 Config.drop_reposition_turn_rad, 0.0f, 0.0f);
+    Pending_Escape_Forward_M = Config.drop_reposition_forward_m;
+}
+
+void Class_Rescue_Mission::Start_Drop_Relocate(const Struct_Mission_Inputs &in, Struct_Mission_Output &out)
+{
+    // 第 3 次换角推完仍残留：闭杆直线倒退 30 cm 拉离紫坡 → 朝背离安全区一侧转 90° →
+    // 转交 MISSION_BACK_OUT_SEPARATE 原地抬杆放下 + 退 18 cm + 再转 60° 面向场中放弃该块。
+    const float away_sign = (Drop_Reposition_Sign >= 0.0f) ? -1.0f : 1.0f;
+    Camera_Near_Cmd = false;
+    Start_Escape(in, std::fabs(Config.drop_relocate_backout_m), out, true, away_sign,
+                 Config.drop_relocate_turn_rad, 0.0f, 0.0f);
+    Escape_Relocate_On_Done = true;
 }
 
 void Class_Rescue_Mission::Reset_Home_Align_Filter()
@@ -659,6 +861,11 @@ void Class_Rescue_Mission::Reset_Home_Align_Filter()
 
 float Class_Rescue_Mission::Update_Home_Align_Bias_Rad(const Struct_Mission_Inputs &in, float vis_err_rad)
 {
+    // 冲坡前绕角后当趟暂停跑道拉回中线偏置，避免刚沿弧线绕开门口障碍又被拉回障碍正后方。
+    if (Drop_Detour_Attempts > 0U)
+    {
+        return 0.0f;
+    }
     if (!Home_Heading_Valid || !in.heading_valid || !std::isfinite(in.heading_rad))
     {
         Reset_Home_Align_Filter();
@@ -789,14 +996,17 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
     const bool vision_fresh = Is_Vision_Fresh(in.now_ms) && in.uart_rx_healthy;
     const bool non_near_view_event = Pending_Non_Near_View_Event;
     const bool near_hazard_event = Pending_Near_Hazard_Event;
+    const bool near_cyan_event = Pending_Near_Cyan_Event;
     const bool near_non_valid_corral_event = Pending_Near_Non_Valid_Corral_Event;
     const bool opponent_alert_event = Pending_Opponent_Alert_Event;
     const bool rear_clear_lost_event = Pending_Rear_Clear_Lost_Event;
     const bool drop_path_blocked_event = Pending_Drop_Path_Blocked_Event;
     const bool near_cargo_mismatch_event = Pending_Near_Cargo_Mismatch_Event;
+    const bool drop_unconfirmed_event = Pending_Drop_Unconfirmed_Event;
     Pending_Non_Near_View_Event = false;
     Pending_Non_Far_View_Event = false;
     Pending_Near_Hazard_Event = false;
+    Pending_Near_Cyan_Event = false;
     Pending_Near_Non_Valid_Corral_Event = false;
     Pending_Opponent_Alert_Event = false;
     Pending_Rear_Clear_Lost_Event = false;
@@ -966,7 +1176,15 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 {
                     Engage_Standstill_Gate(in.now_ms, in);
                 }
-                if (Gate_Closed_Cmd)
+                if (State == MISSION_ESCAPE_RECOVERY && Escape_Relocate_On_Done)
+                {
+                    Clear_Cargo();
+                    Reset_Drop_Recovery();
+                    Gate_Closed_Cmd = false;
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+                }
+                else if (Gate_Closed_Cmd)
                 {
                     // 前杆已闭框带货，闪断恢复后直接保持平视回 FIND_HOME，不再回跳旧版 CLOSE_GATE_VERIFY。
                     Camera_Near_Cmd = false;
@@ -1021,6 +1239,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 Sub_Phase = 2U;
                 State_Enter_Ms = in.now_ms;
                 Standstill_Abrupt_Stop = true;
+                Reset_Confirm_Streak();
+                Drop_Verify_Saw_Residual = false;
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
                 return out;
             }
@@ -1249,27 +1469,64 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
     case MISSION_APPROACH_TARGET:
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = false;
+        if (Drop_Recovery_Mode != DROP_RECOVERY_NONE &&
+            (uint32_t)(in.now_ms - State_Enter_Ms) >= Config.drop_repush_approach_timeout_ms)
+        {
+            if (Drop_Recovery_Mode == DROP_RECOVERY_RELOCATE)
+            {
+                Clear_Cargo();
+                Reset_Drop_Recovery();
+                Enter_State(MISSION_DROP_BACKOUT_VERIFY, in.now_ms);
+                Start_Drop_Turn_Away(in, out);
+            }
+            else
+            {
+                Reset_Drop_Recovery();
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
+            break;
+        }
         if (!in.camera_settled || Latest_Vision.camera_view != CAMERA_VIEW_FAR)
         {
             out.drive_action = DRIVE_ACTION_SOFT_STOP;
             break;
         }
-        if ((Latest_Vision.flags & VIS_FLAG_TARGET_VALID) == 0U ||
-            !Is_Target_Eligible(Latest_Vision.target_type))
         {
-            // 允许短暂丢帧保持锁定（target_lost_hold_ms 内先稳停等待下一帧，不盲转超调）。
-            if (Has_Last_Target_Err && (uint32_t)(in.now_ms - Last_Target_Seen_Ms) < Config.target_lost_hold_ms)
+            const bool target_ok =
+                ((Latest_Vision.flags & VIS_FLAG_TARGET_VALID) != 0U) &&
+                Is_Target_Eligible(Latest_Vision.target_type);
+            const float cand_err_rad =
+                target_ok
+                    ? (Config.target_yaw_sign * static_cast<float>(Latest_Vision.target_err_x_mrad) * Millirad_To_Rad)
+                    : 0.0f;
+            const bool relocate_target_mismatch =
+                (Drop_Recovery_Mode == DROP_RECOVERY_RELOCATE) && target_ok &&
+                ((Drop_Recovery_Target_Type != TARGET_NONE && Latest_Vision.target_type != Drop_Recovery_Target_Type) ||
+                 std::fabs(cand_err_rad) > 0.55f);
+            if (!target_ok || relocate_target_mismatch)
             {
-                out.drive_action = DRIVE_ACTION_VELOCITY;
-                out.linear_mps = 0.0f;
-                out.angular_rad_s = 0.0f;
+                // 允许短暂丢帧保持锁定（target_lost_hold_ms 内先稳停等待下一帧，不盲转超调）。
+                if (Has_Last_Target_Err && (uint32_t)(in.now_ms - Last_Target_Seen_Ms) < Config.target_lost_hold_ms)
+                {
+                    out.drive_action = DRIVE_ACTION_VELOCITY;
+                    out.linear_mps = 0.0f;
+                    out.angular_rad_s = 0.0f;
+                }
+                else if (Drop_Recovery_Mode == DROP_RECOVERY_RELOCATE)
+                {
+                    Clear_Cargo();
+                    Reset_Drop_Recovery();
+                    Enter_State(MISSION_DROP_BACKOUT_VERIFY, in.now_ms);
+                    Start_Drop_Turn_Away(in, out);
+                }
+                else
+                {
+                    Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                    out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                }
+                break;
             }
-            else
-            {
-                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
-                out.drive_action = DRIVE_ACTION_SOFT_STOP;
-            }
-            break;
         }
         {
             const float err_rad =
@@ -1399,16 +1656,30 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         if ((uint32_t)(in.now_ms - State_Enter_Ms) >= Config.inspect_timeout_ms)
         {
+            const bool was_relocate = (Drop_Recovery_Mode == DROP_RECOVERY_RELOCATE);
+            const float away_sign = (Drop_Reposition_Sign >= 0.0f) ? -1.0f : 1.0f;
             Gate_Closed_Cmd = false;
             Camera_Near_Cmd = false;
             Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+            if (was_relocate)
+            {
+                Pending_Separate_Turn_Rad = Config.drop_turn_away_rad;
+                Pending_Separate_Turn_Sign = away_sign;
+            }
             break;
         }
         if (near_hazard_event)
         {
+            const bool was_relocate = (Drop_Recovery_Mode == DROP_RECOVERY_RELOCATE);
+            const float away_sign = (Drop_Reposition_Sign >= 0.0f) ? -1.0f : 1.0f;
             Gate_Closed_Cmd = false;
             Camera_Near_Cmd = false;
             Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+            if (was_relocate)
+            {
+                Pending_Separate_Turn_Rad = Config.drop_turn_away_rad;
+                Pending_Separate_Turn_Sign = away_sign;
+            }
             break;
         }
         if (non_near_view_event || Latest_Vision.camera_view != CAMERA_VIEW_NEAR)
@@ -1440,16 +1711,38 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                         Cargo_Already_Confirmed = true;
                         Record_Progress(in.now_ms, true);
                     }
-                    // 前杆已放平锁货，直接抬头平视进入寻找安全区。
-                    Camera_Near_Cmd = false;
-                    Enter_State(MISSION_FIND_HOME, in.now_ms);
+                    if (Drop_Recovery_Mode == DROP_RECOVERY_REPOSITION)
+                    {
+                        Start_Drop_Reposition(in, out);
+                    }
+                    else if (Drop_Recovery_Mode == DROP_RECOVERY_RELOCATE)
+                    {
+                        Start_Drop_Relocate(in, out);
+                    }
+                    else
+                    {
+                        if (Drop_Recovery_Mode == DROP_RECOVERY_REPUSH)
+                        {
+                            Drop_Recovery_Mode = DROP_RECOVERY_NONE;
+                        }
+                        // 前杆已放平锁货，直接抬头平视进入寻找安全区。
+                        Camera_Near_Cmd = false;
+                        Enter_State(MISSION_FIND_HOME, in.now_ms);
+                    }
                 }
             }
             else if (verdict == CORRAL_ILLEGAL_HAZARD_OR_EXCESS)
             {
+                const bool was_relocate = (Drop_Recovery_Mode == DROP_RECOVERY_RELOCATE);
+                const float away_sign = (Drop_Reposition_Sign >= 0.0f) ? -1.0f : 1.0f;
                 Gate_Closed_Cmd = false;
                 Camera_Near_Cmd = false;
                 Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+                if (was_relocate)
+                {
+                    Pending_Separate_Turn_Rad = Config.drop_turn_away_rad;
+                    Pending_Separate_Turn_Sign = away_sign;
+                }
             }
             else
             {
@@ -1491,13 +1784,20 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
             else
             {
+                const float sep_turn_rad =
+                    (Pending_Separate_Turn_Rad > 0.0f) ? Pending_Separate_Turn_Rad : Config.separate_turn_rad;
+                const float sep_turn_sign =
+                    (Pending_Separate_Turn_Sign != 0.0f) ? Pending_Separate_Turn_Sign : Escape_Sign;
                 Sub_Phase = 3U;
                 State_Enter_Ms = in.now_ms;
                 out.drive_action = DRIVE_ACTION_START_TURN;
-                out.delta_yaw_rad = Escape_Sign * Config.separate_turn_rad;
+                out.delta_yaw_rad = sep_turn_sign * sep_turn_rad;
                 out.angular_rad_s = Config.align_max_omega_rad_s;
                 out.motion_timeout_ms = 4000U;
-                Escape_Sign = -Escape_Sign;
+                if (Pending_Separate_Turn_Sign == 0.0f)
+                {
+                    Escape_Sign = -Escape_Sign;
+                }
             }
         }
         else if (Sub_Phase == 1U)
@@ -1516,14 +1816,21 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             {
                 if (!in.use_motor_feedback_seq && !in.chassis_active && in.wheels_still)
                 {
+                    const float sep_turn_rad =
+                        (Pending_Separate_Turn_Rad > 0.0f) ? Pending_Separate_Turn_Rad : Config.separate_turn_rad;
+                    const float sep_turn_sign =
+                        (Pending_Separate_Turn_Sign != 0.0f) ? Pending_Separate_Turn_Sign : Escape_Sign;
                     Reverse_Motion_In_Flight = false;
                     Sub_Phase = 3U;
                     State_Enter_Ms = in.now_ms;
                     out.drive_action = DRIVE_ACTION_START_TURN;
-                    out.delta_yaw_rad = Escape_Sign * Config.separate_turn_rad;
+                    out.delta_yaw_rad = sep_turn_sign * sep_turn_rad;
                     out.angular_rad_s = Config.align_max_omega_rad_s;
                     out.motion_timeout_ms = 4000U;
-                    Escape_Sign = -Escape_Sign;
+                    if (Pending_Separate_Turn_Sign == 0.0f)
+                    {
+                        Escape_Sign = -Escape_Sign;
+                    }
                 }
                 else
                 {
@@ -1565,13 +1872,20 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
             else
             {
+                const float sep_turn_rad =
+                    (Pending_Separate_Turn_Rad > 0.0f) ? Pending_Separate_Turn_Rad : Config.separate_turn_rad;
+                const float sep_turn_sign =
+                    (Pending_Separate_Turn_Sign != 0.0f) ? Pending_Separate_Turn_Sign : Escape_Sign;
                 Sub_Phase = 3U;
                 State_Enter_Ms = in.now_ms;
                 out.drive_action = DRIVE_ACTION_START_TURN;
-                out.delta_yaw_rad = Escape_Sign * Config.separate_turn_rad;
+                out.delta_yaw_rad = sep_turn_sign * sep_turn_rad;
                 out.angular_rad_s = Config.align_max_omega_rad_s;
                 out.motion_timeout_ms = 4000U;
-                Escape_Sign = -Escape_Sign;
+                if (Pending_Separate_Turn_Sign == 0.0f)
+                {
+                    Escape_Sign = -Escape_Sign;
+                }
             }
         }
         else
@@ -1834,13 +2148,25 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
             if ((uint32_t)(in.now_ms - State_Enter_Ms) >= Config.drop_verify_timeout_ms)
             {
-                Clear_Cargo();
-                Gate_Closed_Cmd = false;
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+                if (Drop_Precheck_Blocked_With_Valid_Cargo && !near_cyan_event && !near_non_valid_corral_event &&
+                    Latest_Vision.corral_cyan_cnt == 0U)
+                {
+                    // 复核期间已确认框内货物合法且因框前冲突/危险块受阻（例如闪烁未凑满连续 3 帧），
+                    // 超时仍保持闭杆带货走平滑弧线绕角，避免抬杆把原物块丢掉。
+                    const float rev_m = Available_Reverse_M(
+                        vision_fresh, rear_sensor_clear, opponent_alert, std::fabs(Config.drop_detour_backout_m));
+                    Start_Drop_Detour(in, rev_m, out);
+                }
+                else
+                {
+                    Clear_Cargo();
+                    Gate_Closed_Cmd = false;
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+                }
                 break;
             }
-            if (near_hazard_event)
+            if (near_cyan_event)
             {
                 Clear_Cargo();
                 Gate_Closed_Cmd = false;
@@ -1860,7 +2186,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             Confirm_Boundary_Accept_Id = Vision_Accept_Counter;
             {
                 const Enum_Corral_Verdict verdict = Validate_Corral(Latest_Vision);
-                if (verdict == CORRAL_ILLEGAL_HAZARD_OR_EXCESS)
+                if (Latest_Vision.corral_cyan_cnt > 0U)
                 {
                     Clear_Cargo();
                     Gate_Closed_Cmd = false;
@@ -1868,6 +2194,24 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                     Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
                     break;
                 }
+                if (verdict == CORRAL_ILLEGAL_HAZARD_OR_EXCESS)
+                {
+                    // 闭杆冲坡前复核中（INSPECT_CORRAL 已锁货）：无浅蓝的非合法超量/混装需连续 3 帧确认，
+                    // 防止杆外冲突块单帧擦边误入 CORRAL 立刻抬杆丢货；同时立即清零 Confirm_Count 禁止冲坡。
+                    Confirm_Count = 0U;
+                    Drop_Blocked_Count = 0U;
+                    Drop_Empty_Count = 0U;
+                    Drop_Precheck_Blocked_With_Valid_Cargo = false;
+                    if (++Drop_Excess_Count >= Config.confirm_frames_required)
+                    {
+                        Clear_Cargo();
+                        Gate_Closed_Cmd = false;
+                        Camera_Near_Cmd = false;
+                        Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+                    }
+                    break;
+                }
+                Drop_Excess_Count = 0U;
                 const bool cargo_ok = (Cargo_Is_Casualty && verdict == CORRAL_VALID_CASUALTY) ||
                                       (!Cargo_Is_Casualty && verdict == CORRAL_VALID_MATERIALS);
                 const bool path_clear =
@@ -1876,6 +2220,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 {
                     Confirm_Count = 0U;
                     Drop_Blocked_Count = 0U;
+                    Drop_Precheck_Blocked_With_Valid_Cargo = false;
                     if (++Drop_Empty_Count >= Config.confirm_frames_required)
                     {
                         Clear_Cargo();
@@ -1888,17 +2233,27 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 Drop_Empty_Count = 0U;
                 if (!path_clear)
                 {
-                    // 框前存在浅蓝危险块或推入路径不安全：严禁冲坡！
+                    // 框前存在浅蓝危险块或冲突色块：严禁冲坡！
                     Confirm_Count = 0U;
+                    if (cargo_ok)
+                    {
+                        Drop_Precheck_Blocked_With_Valid_Cargo = true;
+                        if (Latest_Vision.target_err_x_mrad != 0)
+                        {
+                            Drop_Precheck_Blocker_Err_Rad =
+                                Config.target_yaw_sign * static_cast<float>(Latest_Vision.target_err_x_mrad) *
+                                Millirad_To_Rad;
+                        }
+                    }
                     if (++Drop_Blocked_Count >= Config.confirm_frames_required)
                     {
                         if (cargo_ok)
                         {
-                            // 框内货物本身合法：保持闭杆带货、抬头后退绕角重寻安全区，不原地丢货。
-                            Camera_Near_Cmd = false;
+                            // 框内货物本身合法：保持闭杆带货、抬头走平滑弧线绕角重寻安全区，不原地丢货。
                             const float rev_m = Available_Reverse_M(
-                                vision_fresh, rear_sensor_clear, opponent_alert, std::fabs(Config.escape_backout_m));
-                            Start_Escape(in, rev_m, out);
+                                vision_fresh, rear_sensor_clear, opponent_alert,
+                                std::fabs(Config.drop_detour_backout_m));
+                            Start_Drop_Detour(in, rev_m, out);
                         }
                         else
                         {
@@ -1997,6 +2352,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 {
                     Sub_Phase = 2U;
                     State_Enter_Ms = in.now_ms;
+                    Reset_Confirm_Streak();
+                    Drop_Verify_Saw_Residual = false;
                     out.drive_action = DRIVE_ACTION_SOFT_STOP;
                 }
             }
@@ -2011,6 +2368,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 State_Enter_Ms = in.now_ms;
                 Standstill_Abrupt_Stop = true;
                 Reset_Confirm_Streak();
+                Drop_Verify_Saw_Residual = false;
                 Engage_Standstill_Gate(in.now_ms, in);
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
             }
@@ -2020,6 +2378,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 State_Enter_Ms = in.now_ms;
                 Standstill_Abrupt_Stop = false;
                 Reset_Confirm_Streak();
+                Drop_Verify_Saw_Residual = false;
                 if (in.use_motor_feedback_seq)
                 {
                     Engage_Standstill_Gate(in.now_ms, in);
@@ -2038,6 +2397,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 Standstill_Abrupt_Stop || reverse_clearance_lost || opponent_alert || in.chassis_stalled;
             if (in.chassis_active || !in.wheels_still)
             {
+                Reset_Confirm_Streak();
                 if ((uint32_t)(in.now_ms - State_Enter_Ms) >= 1500U)
                 {
                     Fault_Stop(in.now_ms);
@@ -2051,36 +2411,113 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
             if (!in.gate_settled && (uint32_t)(in.now_ms - State_Enter_Ms) < 1500U)
             {
+                Reset_Confirm_Streak();
                 out.drive_action = DRIVE_ACTION_SOFT_STOP;
                 break;
             }
-            // 开杆平视倒车停稳后，计入已送达并原地转身离开安全区再开启下一趟搜索。
-            if (!First_Green_Unlocked && !Cargo_Is_Casualty &&
-                Cargo_Green == 1U && Cargo_Black == 0U && Cargo_Orange == 0U)
+
+            // 退回停稳后在平视 FAR 视角连续 3 帧做正前方坡脚残留检测：
+            // 仅当 VIS_FLAG_DROP_CONFIRMED 连续确认无残留时才计入送达并解锁首单；
+            // 若坡脚外仍有本趟同色残留块，则严禁计分/解锁，直接进入分级复推或清门放弃。
+            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            if (!in.camera_settled || Latest_Vision.camera_view != CAMERA_VIEW_FAR)
             {
-                First_Green_Unlocked = true;
+                Reset_Confirm_Streak();
+                if ((uint32_t)(in.now_ms - State_Enter_Ms) >= Config.drop_verify_timeout_ms)
+                {
+                    if (Drop_Verify_Saw_Residual)
+                    {
+                        Handle_Drop_Residual_Detected(in, out);
+                    }
+                    else
+                    {
+                        Clear_Cargo();
+                        Reset_Drop_Recovery();
+                        Has_Last_Target_Err = false;
+                        Start_Drop_Turn_Away(in, out);
+                    }
+                }
+                break;
             }
-            Delivered_Green = static_cast<uint8_t>(Delivered_Green + Cargo_Green);
-            Delivered_Black = static_cast<uint8_t>(Delivered_Black + Cargo_Black);
-            Delivered_Orange = static_cast<uint8_t>(Delivered_Orange + Cargo_Orange);
-            Clear_Cargo();
-            Record_Progress(in.now_ms, true);
-            Has_Last_Target_Err = false;
-            Camera_Near_Cmd = false;
-            if (Config.drop_turn_away_rad > 0.0f)
+
+            if (Vision_Accept_Counter != Confirm_Boundary_Accept_Id)
             {
-                Sub_Phase = 3U;
-                State_Enter_Ms = in.now_ms;
-                out.drive_action = DRIVE_ACTION_START_TURN;
-                out.delta_yaw_rad = Escape_Sign * Config.drop_turn_away_rad;
-                out.angular_rad_s = Config.align_max_omega_rad_s;
-                out.motion_timeout_ms = 8000U;
-                Escape_Sign = -Escape_Sign;
+                Confirm_Boundary_Accept_Id = Vision_Accept_Counter;
+                const bool drop_confirmed =
+                    !drop_unconfirmed_event && ((Latest_Vision.flags & VIS_FLAG_DROP_CONFIRMED) != 0U);
+                if (drop_confirmed)
+                {
+                    Drop_Residual_Count = 0U;
+                    if (++Confirm_Count >= Config.confirm_frames_required)
+                    {
+                        if (!First_Green_Unlocked && !Cargo_Is_Casualty &&
+                            Cargo_Green == 1U && Cargo_Black == 0U && Cargo_Orange == 0U)
+                        {
+                            First_Green_Unlocked = true;
+                        }
+                        Delivered_Green = static_cast<uint8_t>(Delivered_Green + Cargo_Green);
+                        Delivered_Black = static_cast<uint8_t>(Delivered_Black + Cargo_Black);
+                        Delivered_Orange = static_cast<uint8_t>(Delivered_Orange + Cargo_Orange);
+                        Clear_Cargo();
+                        Reset_Drop_Recovery();
+                        Record_Progress(in.now_ms, true);
+                        Has_Last_Target_Err = false;
+                        Start_Drop_Turn_Away(in, out);
+                        break;
+                    }
+                }
+                else
+                {
+                    Confirm_Count = 0U;
+                    Drop_Verify_Saw_Residual = true;
+                    const bool home_valid = (Latest_Vision.flags & VIS_FLAG_HOME_VALID) != 0U;
+                    const bool target_valid = (Latest_Vision.flags & VIS_FLAG_TARGET_VALID) != 0U;
+                    if (home_valid && target_valid)
+                    {
+                        const float home_err =
+                            Config.target_yaw_sign * static_cast<float>(Latest_Vision.home_err_x_mrad) * Millirad_To_Rad;
+                        const float tgt_err =
+                            Config.target_yaw_sign * static_cast<float>(Latest_Vision.target_err_x_mrad) * Millirad_To_Rad;
+                        const float delta = home_err - tgt_err;
+                        if (std::fabs(delta) >= 0.03f)
+                        {
+                            Drop_Reposition_Sign = (delta >= 0.0f) ? 1.0f : -1.0f;
+                        }
+                        else if (std::fabs(home_err) >= 0.03f)
+                        {
+                            Drop_Reposition_Sign = (home_err >= 0.0f) ? 1.0f : -1.0f;
+                        }
+                    }
+                    else if (home_valid)
+                    {
+                        const float home_err =
+                            Config.target_yaw_sign * static_cast<float>(Latest_Vision.home_err_x_mrad) * Millirad_To_Rad;
+                        if (std::fabs(home_err) >= 0.03f)
+                        {
+                            Drop_Reposition_Sign = (home_err >= 0.0f) ? 1.0f : -1.0f;
+                        }
+                    }
+                    if (++Drop_Residual_Count >= Config.confirm_frames_required)
+                    {
+                        Handle_Drop_Residual_Detected(in, out);
+                        break;
+                    }
+                }
             }
-            else
+
+            if ((uint32_t)(in.now_ms - State_Enter_Ms) >= Config.drop_verify_timeout_ms)
             {
-                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
-                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                if (Drop_Verify_Saw_Residual)
+                {
+                    Handle_Drop_Residual_Detected(in, out);
+                }
+                else
+                {
+                    Clear_Cargo();
+                    Reset_Drop_Recovery();
+                    Has_Last_Target_Err = false;
+                    Start_Drop_Turn_Away(in, out);
+                }
             }
         }
         else
@@ -2125,17 +2562,26 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                     Sub_Phase = 0U;
                     State_Enter_Ms = in.now_ms;
                     Escape_Reversed_M = 0.0f;
-                    Output_Escape_Wiggle_Reverse(0U, out);
+                    if (Escape_Straight_Reverse)
+                    {
+                        out.drive_action = DRIVE_ACTION_START_DISTANCE;
+                        out.distance_m = -rev_m;
+                        out.speed_mps = Config.drop_backout_speed_mps;
+                        out.motion_timeout_ms = 4000U;
+                    }
+                    else
+                    {
+                        Output_Escape_Wiggle_Reverse(0U, out);
+                    }
                 }
                 else
                 {
                     Sub_Phase = 2U;
                     State_Enter_Ms = in.now_ms;
                     out.drive_action = DRIVE_ACTION_START_TURN;
-                    out.delta_yaw_rad = Escape_Sign * Config.escape_turn_rad;
+                    out.delta_yaw_rad = Pending_Escape_Turn_Sign * Pending_Escape_Turn_Rad;
                     out.angular_rad_s = Config.align_max_omega_rad_s;
                     out.motion_timeout_ms = 4000U;
-                    Escape_Sign = -Escape_Sign;
                 }
             }
         }
@@ -2148,8 +2594,10 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
             const uint32_t rev_elapsed_ms = static_cast<uint32_t>(in.now_ms - State_Enter_Ms);
             const bool reverse_done =
-                (Escape_Reversed_M >= Pending_Escape_Reverse_M) ||
-                (rev_elapsed_ms >= Config.escape_reverse_timeout_ms);
+                Escape_Straight_Reverse
+                    ? (in.chassis_motion_done || (!in.chassis_active && rev_elapsed_ms > 20U))
+                    : ((Escape_Reversed_M >= Pending_Escape_Reverse_M) ||
+                       (rev_elapsed_ms >= Config.escape_reverse_timeout_ms));
             if (opponent_alert || in.chassis_stalled || in.chassis_motion_aborted || reverse_clearance_lost)
             {
                 // Cancel reverse immediately and engage global standstill gate before turning.
@@ -2167,10 +2615,9 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                     Sub_Phase = 2U;
                     State_Enter_Ms = in.now_ms;
                     out.drive_action = DRIVE_ACTION_START_TURN;
-                    out.delta_yaw_rad = Escape_Sign * Config.escape_turn_rad;
+                    out.delta_yaw_rad = Pending_Escape_Turn_Sign * Pending_Escape_Turn_Rad;
                     out.angular_rad_s = Config.align_max_omega_rad_s;
                     out.motion_timeout_ms = 4000U;
-                    Escape_Sign = -Escape_Sign;
                 }
                 else
                 {
@@ -2186,7 +2633,14 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
             else
             {
-                Output_Escape_Wiggle_Reverse(rev_elapsed_ms, out);
+                if (Escape_Straight_Reverse)
+                {
+                    out.drive_action = DRIVE_ACTION_KEEP;
+                }
+                else
+                {
+                    Output_Escape_Wiggle_Reverse(rev_elapsed_ms, out);
+                }
             }
         }
         else if (Sub_Phase == 1U)
@@ -2211,33 +2665,206 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 Sub_Phase = 2U;
                 State_Enter_Ms = in.now_ms;
                 out.drive_action = DRIVE_ACTION_START_TURN;
-                out.delta_yaw_rad = Escape_Sign * Config.escape_turn_rad;
+                out.delta_yaw_rad = Pending_Escape_Turn_Sign * Pending_Escape_Turn_Rad;
                 out.angular_rad_s = Config.align_max_omega_rad_s;
                 out.motion_timeout_ms = 4000U;
-                Escape_Sign = -Escape_Sign;
+            }
+        }
+        else if (Sub_Phase == 2U)
+        {
+            if (in.chassis_motion_done)
+            {
+                if (Escape_Relocate_On_Done)
+                {
+                    // 清门放弃：已拉离紫坡 30 cm 并背离转过 90°，交由 BACK_OUT_SEPARATE 抬杆放下 + 退 18 cm + 再转 60°。
+                    const float away_sign = Pending_Escape_Turn_Sign;
+                    Clear_Cargo();
+                    Reset_Drop_Recovery();
+                    Gate_Closed_Cmd = false;
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+                    Pending_Separate_Turn_Rad = Config.drop_relocate_leave_turn_rad;
+                    Pending_Separate_Turn_Sign = away_sign;
+                    out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                }
+                else if (Pending_Escape_Forward_M > 0.01f)
+                {
+                    // 第 3 次换角复推：倒退 15 cm 并偏转 55° 后，闭杆直线前进 13 cm 移出死角，再回正寻区重推。
+                    Sub_Phase = 5U;
+                    State_Enter_Ms = in.now_ms;
+                    out.drive_action = DRIVE_ACTION_START_DISTANCE;
+                    out.distance_m = Pending_Escape_Forward_M;
+                    out.speed_mps = Config.drop_detour_arc_speed_mps;
+                    out.motion_timeout_ms = 3000U;
+                }
+                else if (Pending_Escape_Arc_M > 0.01f)
+                {
+                    // 冲坡前绕角：转完切向初角后，立即以平滑圆弧向前外摆并向安全区侧回弯。
+                    Sub_Phase = 4U;
+                    State_Enter_Ms = in.now_ms;
+                    Escape_Arc_Travelled_M = 0.0f;
+                    Escape_Arc_Turned_Rad = 0.0f;
+                    out.drive_action = DRIVE_ACTION_VELOCITY;
+                    out.linear_mps = Config.drop_detour_arc_speed_mps;
+                    out.angular_rad_s = -Pending_Escape_Turn_Sign * Pending_Escape_Arc_Omega_Rad_S;
+                }
+                else
+                {
+                    if (Gate_Closed_Cmd)
+                    {
+                        // 前杆已闭框带货，脱困完成后直接保持平视回 FIND_HOME 继续搜区。
+                        Camera_Near_Cmd = false;
+                        Enter_State(MISSION_FIND_HOME, in.now_ms);
+                    }
+                    else
+                    {
+                        Camera_Near_Cmd = false;
+                        Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                    }
+                    out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                }
+            }
+            else if (in.chassis_stalled || in.chassis_motion_aborted || !in.chassis_active)
+            {
+                if (Escape_Relocate_On_Done)
+                {
+                    const float away_sign = Pending_Escape_Turn_Sign;
+                    Clear_Cargo();
+                    Reset_Drop_Recovery();
+                    Gate_Closed_Cmd = false;
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+                    Pending_Separate_Turn_Rad = Config.drop_relocate_leave_turn_rad;
+                    Pending_Separate_Turn_Sign = away_sign;
+                    out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                }
+                else if (Pending_Escape_Forward_M > 0.01f)
+                {
+                    Last_Target_Err_Rad = -Pending_Escape_Turn_Sign * 0.5f;
+                    Has_Last_Target_Err = true;
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_FIND_HOME, in.now_ms);
+                    out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                }
+                else
+                {
+                    // Turn failed/stalled/timed out: consume escape budget rather than treating as success.
+                    Start_Escape(in, 0.0f, out);
+                }
+            }
+            else
+            {
+                out.drive_action = DRIVE_ACTION_KEEP;
+            }
+        }
+        else if (Sub_Phase == 4U)
+        {
+            // Sub_Phase 4: 闭杆平滑圆弧绕近，后半段锁定安全区后无缝切入 MISSION_APPROACH_HOME。
+            if (fwd_d > 0.0f)
+            {
+                Escape_Arc_Travelled_M += fwd_d;
+            }
+            Escape_Arc_Turned_Rad += std::fabs(yaw_d);
+            const uint32_t arc_elapsed_ms = static_cast<uint32_t>(in.now_ms - State_Enter_Ms);
+            const float max_arc_turn_rad = Pending_Escape_Turn_Rad + 0.35f;
+
+            if (opponent_alert || in.chassis_stalled || in.chassis_motion_aborted)
+            {
+                Last_Target_Err_Rad = -Pending_Escape_Turn_Sign * 0.5f;
+                Has_Last_Target_Err = true;
+                Camera_Near_Cmd = false;
+                Enter_State(Gate_Closed_Cmd ? MISSION_FIND_HOME : MISSION_SEARCH_TARGET, in.now_ms);
+                out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+            }
+            else if (Gate_Closed_Cmd &&
+                     Escape_Arc_Travelled_M >= Config.drop_detour_arc_min_m &&
+                     in.camera_settled && Latest_Vision.camera_view == CAMERA_VIEW_FAR &&
+                     (Latest_Vision.flags & VIS_FLAG_HOME_VALID) != 0U)
+            {
+                const float err_rad =
+                    Config.target_yaw_sign * static_cast<float>(Latest_Vision.home_err_x_mrad) * Millirad_To_Rad;
+                const float abs_err = std::fabs(err_rad);
+                if (abs_err <= Config.drop_detour_arc_handoff_err_rad)
+                {
+                    Last_Target_Seen_Ms = in.now_ms;
+                    Last_Target_Err_Rad = err_rad;
+                    Has_Last_Target_Err = true;
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_APPROACH_HOME, in.now_ms);
+                    float linear = 0.0f;
+                    if (abs_err <= Config.approach_forward_err_rad)
+                    {
+                        const float align_scale =
+                            std::clamp(1.0f - abs_err / std::max(0.01f, Config.approach_forward_err_rad), 0.0f, 1.0f);
+                        linear = Config.approach_min_speed_mps +
+                                 align_scale * (Config.approach_max_speed_mps - Config.approach_min_speed_mps);
+                    }
+                    float omega = 0.0f;
+                    if (abs_err > Config.align_deadband_rad)
+                    {
+                        const float min_omega =
+                            (linear > 0.0f) ? Config.align_move_min_omega_rad_s : Config.align_min_omega_rad_s;
+                        const float raw_mag =
+                            min_omega + Config.align_kp_omega * (abs_err - Config.align_deadband_rad);
+                        const float mag = std::min(raw_mag, Config.align_max_omega_rad_s);
+                        omega = (err_rad >= 0.0f) ? mag : -mag;
+                    }
+                    out.drive_action = DRIVE_ACTION_VELOCITY;
+                    out.linear_mps = linear;
+                    out.angular_rad_s = omega;
+                }
+                else if (Escape_Arc_Travelled_M >= Pending_Escape_Arc_M ||
+                         Escape_Arc_Turned_Rad >= max_arc_turn_rad ||
+                         arc_elapsed_ms >= Config.drop_detour_arc_timeout_ms)
+                {
+                    Last_Target_Err_Rad = err_rad;
+                    Has_Last_Target_Err = true;
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_FIND_HOME, in.now_ms);
+                    out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                }
+                else
+                {
+                    out.drive_action = DRIVE_ACTION_VELOCITY;
+                    out.linear_mps = Config.drop_detour_arc_speed_mps;
+                    out.angular_rad_s = -Pending_Escape_Turn_Sign * Pending_Escape_Arc_Omega_Rad_S;
+                }
+            }
+            else if (Escape_Arc_Travelled_M >= Pending_Escape_Arc_M ||
+                     Escape_Arc_Turned_Rad >= max_arc_turn_rad ||
+                     arc_elapsed_ms >= Config.drop_detour_arc_timeout_ms)
+            {
+                Last_Target_Err_Rad = -Pending_Escape_Turn_Sign * 0.5f;
+                Has_Last_Target_Err = true;
+                Camera_Near_Cmd = false;
+                Enter_State(Gate_Closed_Cmd ? MISSION_FIND_HOME : MISSION_SEARCH_TARGET, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
+            else
+            {
+                out.drive_action = DRIVE_ACTION_VELOCITY;
+                out.linear_mps = Config.drop_detour_arc_speed_mps;
+                out.angular_rad_s = -Pending_Escape_Turn_Sign * Pending_Escape_Arc_Omega_Rad_S;
             }
         }
         else
         {
-            if (in.chassis_motion_done)
+            // Sub_Phase 5: 第 3 次换角复推的偏角直行段，结束后向安全区方向回转对正并重推。
+            if (opponent_alert || in.chassis_stalled || in.chassis_motion_aborted)
             {
-                if (Gate_Closed_Cmd)
-                {
-                    // 前杆已闭框带货，脱困完成后直接保持平视回 FIND_HOME 继续搜区。
-                    Camera_Near_Cmd = false;
-                    Enter_State(MISSION_FIND_HOME, in.now_ms);
-                }
-                else
-                {
-                    Camera_Near_Cmd = false;
-                    Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
-                }
-                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                Last_Target_Err_Rad = -Pending_Escape_Turn_Sign * 0.5f;
+                Has_Last_Target_Err = true;
+                Camera_Near_Cmd = false;
+                Enter_State(MISSION_FIND_HOME, in.now_ms);
+                out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
             }
-            else if (in.chassis_stalled || in.chassis_motion_aborted || !in.chassis_active)
+            else if (in.chassis_motion_done || (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U))
             {
-                // Turn failed/stalled/timed out: consume escape budget rather than treating as success.
-                Start_Escape(in, 0.0f, out);
+                Last_Target_Err_Rad = -Pending_Escape_Turn_Sign * 0.5f;
+                Has_Last_Target_Err = true;
+                Camera_Near_Cmd = false;
+                Enter_State(MISSION_FIND_HOME, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
             }
             else
             {
@@ -2265,6 +2892,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             Vision_Outage_Active = false;
             Interrupted_By_Stale_Vision = false;
             Clear_Cargo();
+            Reset_Drop_Recovery();
             Pre_Match_Wait_Servo_Apply = true;
             Enter_State(MISSION_PRE_MATCH, in.now_ms);
         }

@@ -490,12 +490,121 @@ class RescueVisionProcessor:
                     regions.append((min(z.x, r.x), min(z.y2, r.y), max(z.x2, r.x2), max(z.y2, r.y2)))
         return regions
 
+    def _roi_lab_pixels(self, aligned_img, roi: Tuple[int, int, int, int], labels: Sequence[str]) -> int:
+        """Count LAB-matched pixels for the best matching surface label inside a tiny clipped ROI."""
+        rx, ry, rw, rh = roi
+        if rw < 2 or rh < 2:
+            return 0
+        best_px = 0
+        for lbl in labels:
+            thresh = self.cfg.lab_thresholds.get(lbl)
+            if not thresh:
+                continue
+            found = _find_blobs_fast(
+                aligned_img,
+                [tuple(thresh)],
+                x_stride=1,
+                y_stride=1,
+                roi=roi,
+                pixels_threshold=4,
+                area_threshold=4,
+                merge=True,
+            )
+            px = sum(int(item.pixels()) for item in found)
+            if px > best_px:
+                best_px = px
+        return best_px
+
+    def _is_block_inside_safe_zone(
+        self,
+        block: Blob,
+        excluded_regions: Sequence[Tuple[int, int, int, int]],
+        aligned_img=None,
+    ) -> bool:
+        """Check whether a block rests inside a red/blue safe zone rather than on the outer white floor."""
+        if not any(rx1 <= block.cx <= rx2 and ry1 <= block.y2 <= ry2 for rx1, ry1, rx2, ry2 in excluded_regions):
+            return False
+        if aligned_img is None or not hasattr(aligned_img, "find_blobs"):
+            return True
+
+        fw = int(self.cfg.frame_width)
+        fh = int(self.cfg.frame_height)
+        bx1 = max(0, min(fw, int(block.x)))
+        bx2 = max(0, min(fw, int(block.x2)))
+        by1 = max(0, min(fh, int(block.y2)))
+        by2 = max(0, min(fh, int(block.y2) + 6))
+        bw = bx2 - bx1
+        bh = by2 - by1
+        if bw < 2 or bh < 2:
+            return False
+
+        mat_labels = tuple(lbl for lbl in ("red_zone", "blue_zone") if lbl in self.cfg.lab_thresholds)
+        if not mat_labels:
+            return True
+
+        below_roi = (bx1, by1, bw, bh)
+        min_mat_px = max(8, (bw * bh) // 4)
+        if self._roi_lab_pixels(aligned_img, below_roi, mat_labels) >= min_mat_px:
+            return True
+
+        # A block pushed just inside the front inner rim of the mat may have purple ramp directly
+        # below y2, with red/blue mat immediately beside its lower corners outside the block box.
+        if "purple_ramp" in self.cfg.lab_thresholds and (
+            self._roi_lab_pixels(aligned_img, below_roi, ("purple_ramp",)) >= min_mat_px
+        ):
+            sy1 = max(0, min(fh, int(block.y2) - 6))
+            sy2 = max(0, min(fh, int(block.y2)))
+            sh = sy2 - sy1
+            if sh >= 2:
+                left_x1 = max(0, bx1 - 6)
+                left_roi = (left_x1, sy1, bx1 - left_x1, sh)
+                right_x2 = min(fw, bx2 + 6)
+                right_roi = (bx2, sy1, right_x2 - bx2, sh)
+                if (
+                    self._roi_lab_pixels(aligned_img, left_roi, mat_labels) >= 10
+                    or self._roi_lab_pixels(aligned_img, right_roi, mat_labels) >= 10
+                ):
+                    return True
+        return False
+
+    def _collect_front_residual_blocks(
+        self,
+        blocks: List[Blob],
+        home: Optional[Blob],
+        excluded_regions: Sequence[Tuple[int, int, int, int]],
+        first_green_unlocked: bool,
+        carrying_casualty: bool,
+        aligned_img=None,
+    ) -> List[Blob]:
+        """Collect un-pushed cargo-colored blocks still outside the safe zone ahead of the robot."""
+        if not first_green_unlocked:
+            expected_labels = ("green",)
+        elif carrying_casualty:
+            expected_labels = ("orange",)
+        else:
+            expected_labels = ("green", "black")
+
+        min_y2 = max(115, int(home.y2) - 24) if home is not None else 120
+        residuals: List[Blob] = []
+        for b in blocks:
+            if b.label not in expected_labels:
+                continue
+            if b.y2 < min_y2:
+                continue
+            if abs(self.bearing_mrad(b.cx)) > 385:
+                continue
+            if self._is_block_inside_safe_zone(b, excluded_regions, aligned_img):
+                continue
+            residuals.append(b)
+        return residuals
+
     def _select_best_target(
         self,
         blocks: List[Blob],
         first_green_unlocked: bool,
         hazards: List[Blob],
         excluded_regions: Sequence[Tuple[int, int, int, int]] = (),
+        aligned_img=None,
     ) -> Optional[Blob]:
         # Rule priority: before unlock ONLY green; after unlock orange (15) > black (10) > green (5).
         priority = {"orange": 3, "black": 2, "green": 1}
@@ -505,9 +614,9 @@ class RescueVisionProcessor:
                 continue
             if not first_green_unlocked and b.label != "green":
                 continue
-            # Use bottom-center ground-contact point so foreground blocks standing in front of
-            # a safe zone aren't dropped merely because their tops project onto the mat behind.
-            if any(rx1 <= b.cx <= rx2 and ry1 <= b.y2 <= ry2 for rx1, ry1, rx2, ry2 in excluded_regions):
+            # Use bottom-center ground-contact point (refined with mat LAB pixels when available)
+            # so foreground blocks standing in front of a safe zone aren't falsely excluded.
+            if self._is_block_inside_safe_zone(b, excluded_regions, aligned_img):
                 continue
             hazard_penalty = 0
             for hz in hazards:
@@ -782,13 +891,13 @@ class RescueVisionProcessor:
 
         return home, assoc_ramp, half_matches, opp_near, home_err_mrad, home_bottom_y
 
-    def _is_drop_path_hazards_clear(
+    def _collect_drop_path_hazards(
         self,
         home: Optional[Blob],
         assoc_ramp: Optional[Blob],
         hazards: List[Blob],
         unknowns: List[Blob],
-    ) -> bool:
+    ) -> List[Blob]:
         # 冲坡前低头复核仅检查框前 near_drop_roi 及可见时的安全区/紫坡/衔接走廊无危险块，
         # 不因低头视角过近导致 home 或 assoc_ramp 出画/漏检而误将 VIS_FLAG_DROP_PATH_CLEAR 置 0。
         corral_roi = self.cfg.near_corral_roi
@@ -809,22 +918,33 @@ class RescueVisionProcessor:
             self.cfg.vision_backend == "hybrid" and self.cfg.hybrid_lab_unknown_backup
         )
         check_blobs = (hazards + unknowns) if include_unknowns else hazards
+        blocking: List[Blob] = []
         for bad in check_blobs:
             in_home = home is not None and _rects_intersect(bad.x, bad.y, bad.w, bad.h, home.x, home.y, home.w, home.h)
             on_ramp = assoc_ramp is not None and bad.y < ramp_bot_y and bad.y2 > ramp_inner_y
             if in_home or on_ramp or _blob_in_roi(bad, drop_roi) or _blob_in_roi(bad, corridor_roi):
-                return False
-        return True
+                blocking.append(bad)
+        return blocking
 
-    def _has_front_conflicting_block(
+    def _is_drop_path_hazards_clear(
+        self,
+        home: Optional[Blob],
+        assoc_ramp: Optional[Blob],
+        hazards: List[Blob],
+        unknowns: List[Blob],
+    ) -> bool:
+        return not self._collect_drop_path_hazards(home, assoc_ramp, hazards, unknowns)
+
+    def _collect_front_conflicting_blocks(
         self,
         zones: List[Blob],
         ramps: List[Blob],
         blocks: List[Blob],
         first_green_unlocked: bool,
         carrying_casualty: bool,
-    ) -> bool:
-        """Detect conflicting blocks in near_drop_roi outside the corral and safe zones/ramps."""
+        aligned_img=None,
+    ) -> List[Blob]:
+        """Collect conflicting blocks in near_drop_roi outside the corral and safe zones/ramps."""
         if not first_green_unlocked:
             conflict_labels = ("green", "black", "orange")
         elif carrying_casualty:
@@ -835,6 +955,7 @@ class RescueVisionProcessor:
         corral_roi = self.cfg.near_corral_roi
         drop_roi = self.cfg.near_drop_roi
         excluded_regions = self._collect_safe_zone_regions(zones, ramps)
+        blocking: List[Blob] = []
         for b in blocks:
             if b.label not in conflict_labels:
                 continue
@@ -843,10 +964,28 @@ class RescueVisionProcessor:
                 continue
             # Use bottom-center ground contact so a block standing on the floor in front of
             # the ramp is still caught even when its upper edge overlaps the zone/ramp box.
-            if any(rx1 <= b.cx <= rx2 and ry1 <= b.y2 <= ry2 for rx1, ry1, rx2, ry2 in excluded_regions):
+            if self._is_block_inside_safe_zone(b, excluded_regions, aligned_img):
                 continue
-            return True
-        return False
+            blocking.append(b)
+        return blocking
+
+    def _has_front_conflicting_block(
+        self,
+        zones: List[Blob],
+        ramps: List[Blob],
+        blocks: List[Blob],
+        first_green_unlocked: bool,
+        carrying_casualty: bool,
+    ) -> bool:
+        return bool(
+            self._collect_front_conflicting_blocks(
+                zones=zones,
+                ramps=ramps,
+                blocks=blocks,
+                first_green_unlocked=first_green_unlocked,
+                carrying_casualty=carrying_casualty,
+            )
+        )
 
     def _update_drop_baseline(
         self,
@@ -1111,7 +1250,34 @@ class RescueVisionProcessor:
             ):
                 flags |= (pre_match_settle_gen & 0x3) << VIS_FLAG_PRE_MATCH_GEN_SHIFT
             excluded_regions = self._collect_safe_zone_regions(zones, ramps)
-            best = self._select_best_target(blocks, first_green_unlocked, hazards, excluded_regions)
+            residuals: List[Blob] = []
+            if mission_state == MISSION_DROP_BACKOUT_VERIFY:
+                residuals = self._collect_front_residual_blocks(
+                    blocks=blocks,
+                    home=home,
+                    excluded_regions=excluded_regions,
+                    first_green_unlocked=first_green_unlocked,
+                    carrying_casualty=carrying_casualty,
+                    aligned_img=aligned_img,
+                )
+                if not residuals:
+                    flags |= VIS_FLAG_DROP_CONFIRMED
+            if residuals:
+                best = min(
+                    residuals,
+                    key=lambda b: (
+                        abs(self.bearing_mrad(b.cx)),
+                        max(0, int(self.cfg.frame_height) - int(b.y2)),
+                    ),
+                )
+            else:
+                best = self._select_best_target(
+                    blocks,
+                    first_green_unlocked,
+                    hazards,
+                    excluded_regions,
+                    aligned_img=aligned_img,
+                )
             if best is not None:
                 flags |= VIS_FLAG_TARGET_VALID
                 state.target_type = _label_to_target_type(best.label)
@@ -1158,21 +1324,26 @@ class RescueVisionProcessor:
                 flags |= VIS_FLAG_SWEEP_CLEAR
 
             _ = wheels_moving
-            drop_path_hazards_clear = self._is_drop_path_hazards_clear(home, assoc_ramp, hazards, unknowns)
+            blocking_hazards = self._collect_drop_path_hazards(home, assoc_ramp, hazards, unknowns)
+            blocking_conflicts: List[Blob] = []
             if (
-                drop_path_hazards_clear
-                and gate_closed is True
+                gate_closed is True
                 and mission_state == MISSION_DROP_OPEN_AND_PUSH
                 and not drop_pushing
-                and self._has_front_conflicting_block(
+            ):
+                blocking_conflicts = self._collect_front_conflicting_blocks(
                     zones=zones,
                     ramps=ramps,
                     blocks=blocks,
                     first_green_unlocked=first_green_unlocked,
                     carrying_casualty=carrying_casualty,
+                    aligned_img=aligned_img,
                 )
-            ):
-                drop_path_hazards_clear = False
+            drop_path_hazards_clear = (not blocking_hazards) and (not blocking_conflicts)
+            if not drop_path_hazards_clear:
+                blockers = blocking_hazards + blocking_conflicts
+                mean_cx = sum(b.cx for b in blockers) / float(len(blockers))
+                state.target_err_x_mrad = self.bearing_mrad(mean_cx)
 
             baseline_ok, mis_cnt = self._update_drop_baseline(
                 home=home,

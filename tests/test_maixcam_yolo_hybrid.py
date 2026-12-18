@@ -24,6 +24,8 @@ from maixcam.protocol import (
     MISSION_DROP_OPEN_AND_PUSH,
     RescueProtocolParser,
     TARGET_GREEN_MATERIAL,
+    TARGET_ORANGE_CASUALTY,
+    TEAM_BLUE,
     TEAM_RED,
     TEL_FLAG_CAMERA_NEAR,
     TEL_FLAG_CAMERA_SETTLED,
@@ -251,6 +253,128 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(st.corral_green_cnt, 0)
         self.assertEqual(st.corral_cyan_cnt, 1)
         self.assertFalse(bool(st.flags & VIS_FLAG_CORRAL_SAFE))
+
+    def test_outside_front_right_corner_block_triggers_front_guard_not_corral_overflow(self) -> None:
+        cfg = RescueVisionConfig(
+            frame_width=320,
+            frame_height=224,
+            near_corral_roi=[30, 108, 236, 116],
+            near_drop_roi=[24, 0, 256, 66],
+            vision_backend="hybrid",
+            hybrid_lab_unknown_backup=False,
+        )
+        proc = RescueVisionProcessor(cfg)
+
+        # 1. Real-snapshot geometry (snap_20261217_130744_560): green inside corral + orange outside
+        #    front-right corner (7.8% corner clip into corral_roi, 812 px inside near_drop_roi).
+        #    MUST NOT inflate corral_orange_cnt; MUST clear VIS_FLAG_DROP_PATH_CLEAR for closed-gate escape.
+        dets_orange = [
+            YoloDetection(19, 125, 84, 87, "green", 0.89),
+            YoloDetection(252, 37, 68, 114, "orange", 0.92),
+        ]
+        blobs_orange = detections_to_blobs(resolve_cross_class_conflicts(dets_orange, cfg), cfg)
+        st_orange = proc.process(
+            blobs_orange,
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+            drop_pushing=False,
+        )
+        self.assertEqual(st_orange.corral_green_cnt, 1)
+        self.assertEqual(st_orange.corral_orange_cnt, 0)
+        self.assertFalse(bool(st_orange.flags & VIS_FLAG_DROP_PATH_CLEAR))
+        self.assertLess(st_orange.target_err_x_mrad, -100)  # Blocker on right -> negative bearing
+
+        # 2. Real-snapshot geometry (snap_20261217_130657_772): outside front-right cyan corner clip
+        #    (0.6% corner clip into corral_roi, inside near_drop_roi) MUST NOT falsely open gate as
+        #    in-corral cyan, while STILL strictly blocking VIS_FLAG_DROP_PATH_CLEAR.
+        dets_cyan = [
+            YoloDetection(19, 125, 84, 87, "green", 0.89),
+            YoloDetection(263, 48, 55, 68, "cyan", 0.92),
+        ]
+        blobs_cyan = detections_to_blobs(resolve_cross_class_conflicts(dets_cyan, cfg), cfg)
+        st_cyan = proc.process(
+            blobs_cyan,
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+            drop_pushing=False,
+        )
+        self.assertEqual(st_cyan.corral_green_cnt, 1)
+        self.assertEqual(st_cyan.corral_cyan_cnt, 0)
+        self.assertFalse(bool(st_cyan.flags & VIS_FLAG_DROP_PATH_CLEAR))
+        self.assertLess(st_cyan.target_err_x_mrad, -100)  # Front-right cyan -> negative bearing
+
+        # 3. True inside-corral green block pressed tight against front white bar (snap_20261217_121922_194:
+        #    47.9% overlap, cx inside corral) remains counted as inside corral.
+        dets_front_inside = [YoloDetection(136, 71, 64, 71, "green", 0.89)]
+        blobs_front_inside = detections_to_blobs(resolve_cross_class_conflicts(dets_front_inside, cfg), cfg)
+        st_front_inside = proc.process(
+            blobs_front_inside,
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+            drop_pushing=False,
+        )
+        self.assertEqual(st_front_inside.corral_green_cnt, 1)
+        self.assertTrue(bool(st_front_inside.flags & VIS_FLAG_DROP_PATH_CLEAR))
+        self.assertEqual(st_front_inside.target_err_x_mrad, 0)
+
+        # 4. Outside front-left block reports positive blocker bearing (> 0) so firmware curves RIGHT.
+        dets_front_left = [
+            YoloDetection(136, 130, 64, 71, "green", 0.89),
+            YoloDetection(30, 10, 56, 50, "orange", 0.90),
+        ]
+        blobs_front_left = detections_to_blobs(resolve_cross_class_conflicts(dets_front_left, cfg), cfg)
+        st_front_left = proc.process(
+            blobs_front_left,
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+            drop_pushing=False,
+        )
+        self.assertEqual(st_front_left.corral_green_cnt, 1)
+        self.assertEqual(st_front_left.corral_orange_cnt, 0)
+        self.assertFalse(bool(st_front_left.flags & VIS_FLAG_DROP_PATH_CLEAR))
+        self.assertGreater(st_front_left.target_err_x_mrad, 100)
+
+        # 5. Outside front-center block whose YOLO box extends slightly past y=108 (< 25% overlap)
+        #    is NOT counted in corral and still triggers front conflict guard.
+        dets_tall_front = [
+            YoloDetection(19, 125, 84, 87, "green", 0.89),
+            YoloDetection(130, 15, 70, 103, "orange", 0.90),
+        ]
+        blobs_tall_front = detections_to_blobs(resolve_cross_class_conflicts(dets_tall_front, cfg), cfg)
+        st_tall_front = proc.process(
+            blobs_tall_front,
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+            drop_pushing=False,
+        )
+        self.assertEqual(st_tall_front.corral_green_cnt, 1)
+        self.assertEqual(st_tall_front.corral_orange_cnt, 0)
+        self.assertFalse(bool(st_tall_front.flags & VIS_FLAG_DROP_PATH_CLEAR))
 
     def test_hybrid_near_view_lab_cyan_and_unknown_safety_net_and_drop_confirm(self) -> None:
         cfg = RescueVisionConfig(frame_width=320, frame_height=224)
@@ -1175,6 +1299,121 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(tr_uart.active_kind, "UART")
         tr_uart.service(now_s=2.0)
         self.assertEqual(tr_uart.active_kind, "UART")
+
+    def test_far_drop_backout_front_residual_and_mat_base_check(self) -> None:
+        """FAR DROP_BACKOUT_VERIFY flags un-pushed front residual blocks and uses foot LAB mat check on oblique zones."""
+        cfg = RescueVisionConfig(frame_width=320, frame_height=224, camera_hfov_deg=57.0)
+        proc = RescueVisionProcessor(cfg)
+
+        # Real snapshot geometry from snap_20261218_164220_579:
+        # #2 green sits on white floor right outside front-left ramp corner (y2=173, bearing=+64 mrad);
+        # #3 orange (y2=151) & #4 green (y2=138) sit on white floor inside oblique red_zone AABB (y2=152).
+        red_zone = Blob("red_zone", 87, 56, 233, 96, 22368, 1.0, from_yolo=True, score=0.88, divider_x=231.5)
+        ramp = Blob("purple_ramp", 169, 107, 86, 37, 902, 0.28, from_yolo=False)
+        green_stuck = Blob("green", 123, 134, 33, 39, 1287, 1.0, from_yolo=True, score=0.88)
+        orange_outside = Blob("orange", 236, 107, 43, 44, 1892, 1.0, from_yolo=True, score=0.88)
+        green_far_right = Blob("green", 274, 108, 29, 30, 870, 1.0, from_yolo=True, score=0.88)
+
+        class _FakeFootImg:
+            def __init__(self, mat_rects: list[tuple[int, int, int, int]], purple_rects: list[tuple[int, int, int, int]] | None = None) -> None:
+                self._mat_rects = mat_rects
+                self._purple_rects = purple_rects or []
+
+            def find_blobs(self, thresholds, roi=(0, 0, 320, 224), **_kwargs):
+                th = thresholds[0]
+                is_red = th == tuple(cfg.lab_thresholds["red_zone"])
+                is_purple = th == tuple(cfg.lab_thresholds["purple_ramp"])
+                rects = self._mat_rects if is_red else (self._purple_rects if is_purple else [])
+                rx, ry, rw, rh = roi
+                out = []
+                for mx1, my1, mx2, my2 in rects:
+                    ix1, iy1 = max(rx, mx1), max(ry, my1)
+                    ix2, iy2 = min(rx + rw, mx2), min(ry + rh, my2)
+                    if ix2 > ix1 and iy2 > iy1:
+                        px = (ix2 - ix1) * (iy2 - iy1)
+                        out.append(SimpleNamespace(pixels=lambda p=px: p))
+                return out
+
+        # 1. Pure-floor snapshot: #2 green is a front residual -> VIS_FLAG_DROP_CONFIRMED=0, target points at #2 green.
+        white_floor_img = _FakeFootImg(mat_rects=[(105, 65, 220, 118)])
+        st_res = proc.process(
+            [red_zone, ramp, green_stuck, orange_outside, green_far_right],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_RED,
+            first_green_unlocked=False,
+            carrying_casualty=False,
+            mission_state=MISSION_DROP_BACKOUT_VERIFY,
+            aligned_img=white_floor_img,
+        )
+        self.assertFalse(bool(st_res.flags & VIS_FLAG_DROP_CONFIRMED))
+        self.assertTrue(bool(st_res.flags & VIS_FLAG_TARGET_VALID))
+        self.assertEqual(st_res.target_type, TARGET_GREEN_MATERIAL)
+        self.assertEqual(st_res.target_err_x_mrad, proc.bearing_mrad(green_stuck.cx))
+
+        # 2. Same oblique floor image when delivering orange casualty (unlocked): #3 orange is on white floor
+        #    (0 red-mat pixels under y2=151) and within +/-22 deg -> caught as residual, NOT swallowed by red_zone AABB!
+        st_orange_res = proc.process(
+            [red_zone, ramp, orange_outside, green_far_right],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_RED,
+            first_green_unlocked=True,
+            carrying_casualty=True,
+            mission_state=MISSION_DROP_BACKOUT_VERIFY,
+            aligned_img=white_floor_img,
+        )
+        self.assertFalse(bool(st_orange_res.flags & VIS_FLAG_DROP_CONFIRMED))
+        self.assertEqual(st_orange_res.target_type, TARGET_ORANGE_CASUALTY)
+        self.assertEqual(st_orange_res.target_err_x_mrad, proc.bearing_mrad(orange_outside.cx))
+
+        # 3. Once the green block IS pushed inside the red mat (mat pixels right below y2), and only far-right
+        #    green (#4 at -399 mrad, outside +/-385 mrad sector) remains outside -> VIS_FLAG_DROP_CONFIRMED=1!
+        green_in_mat = Blob("green", 140, 75, 28, 30, 840, 1.0, from_yolo=True, score=0.88)
+        st_ok = proc.process(
+            [red_zone, ramp, green_in_mat, orange_outside, green_far_right],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_RED,
+            first_green_unlocked=False,
+            carrying_casualty=False,
+            mission_state=MISSION_DROP_BACKOUT_VERIFY,
+            aligned_img=white_floor_img,
+        )
+        self.assertTrue(bool(st_ok.flags & VIS_FLAG_DROP_CONFIRMED))
+
+        # 4. Block pushed just inside the inner front rim of the mat (purple ramp below y2, red mat on its side)
+        #    also counts as inside safe zone -> VIS_FLAG_DROP_CONFIRMED=1.
+        green_inner_rim = Blob("green", 140, 92, 28, 30, 840, 1.0, from_yolo=True, score=0.88)
+        inner_rim_img = _FakeFootImg(
+            mat_rects=[(100, 70, 220, 122)],
+            purple_rects=[(100, 122, 220, 134)],
+        )
+        st_rim = proc.process(
+            [red_zone, ramp, green_inner_rim],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_RED,
+            first_green_unlocked=False,
+            carrying_casualty=False,
+            mission_state=MISSION_DROP_BACKOUT_VERIFY,
+            aligned_img=inner_rim_img,
+        )
+        self.assertTrue(bool(st_rim.flags & VIS_FLAG_DROP_CONFIRMED))
+
+        # 5. FAR normal search (non-backout) must NOT set VIS_FLAG_DROP_CONFIRMED, and oblique white-floor
+        #    #3 orange is eligible when unlocked instead of being falsely filtered out by red_zone AABB.
+        st_search = proc.process(
+            [red_zone, ramp, green_stuck, orange_outside],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_RED,
+            first_green_unlocked=True,
+            carrying_casualty=False,
+            aligned_img=white_floor_img,
+        )
+        self.assertFalse(bool(st_search.flags & VIS_FLAG_DROP_CONFIRMED))
+        self.assertEqual(st_search.target_type, TARGET_ORANGE_CASUALTY)
 
 
 if __name__ == "__main__":

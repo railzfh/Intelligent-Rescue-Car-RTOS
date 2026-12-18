@@ -95,8 +95,8 @@
 | [maixcam/main.py](../maixcam/main.py) | 主循环：读取遥测并按视角/舵机到位与 `SETTLE_GEN` 主动排空相机帧缓冲；MaixCAM-Pro 收到低头状态 `TEL_FLAG_CAMERA_NEAR` 时自动点亮板载补光灯（`B3/GPIOB3`，离开低头/遥测超时 `1.5 s`/退出时自动熄灭，赛前支持手动覆盖、发车自动复位 `AUTO`）；默认关闭冗余光流估算（`enable_motion_stall_estimator=false`）；执行特征提取、规则决策并接入轻量调试服务；发送 `20 Hz` 视觉帧 / `5 Hz` 心跳 / `4 Hz` 赛前配置；`0.5 s` 串口调试日志；匹配锁定时 `10 Hz`、赛前 `20 Hz` 渲染触屏 HUD |
 | [maixcam/debug_server.py](../maixcam/debug_server.py) & [tools/maixcam_gui.py](../tools/maixcam_gui.py) | 按需编码的轻量 HTTP 调试/控制接口（默认 HTTP `:8765` + UDP `8766` 局域网自动发现 + 触屏左下角实时显示本机动态 `IP:8765`，兼容直连与 SSH `:22` 转发，发车 `LOCKED` 后自动拒绝写入）及 PC 端 PyQt6 图形化控制台（无参启动、自动发现或界面手动输 IP、单帧/连拍抓图、叠框与底边 `y2`/偏角标注、离线快照保存/回看、赛前配置/台架执行器/补光灯/参数在线微调） |
 | [maixcam/config.py](../maixcam/config.py) & [config.json](../maixcam/config.json) | 配置数据类、校验（含 `target_capture_bottom_y` / `home_drop_bottom_y` 帧高范围校验，已移除 `far_dist_k` / `far_horizon_y`）与实机默认配置 |
-| [maixcam/yolo.py](../maixcam/yolo.py) | `MaixYoloAdapter` 与 `HybridVisionExtractor`：7 类 `v4` YOLO11 推理（`model_13000.mud`，`cyan` 覆盖天蓝/靛蓝两种块、新增 `blackbar` 中线分隔条，兼容旧 6 类模型；`yolo_dual_buff=true` 双缓冲帧对齐）、跨类冲突 fail-closed 裁决（`blackbar` 不参与物块冲突/不入 `unknown`）、安全区 `divider_x` 优先取匹配到的 YOLO `blackbar`（中心在内且包含率 `>= 0.7`、裁剪 `[8%, 92%]`，未检出时回退 LAB 双垫/竖黑条及 `home.cx`）并保留前缘紫坡 LAB 提取、近视浅蓝 LAB 兜底、模型缺失自动回退 `LAB(FB)` |
-| [maixcam/vision.py](../maixcam/vision.py) | 纯 Python 几何与规则引擎 `RescueVisionProcessor`（桌面可单测）：远视安全区及紫坡内已送达物块过滤（底边接地点 `(cx, y2)`）、首单单绿/高分优先级选目标、左右半区对齐、近视围框/扫掠区计数与卸货基线逻辑、16×12 去均值运动估计及纯 LAB 提取函数 |
+| [maixcam/yolo.py](../maixcam/yolo.py) | `MaixYoloAdapter` 与 `HybridVisionExtractor`：7 类 `v4` YOLO11 推理（`model_13000.mud`，`cyan` 覆盖天蓝/靛蓝两种块、新增 `blackbar` 中线分隔条，兼容旧 6 类模型；`yolo_dual_buff=true` 双缓冲帧对齐）、跨类冲突 fail-closed 裁决（`blackbar` 不参与物块冲突/不入 `unknown`）、围框归属 `_box_in_corral()` 面积占比防擦边过滤（普通块中心在框内或同横向重叠 `>= 25%` / 侧外重叠 `>= 40%` 才判入框，浅蓝/未知保留中心对齐或 `>= 5%` fail-closed，避免杆外前角物块擦边误算入 `CORRAL`）、安全区 `divider_x` 优先取匹配到的 YOLO `blackbar`（中心在内且包含率 `>= 0.7`、裁剪 `[8%, 92%]`，未检出时回退 LAB 双垫/竖黑条及 `home.cx`）并保留前缘紫坡 LAB 提取、近视浅蓝 LAB 兜底、模型缺失自动回退 `LAB(FB)` |
+| [maixcam/vision.py](../maixcam/vision.py) | 纯 Python 几何与规则引擎 `RescueVisionProcessor`（桌面可单测）：远视安全区及紫坡内已送达物块过滤（底边接地点 `(cx, y2)` + 原图底边下方红/蓝垫面 LAB 像素防斜视角误吞）、首单单绿/高分优先级选目标、左右半区对齐、卸货退回后 `FAR` 态正前方坡脚残留检测（`VIS_FLAG_DROP_CONFIRMED`）、近视围框/扫掠区计数与卸货基线逻辑、16×12 去均值运动估计及纯 LAB 提取函数 |
 | [maixcam/protocol.py](../maixcam/protocol.py) & [serial_link.py](../maixcam/serial_link.py) | 二进制协议（`ver=0x02`）编解码（与 C++ 交叉单测）；`DualSerialTransport` 自动检测 `/dev/ttyACM*` 与 `/dev/ttyS1` 热切和断线重连 |
 | [maixcam/ui.py](../maixcam/ui.py) | 触屏 UI（`RED/BLUE`、`Z1~Z4`、`MATCH/BENCH 1M`、`LOAD:1..3`、`GATE/PITCH`、`VIS:HYB/YOLO/LAB`）与发车后自动锁定、画面叠画检测框与 ROI |
 | [maixcam/deploy.sh](../maixcam/deploy.sh) & [capture_standalone.py](../maixcam/capture_standalone.py) | SSH 一键部署注册桌面 App 脚本（支持 `--autostart`）；单文件零依赖远/近视数据集采集工具 |
@@ -131,17 +131,22 @@ APPROACH_HOME (平视视觉伺服 + BMI088 跑道对正：按发车锁存的 Z1~
    ▼
 DROP_OPEN_AND_PUSH
    ├─ Sub 0: 停稳保持闭杆 (1513 us) + 低头近视 (1000 us) 连续 3 帧复核整框货型合法无浅蓝且框前 VIS_FLAG_DROP_PATH_CLEAR 无浅蓝/冲突色块
-   │    ├─ 框内含浅蓝/超量/空框/超时 ──► BACK_OUT_SEPARATE (开杆抬头退出分离)
-   │    ├─ 框内合法但框前连续 3 帧受浅蓝阻挡 ──► ESCAPE_RECOVERY (闭杆带货抬头后退绕角 → FIND_HOME)
+   │    ├─ 框内含浅蓝（单帧即退）/ 连续 3 帧非浅蓝超量·空框 / 未见有效受阻且超时 ──► BACK_OUT_SEPARATE (开杆抬头退出分离)
+   │    ├─ 框内合法但框前连续 3 帧受浅蓝/冲突色块阻挡（或复核期间确认合法受阻后闪烁超时）──► ESCAPE_RECOVERY 闭杆弧线绕角 (直线倒退 0.30 m → 朝背离阻挡块的空侧转 ±65° → Sub 4 平滑圆弧 v=0.14 m/s, ω=∓0.50 rad/s 绕近 0.36 m，后半段锁定安全区 ≤15° 无缝切 APPROACH_HOME，否则最短角回 FIND_HOME；当趟暂停 BMI088 跑道拉正避免重回障碍正后方，重试自动换向并加大弧线)
    └─ Sub 2: 保持闭杆 (1513 us) 同时抬头回平视 (1310 us)，直线冲坡推 0.40 m 越过 20 mm 紫坡（不触发堵转脱困，到位或顶停后进入卸货抬杆倒车）
    ▼
 DROP_BACKOUT_VERIFY
    ├─ Sub 0..1: 停稳后先抬杆开框至 2100 us 并等待 gate_settled，再直线倒车 0.35 m（当前 `Available_Reverse_M()` 旁路走廊裁切，直接按请求距离执行）
-   ├─ Sub 2:    停稳即计入交付计数、首单单绿解锁 first_green_unlocked = true
+   ├─ Sub 2:    停稳后保持平视 FAR 连续 3 帧做正前方坡脚残留检测（`VIS_FLAG_DROP_CONFIRMED`）
+   │    ├─ 连续 3 帧无残留 ──► 计入交付计数、首单单绿解锁 `first_green_unlocked = true` ──► Sub 3 原地掉头 ~150° 离场 → SEARCH_TARGET
+   │    └─ 连续 3 帧仍有本趟同色坡脚残留（或闪烁超时且见过残留）──► 不计送达、不解锁首单、不掉头，直接进 APPROACH_TARGET 重抓分级处理：
+   │         ├─ 第 1、2 次（方式 B 复推）：重收框闭杆 → FIND_HOME → APPROACH_HOME → 重新冲坡推入并退回核验
+   │         ├─ 第 3 次（带货换角复推）：重收框闭杆 → 闭杆直退 0.15 m → 朝安全区中心侧偏转 55° → 闭杆直进 0.13 m → 回正 FIND_HOME 重推
+   │         └─ 第 3 次仍残留（清门放弃）：重收框闭杆 → 闭杆直退 0.30 m 拉离紫坡 → 背离安全区转 90° → 转交 BACK_OUT_SEPARATE 抬杆放下 + 退 0.18 m + 再转 60° 离场（若重抓遇浅蓝/超时则直接放弃移走并掉头 150° 离场）
    └─ Sub 3:    原地掉头 ~150° (drop_turn_away_rad) 离开安全区 → 返回 SEARCH_TARGET
 
 场中寻物/寻区/逼近状态（SEARCH/APPROACH_TARGET、FIND/APPROACH_HOME）若底盘真实堵转 >=1200 ms：
-   ──► ESCAPE_RECOVERY (受控停稳 → 边小幅左右摆头 ±0.45 rad/s 边主方向倒退 0.18 m → 停稳后交替转 45°；当前未启用连续脱困次数锁停)
+   ──► ESCAPE_RECOVERY (受控停稳 → 边小幅左右摆头 ±0.45 rad/s 边主方向倒退 0.18 m → 停稳后交替转 45°；若由冲坡前闭杆受阻触发则走闭杆直线退 0.30 m → 选空侧转 ±65° → Sub 4 平滑圆弧绕近；当前未启用连续脱困次数锁停)
 ```
 
 > 注：旧状态 `MISSION_CLOSE_GATE_VERIFY` 已退出主流程及闭杆脱困/视觉闪断恢复路径（闭杆脱困与视觉恢复均保持平视 `1310 µs` 直接返回 `MISSION_FIND_HOME`），目前仅保留枚举定义兼容协议。
@@ -157,7 +162,7 @@ DROP_BACKOUT_VERIFY
 
 1. **视觉超时放宽至 `800 ms`，关闭视觉打滑与 10 s 进度锁停**：实车 NPU 帧率波动和低纹理地面易引发旧版 `300 ms` / 视觉打滑误锁停；仅在场中寻物/寻区/逼近阶段保留真实电机堵转（`>= 1200 ms`）触发摆头倒退脱困，发车越减速带与推坡卸货由各自状态独立收尾。
 2. **动态俯仰追踪 + 吞块补走 `8 cm` + `INSPECT_CORRAL` 直跳 `FIND_HOME`**：单轴相机逼近近处物块时在 `[1000, 1550] µs` 内平滑压低（跨过 `1150 µs` 时自动触发分态防撞联锁先将前杆由 `2100 µs` 降至 `1928 µs`，再低至 `1000 µs` 看清整个围框），到底边后保持低头开杆位补走 `8 cm` 确保吞入，放平前杆（`1513 µs`）并低头 3 帧核验合法后直跳 `FIND_HOME`。
-3. **冲坡前闭杆低头复核、闭杆冲坡与到位抬杆倒车掉头**：保留对旧版低头 `baseline / half_ok` / 卸货后入区复核硬阻塞的裁剪，但在冲坡前（`DROP_OPEN_AND_PUSH` Sub 0）保持闭杆（`1513 µs`）并低头近视（`1000 µs`）连续 3 帧检查整个围框（`near_corral_roi`）货型合法无浅蓝且框前区域（`near_drop_roi` / `VIS_FLAG_DROP_PATH_CLEAR`）无浅蓝危险物块；确认安全后保持闭杆冲过 `20 mm` 紫坡（同时抬头回平视 `1310 µs`）防止物块侧滑脱落；推到位停稳后再抬杆（`2100 µs`）并等待 `in.gate_settled` 才倒车 `-0.35 m` 退出、原地转身 `150°`，由远视屏蔽安全区及紫坡内物块避免回头复抓。
+3. **冲坡前闭杆低头复核、闭杆冲坡与退回后 `FAR` 坡脚残留复推/清门**：在冲坡前（`DROP_OPEN_AND_PUSH` Sub 0）保持闭杆（`1513 µs`）并低头近视（`1000 µs`）连续 3 帧检查整个围框（`near_corral_roi`）货型合法无浅蓝且框前区域（`near_drop_roi` / `VIS_FLAG_DROP_PATH_CLEAR`）无浅蓝危险块及冲突普通块（其中框内浅蓝单帧即开杆分离，非浅蓝超量/混装经连续 3 帧防抖确认，若复核期间已确认框内合法且框前受阻则连续 3 帧或闪烁超时均保持闭杆走 `Start_Drop_Detour()`：直线倒退 `0.30 m` → 结合 `NEAR` 态 `target_err_x_mrad` 选背离障碍的空侧转 `±65°` → `ESCAPE_RECOVERY` Sub 4 平滑圆弧 `v=0.14 m/s, ω=∓0.50 rad/s` 绕近并在后半段锁定安全区后无缝切入 `APPROACH_HOME`，同时当趟暂停 `BMI088` 跑道拉正避免再次拐回障碍后方）；确认安全后保持闭杆冲过 `20 mm` 紫坡（同时抬头回平视 `1310 µs`）防止物块侧滑脱落；推到位停稳后再抬杆（`2100 µs`）并等待 `in.gate_settled` 才倒车 `-0.35 m` 退出。停稳后在平视 `FAR` 连续 3 帧做正前方坡脚残留检测（`VIS_FLAG_DROP_CONFIRMED`）：仅无残留时才计入送达、解锁首单并原地转身 `150°` 离场；若检测到坡脚外仍残留本趟同色块，则严禁计分/解锁且不掉头，按“2 次方式 B 直接重抓复推 → 第 3 次抓回后闭杆直退 `0.15 m` 朝安全区中心侧偏转 `55°` 前进 `0.13 m` 回正重推 → 第 3 次仍失败则抓回闭杆直退 `0.30 m` 转 `90°` 原地抬杆放下再退 `0.18 m` 转 `60°` 清门放弃”分级处理（重抓移走若遇浅蓝或超时直接放弃移走并掉头 `150°` 离场）。
 4. **分态抬杆限高与防撞联锁**：实车通过 `USART10` 串口滑块标定确认平视 `1310 µs`、近视 `1000 µs` 与低头态安全抬杆上限 `1928 µs`；远视态继续满幅抬杆 `2100 µs` 保证开阔视野，低头态自动限高 `1928 µs` 避免碰撞，跨区切换由 `Gate_Above_Near_Safe` 自动按序避让。
 5. **基于 `BMI088` 航向的平滑跑道进近对正（`MISSION_APPROACH_HOME`）**：在 `PA15` 启动发车瞬间锁存 `Heading_Rad` 并结合赛前所选 `Z1~Z4`（默认纵深出区摆法：`Z1/Z2` 朝图下/南、`Z3/Z4` 朝图上/北；触屏再次点击已选 `Z` 键可取消为 `Z0` 纯视觉模式）算出己方安全区垂直入坡法线航向（红方朝图上/北、蓝方朝图下/南）。逼近安全区且 `0 < home_bottom_y < 176 px` 时，**仅在新视觉帧到来时**更新并对 `alpha = wrap(heading + vis_err - home_entry_heading)` 做一阶低通滤波（`LPF = 0.20`，跨 `±π` 最短弧包装，消除 `1 kHz` 实时 IMU 与 `20 Hz + dual_buff` 滞后视觉间的短时正反馈），再计算平滑切入偏置（增益 `0.50`、上限 `±0.30 rad` / 约 `±17.2°`，前进原始视角护栏 `Home_Align_Max_Vis_Err_Rad = 0.37 rad` / 约 `±21.2°`，留足实拍 `57°` 相机 `±28.5°` 半视野裕量，且在 `y2 = 119 → 176 px` 线性归零，确保近坡 `y2 >= 198 px` 时纯视觉正对目标半区中心冲坡）；含 `|alpha| > 1.80 rad` 触发 / `< 1.60 rad` 恢复滞回防反摆保护、`home_bottom_y == 0` 零偏置保护与 `Start_Zone == 0` 自动降级纯视觉逼近；前进时最小转向角速度采用 `align_move_min_omega_rad_s = 0.08 rad/s`（原地转向仍保持 `0.20 rad/s`）。
 
@@ -173,7 +178,7 @@ DROP_BACKOUT_VERIFY
 | 舵机端点 | 前杆远视开/低头开/闭；相机平视/俯视/追踪范围 | `2100 / 1928 / 1513 µs`；`1310 / 1000 / [1000, 1550] µs` | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp#L114-L125) |
 | 任务超时 | 赛时 / 视觉新鲜 / 视觉锁停 / 心跳 / 核验超时 | `180 s` / `800 ms` / `10 s` / `1500 ms` / `2500 ms` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L49-L59) |
 | 寻物与转向 | 巡扫角速 / 对准最小(原地·前进)·最大角速 / 死区 / 前进锥角 / 丢帧保持 | `0.95 rad/s` / `(0.20·0.08)..0.95 rad/s` / `0.07 rad` / `0.18 rad` / `500 ms` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L65-L72) |
-| 关键距离/像素线 | 越减速带 / 吞块补走 / 抓货触发 / 卸货触发 / 推坡 / 倒车 / 脱困摆退 / 掉头 | `0.75 m` / `0.08 m` / `y2 >= 211 px` / `y2 >= 198 px` / `0.40 m` / `-0.35 m` / `-0.18 m` / `150°` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L107) |
+| 关键距离/像素线 | 越减速带 / 吞块补走 / 抓货触发 / 卸货触发 / 推坡 / 倒车 / 脱困摆退 / 冲坡前弧线绕角 / 换角复推 / 清门移走 / 掉头 | `0.75 m` / `0.08 m` / `y2 >= 211 px` / `y2 >= 198 px` / `0.40 m` / `-0.35 m` / `-0.18 m` / `-0.30 m + ±65° + 0.36 m 圆弧 (R≈0.28 m)` / `-0.15 m + ±55° + 0.13 m` / `-0.30 m + ±90° 放下 + -0.18 m + 60°` / `150°` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L125) |
 | 跑道对正 | 增益 / `alpha` LPF / 最大偏置 / 视角护栏 / 归零~满偏底边 / 防反摆滞回 | `0.50` / `0.20`（新帧） / `±0.30 rad` / `0.37 rad` / `176~119 px` / `1.80 / 1.60 rad` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L86-L90) |
 | 视觉配置 | 分辨率 / HFOV / 后端 / 模型 / `dual_buff` / 表面模式 / `blackbar` 阈值 / 近视兜底 / 近视两段 ROI / Pro 补光灯 / 调试服务 | `320×224` / `57°` / `hybrid` / `model_13000.mud` / `true` / `yolo_use_lab_surfaces=false` / `0.35` / `cyan=true, unknown=false` / `drop=[24,0,256,66], corral=[30,108,236,116]` / `fill_light_on_near=true (B3/GPIOB3)` / `debug_server=:8765, motion_est=false` | [maixcam/config.json](../maixcam/config.json) |
 
