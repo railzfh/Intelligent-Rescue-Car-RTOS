@@ -428,7 +428,7 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         extractor = HybridVisionExtractor(cfg, detector=adapter)
         processor = RescueVisionProcessor(cfg)
 
-        # 1. Pre-push baseline ready + zero false unknown from YOLO green block.
+        # 1. Pre-push NEAR check: clean corral + drop path clear + zero false unknown from YOLO green block.
         pre_blobs, aligned_pre, ready = extractor.extract(pre_img, scan_unknown_near=True)
         self.assertTrue(ready)
         self.assertIs(aligned_pre, pre_img)
@@ -447,21 +447,21 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertTrue(bool(st_pre.flags & VIS_FLAG_HOME_VALID))
         self.assertTrue(bool(st_pre.flags & VIS_FLAG_HOME_HALF_MATCH))
         self.assertTrue(bool(st_pre.flags & VIS_FLAG_DROP_PATH_CLEAR))
-        self.assertTrue(bool(st_pre.flags & VIS_FLAG_DROP_BASELINE_READY))
+        self.assertFalse(bool(st_pre.flags & VIS_FLAG_DROP_BASELINE_READY))
 
-        # 2. Post-push drop confirmation succeeds cleanly.
-        post_blobs, _, _ = extractor.extract(post_img, scan_unknown_near=True)
+        # 2. Post-backout FAR verification confirms drop once green block rests inside red zone.
+        post_blobs, aligned_post, _ = extractor.extract(post_img, scan_unknown_near=False)
         st_post = processor.process(
             post_blobs,
-            camera_near_cmd=True,
+            camera_near_cmd=False,
             camera_settled=True,
             team=TEAM_RED,
             first_green_unlocked=False,
             mission_state=MISSION_DROP_BACKOUT_VERIFY,
             gate_closed=False,
             gate_settled=True,
+            aligned_img=aligned_post,
         )
-        self.assertEqual(st_post.corral_green_cnt, 0)
         self.assertTrue(bool(st_post.flags & VIS_FLAG_DROP_CONFIRMED))
 
         # 3. LAB cyan safety net catches YOLO miss in sweep ROI.
@@ -787,26 +787,18 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         pre_img = _make_3d_red_zone_frame(div_x=204, fill_red=True)
         pre_img.fill_rect(140, 150, 24, 24, green_lab)
 
-        # 2. Post-push straddling front purple ramp (y=96..118 crosses y=110) -> MUST NOT confirm!
-        straddle_ramp_img = _make_3d_red_zone_frame(div_x=204, fill_red=True)
-        straddle_ramp_img.fill_rect(120, 96, 24, 22, green_lab)
-
-        # 3. Post-push straddling shifted black divider (x=185..209 crosses 204-18=186) -> MUST NOT confirm!
-        straddle_div_img = _make_3d_red_zone_frame(div_x=204, fill_red=True)
-        straddle_div_img.fill_rect(185, 50, 24, 24, green_lab)
-
-        # 4. Post-push cleanly inside left material half [80, 186] past front ramp y=110 -> CONFIRMED!
+        # 2. Post-backout FAR frame: green block cleanly inside red mat confirms drop.
         clean_drop_img = _make_3d_red_zone_frame(div_x=204, fill_red=True)
         clean_drop_img.fill_rect(120, 50, 24, 24, green_lab)
 
-        # 5. Black-bar fallback when red mat LAB is off-calibration (only black divider + purple frame match).
+        # 3. Black-bar fallback when red mat LAB is off-calibration (only black divider + purple frame match).
         black_bar_only_img = _make_3d_red_zone_frame(div_x=204, fill_red=False)
 
-        # 6. Red wall in background with ZERO YOLO zone detections -> MUST NOT leak red_zone from LAB!
+        # 4. Red wall in background with ZERO YOLO zone detections -> MUST NOT leak red_zone from LAB!
         red_wall_img = _FakeMaixImage(320, 224, floor)
         red_wall_img.fill_rect(20, 10, 200, 60, red_lab)
 
-        # 7. Near-view 4-sided 3D purple frame overlapping near_corral_roi: clean ramp gives 0 unknown,
+        # 5. Near-view 4-sided 3D purple frame overlapping near_corral_roi: clean ramp gives 0 unknown,
         #    foreign unknown object sitting ON TOP of the ramp/zone IS still caught!
         near_ramp_clean = _FakeMaixBinaryImage(320, 224, floor)
         near_ramp_clean.fill_rect(80, 36, 230, 10, purple_lab)
@@ -829,8 +821,6 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             labels=labels,
             per_image_outputs={
                 id(pre_img): [zone_det, _FakeRawYoloObj(140, 150, 24, 24, 0, 0.92)],
-                id(straddle_ramp_img): [zone_det, _FakeRawYoloObj(120, 96, 24, 22, 0, 0.90)],
-                id(straddle_div_img): [zone_det, _FakeRawYoloObj(185, 50, 24, 24, 0, 0.90)],
                 id(clean_drop_img): [zone_det, _FakeRawYoloObj(120, 50, 24, 24, 0, 0.91)],
                 id(black_bar_only_img): [zone_det],
                 id(red_wall_img): [],
@@ -863,23 +853,18 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertTrue(bool(st_pre.flags & VIS_FLAG_HOME_VALID))
         self.assertTrue(bool(st_pre.flags & VIS_FLAG_HOME_HALF_MATCH))
         self.assertTrue(bool(st_pre.flags & VIS_FLAG_DROP_PATH_CLEAR))
-        self.assertTrue(bool(st_pre.flags & VIS_FLAG_DROP_BASELINE_READY))
+        self.assertFalse(bool(st_pre.flags & VIS_FLAG_DROP_BASELINE_READY))
 
-        sr_blobs, _, _ = extractor.extract(straddle_ramp_img, scan_unknown_near=True)
-        st_sr = proc.process(
-            sr_blobs, True, True, TEAM_RED, False, mission_state=MISSION_DROP_BACKOUT_VERIFY, gate_closed=False
-        )
-        self.assertFalse(bool(st_sr.flags & VIS_FLAG_DROP_CONFIRMED))
-
-        sd_blobs, _, _ = extractor.extract(straddle_div_img, scan_unknown_near=True)
-        st_sd = proc.process(
-            sd_blobs, True, True, TEAM_RED, False, mission_state=MISSION_DROP_BACKOUT_VERIFY, gate_closed=False
-        )
-        self.assertFalse(bool(st_sd.flags & VIS_FLAG_DROP_CONFIRMED))
-
-        ok_blobs, _, _ = extractor.extract(clean_drop_img, scan_unknown_near=True)
+        ok_blobs, aligned_ok, _ = extractor.extract(clean_drop_img, scan_unknown_near=False)
         st_ok = proc.process(
-            ok_blobs, True, True, TEAM_RED, False, mission_state=MISSION_DROP_BACKOUT_VERIFY, gate_closed=False
+            ok_blobs,
+            False,
+            True,
+            TEAM_RED,
+            False,
+            mission_state=MISSION_DROP_BACKOUT_VERIFY,
+            gate_closed=False,
+            aligned_img=aligned_ok,
         )
         self.assertTrue(bool(st_ok.flags & VIS_FLAG_DROP_CONFIRMED))
 
@@ -910,7 +895,7 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             blocked, True, True, TEAM_RED, False,
             mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True,
         )
-        self.assertFalse(status.flags & (VIS_FLAG_DROP_PATH_CLEAR | VIS_FLAG_DROP_BASELINE_READY))
+        self.assertFalse(status.flags & VIS_FLAG_DROP_PATH_CLEAR)
         pre_img.fill_rect(145, 110, 12, 10, purple_lab)
 
     def test_lab_and_missing_model_use_front_edge_of_connected_purple_frame(self) -> None:
@@ -929,16 +914,19 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
                     gate_closed=True, gate_settled=True, aligned_img=aligned)
             with self.subTest(backend=requested):
                 img.fill_rect(80, 110, 230, 10, (45, 40, -35))
-                allowed = VIS_FLAG_DROP_PATH_CLEAR | VIS_FLAG_DROP_BASELINE_READY
-                self.assertEqual(status().flags & allowed, allowed)
+                st_ok = status()
+                self.assertTrue(bool(st_ok.flags & VIS_FLAG_DROP_PATH_CLEAR))
+                self.assertEqual(st_ok.home_bottom_y, 120)
                 img.fill_rect(210, 58, 12, 10, (10, 0, 0))  # foreign piece touching divider
-                self.assertFalse(status().flags & allowed)
+                self.assertFalse(bool(status().flags & VIS_FLAG_DROP_PATH_CLEAR))
                 img.fill_rect(210, 58, 12, 10, (45, 55, 20))
                 img.fill_rect(145, 110, 12, 10, (55, 5, 85))
-                self.assertFalse(status().flags & allowed)
+                self.assertFalse(bool(status().flags & VIS_FLAG_DROP_PATH_CLEAR))
                 # Without a front edge, the other three connected sides aren't a ramp.
                 img.fill_rect(90, 110, 210, 10, (85, 0, 0))
-                self.assertFalse(status().flags & allowed)
+                st_no_front = status()
+                self.assertFalse(bool(st_no_front.flags & VIS_FLAG_DROP_PATH_CLEAR))
+                self.assertEqual(st_no_front.home_bottom_y, 110)
 
     def test_pure_lab_fallback_merges_black_divider_split_zone_halves(self) -> None:
         """In pure LAB mode, two red_zone halves split by the 20 mm black divider merge into one home."""

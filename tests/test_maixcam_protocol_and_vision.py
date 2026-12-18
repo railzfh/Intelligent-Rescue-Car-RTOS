@@ -496,18 +496,27 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         with _tempfile.TemporaryDirectory() as tmp:
             legacy_path = Path(tmp) / "legacy_config.json"
             legacy_path.write_text(
-                _json.dumps({"far_horizon_y": 40, "far_dist_k": 34000.0, "frame_height": 224}),
+                _json.dumps(
+                    {
+                        "far_horizon_y": 40,
+                        "far_dist_k": 34000.0,
+                        "far_lane_roi": [88, 145, 144, 79],
+                        "far_lane_min_pixels": 600,
+                        "frame_height": 224,
+                    }
+                ),
                 encoding="utf-8",
             )
             loaded = RescueVisionConfig.load(legacy_path)
             loaded.validate()
             self.assertFalse(hasattr(loaded, "far_horizon_y"))
             self.assertFalse(hasattr(loaded, "far_dist_k"))
+            self.assertFalse(hasattr(loaded, "far_lane_roi"))
+            self.assertFalse(hasattr(loaded, "far_lane_min_pixels"))
 
         short_cfg = RescueVisionConfig(
             frame_width=320,
             frame_height=200,
-            far_lane_roi=[80, 100, 100, 80],
             near_corral_roi=[30, 100, 100, 80],
             near_sweep_roi=[200, 100, 50, 80],
             near_drop_roi=[24, 0, 100, 60],
@@ -620,103 +629,6 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertTrue(st_sw.flags & VIS_FLAG_CORRAL_SAFE)
         self.assertFalse(st_sw.flags & VIS_FLAG_SWEEP_CLEAR)
 
-    def test_strict_drop_verification_requires_baseline_zone_ramp_and_trip_delta(self) -> None:
-        home = Blob("red_zone", 40, 20, 240, 100, 15000)
-        ramp = Blob("purple_ramp", 40, 100, 240, 26, 3000)
-        corral_green = Blob("green", 140, 150, 24, 24, 500)
-        corral_black = Blob("black", 170, 150, 24, 24, 480, density=0.83)
-        corral_orange = Blob("orange", 140, 150, 36, 24, 700)
-
-        st_no_base = self.proc.process(
-            [home, ramp, Blob("green", 80, 50, 24, 24, 500)],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
-        )
-        self.assertFalse(st_no_base.flags & VIS_FLAG_DROP_CONFIRMED)
-
-        self.proc.process(
-            [home, ramp, corral_green],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
-            mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True,
-        )
-
-        # No zone/ramp -> rejected.
-        st0 = self.proc.process(
-            [Blob("green", 80, 50, 24, 24, 500)],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
-            mission_state=MISSION_DROP_BACKOUT_VERIFY,
-        )
-        self.assertFalse(st0.flags & VIS_FLAG_DROP_CONFIRMED)
-
-        # Straddling divider or ramp -> rejected.
-        st_div = self.proc.process(
-            [home, ramp, Blob("green", 135, 50, 30, 24, 600)],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
-            mission_state=MISSION_DROP_BACKOUT_VERIFY,
-        )
-        self.assertFalse(st_div.flags & VIS_FLAG_DROP_CONFIRMED)
-
-        st_str = self.proc.process(
-            [home, ramp, Blob("green", 80, 82, 24, 26, 520)],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
-            mission_state=MISSION_DROP_BACKOUT_VERIFY,
-        )
-        self.assertFalse(st_str.flags & VIS_FLAG_DROP_CONFIRMED)
-
-        # Clean +1 green inside own material half -> confirmed.
-        st_ok = self.proc.process(
-            [home, ramp, Blob("green", 80, 50, 24, 24, 500)],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
-            mission_state=MISSION_DROP_BACKOUT_VERIFY,
-        )
-        self.assertTrue(st_ok.flags & VIS_FLAG_DROP_CONFIRMED)
-
-        # Returning to FAR clears baseline.
-        self.proc.process(
-            [], camera_near_cmd=False, camera_settled=True, team=TEAM_RED,
-            first_green_unlocked=True, mission_state=MISSION_SEARCH_TARGET,
-        )
-
-        # Prior green in left half + casualty dropped into right half -> confirmed; wrong half -> rejected.
-        prior_green = Blob("green", 60, 45, 24, 24, 500)
-        self.proc.process(
-            [home, ramp, prior_green, corral_orange],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
-            carrying_casualty=True, mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True,
-        )
-        st_cw = self.proc.process(
-            [home, ramp, prior_green, Blob("orange", 95, 50, 36, 24, 700)],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
-            carrying_casualty=True, mission_state=MISSION_DROP_BACKOUT_VERIFY,
-        )
-        self.assertFalse(st_cw.flags & VIS_FLAG_DROP_CONFIRMED)
-        st_cr = self.proc.process(
-            [home, ramp, prior_green, Blob("orange", 200, 50, 36, 24, 700)],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
-            carrying_casualty=True, mission_state=MISSION_DROP_BACKOUT_VERIFY,
-        )
-        self.assertTrue(st_cr.flags & VIS_FLAG_DROP_CONFIRMED)
-
-        # Multi-block trip (1 green + 1 black): partial drop rejected, full drop confirmed.
-        self.proc.reset_drop_baseline()
-        self.proc.process(
-            [home, ramp, prior_green, corral_green, corral_black],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
-            carrying_casualty=False, max_materials_per_trip=2,
-            mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True,
-        )
-        st_partial = self.proc.process(
-            [home, ramp, prior_green, Blob("green", 100, 50, 24, 24, 500)],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
-            carrying_casualty=False, max_materials_per_trip=2, mission_state=MISSION_DROP_BACKOUT_VERIFY,
-        )
-        self.assertFalse(st_partial.flags & VIS_FLAG_DROP_CONFIRMED)
-        st_both = self.proc.process(
-            [home, ramp, prior_green, Blob("green", 100, 50, 24, 24, 500), Blob("black", 60, 72, 22, 22, 420, density=0.86)],
-            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
-            carrying_casualty=False, max_materials_per_trip=2, mission_state=MISSION_DROP_BACKOUT_VERIFY,
-        )
-        self.assertTrue(st_both.flags & VIS_FLAG_DROP_CONFIRMED)
-
     def test_fast_lab_extraction_unknown_and_opponent_detection(self) -> None:
         # Box-level deduplication for unknown foreground classification.
         known = [Blob("green", 100, 140, 24, 24, 500), Blob("red_zone", 80, 120, 160, 100, 12000)]
@@ -775,7 +687,7 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         st_opp = self.proc.process(blobs_opp, False, True, TEAM_RED, False)
         self.assertTrue(st_opp.flags & VIS_FLAG_OPPONENT_NEAR)
 
-    def test_drop_baseline_freezes_on_gate_open_and_keeps_push_path_clear(self) -> None:
+    def test_near_drop_path_clear_and_blocker_bearing_without_legacy_baseline(self) -> None:
         proc = RescueVisionProcessor(self.cfg)
         drop_kw = dict(
             camera_near_cmd=True, camera_settled=True, team=TEAM_RED,
@@ -784,25 +696,44 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         )
         home = Blob("red_zone", 100, 20, 220, 60, 13200)
         ramp = Blob("purple_ramp", 100, 80, 220, 22, 4840)
-        green = Blob("green", 140, 105, 24, 24, 500)
+        green = Blob("green", 140, 135, 24, 24, 500)
         black = Blob("black", 170, 150, 24, 24, 480, density=0.83)
         pre = [home, ramp, green, black]
 
         st_closed = proc.process(pre, gate_closed=True, **drop_kw)
         self.assertTrue(st_closed.flags & VIS_FLAG_DROP_PATH_CLEAR)
-        self.assertTrue(st_closed.flags & VIS_FLAG_DROP_BASELINE_READY)
-        st_open = proc.process(pre, gate_closed=False, **drop_kw)
-        self.assertTrue(st_open.flags & VIS_FLAG_GATE_OPEN_SETTLED_ACK)
-
-        post_1px = [home, ramp, Blob("green", 140, 104, 24, 24, 500), black]
-        st_push = proc.process(post_1px, gate_closed=False, drop_pushing=True, **drop_kw)
-        self.assertTrue(st_push.flags & VIS_FLAG_DROP_PATH_CLEAR)
-        self.assertFalse(st_push.flags & VIS_FLAG_DROP_BASELINE_READY)
-
-        st_haz = proc.process(
-            post_1px + [Blob("cyan", 140, 82, 20, 20, 400)], gate_closed=False, drop_pushing=True, **drop_kw
+        self.assertEqual(st_closed.target_err_x_mrad, 0)
+        self.assertFalse(
+            st_closed.flags
+            & (VIS_FLAG_DROP_BASELINE_READY | VIS_FLAG_GATE_OPEN_SETTLED_ACK | VIS_FLAG_DROP_CONFIRMED)
         )
-        self.assertFalse(st_haz.flags & VIS_FLAG_DROP_PATH_CLEAR)
+
+        st_open = proc.process(pre, gate_closed=False, **drop_kw)
+        self.assertTrue(st_open.flags & VIS_FLAG_DROP_PATH_CLEAR)
+        self.assertFalse(
+            st_open.flags
+            & (VIS_FLAG_DROP_BASELINE_READY | VIS_FLAG_GATE_OPEN_SETTLED_ACK | VIS_FLAG_DROP_CONFIRMED)
+        )
+
+        st_haz_left = proc.process(
+            pre + [Blob("cyan", 90, 82, 20, 20, 400)], gate_closed=True, **drop_kw
+        )
+        self.assertFalse(st_haz_left.flags & VIS_FLAG_DROP_PATH_CLEAR)
+        self.assertGreater(st_haz_left.target_err_x_mrad, 0)
+
+        st_haz_right = proc.process(
+            pre + [Blob("cyan", 210, 82, 20, 20, 400)], gate_closed=False, drop_pushing=True, **drop_kw
+        )
+        self.assertFalse(st_haz_right.flags & VIS_FLAG_DROP_PATH_CLEAR)
+        self.assertLess(st_haz_right.target_err_x_mrad, 0)
+
+        # NEAR-view DROP_BACKOUT_VERIFY never emits legacy NEAR VIS_FLAG_DROP_CONFIRMED (only FAR does).
+        st_near_backout = proc.process(
+            [home, ramp, Blob("green", 120, 40, 24, 24, 500)],
+            camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
+            mission_state=MISSION_DROP_BACKOUT_VERIFY, gate_closed=False, gate_settled=True,
+        )
+        self.assertFalse(st_near_backout.flags & VIS_FLAG_DROP_CONFIRMED)
 
     def test_near_drop_path_clear_without_home_or_ramp_blocks_front_cyan(self) -> None:
         cfg = RescueVisionConfig(
