@@ -91,7 +91,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_sbus_remot
 .\build\unit-tests\test_sbus_remote.exe
 
 # 完整比赛状态机（首单单绿、红线拦截、动态俯仰追踪、堵转脱困直回寻区、视觉闪断/停稳边界联锁与卸货掉头）
-g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_rescue_mission.cpp User_File/3_Robot/Mission/rescue_mission.cpp User_File/1_Middleware/Protocol/rescue_protocol.cpp -o build/unit-tests/test_rescue_mission.exe -static
+g++ -std=c++17 -Wall -Wextra -Werror -I User_File tests/firmware/test_rescue_mission.cpp User_File/3_Robot/Mission/rescue_mission.cpp User_File/3_Robot/Mission/rescue_mission_state.cpp User_File/3_Robot/Mission/rescue_mission_target.cpp User_File/3_Robot/Mission/rescue_mission_drop.cpp User_File/3_Robot/Mission/rescue_mission_escape.cpp User_File/1_Middleware/Protocol/rescue_protocol.cpp -o build/unit-tests/test_rescue_mission.exe -static
 .\build\unit-tests\test_rescue_mission.exe
 ```
 

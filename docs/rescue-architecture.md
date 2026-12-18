@@ -33,7 +33,7 @@
 | 危险目标（浅蓝）严禁进入安全区或出界 | 远视不选浅蓝块并惩罚紧邻浅蓝的候选块；近视 `INSPECT_CORRAL` 与冲坡前 `DROP_OPEN_AND_PUSH`（Sub 0 闭杆低头复核）中，`Validate_Corral()` 检出 `corral_cyan_cnt > 0` 立即开杆入 `BACK_OUT_SEPARATE`；冲坡前同时要求 `VIS_FLAG_DROP_PATH_CLEAR` 连续 3 帧为真（框前 `near_drop_roi` 无浅蓝块；在闭杆且处于冲坡前复核、`drop_pushing=false` 时，若框前围框外且不在安全区/紫坡内存在与当前货物冲突的普通块——首单未解锁拦 `green/black/orange`、解锁后运物资拦 `orange`、运伤员拦 `green/black`——亦将其置 `0`），若框前持续受阻则严禁冲坡并带货后退绕角重寻（`VIS_FLAG_CORRAL_SAFE` / `VIS_FLAG_SWEEP_CLEAR` / `corral_unknown_cnt` 当前在 `Validate_Corral()` 中未做硬拦截，与 `hybrid_lab_unknown_backup: false` 一致） |
 | 严禁抓取或托载目标 | 松散围框贴地推行；前推板无底托，前杆仅开合挡护、不夹紧 |
 | 严禁进入对方安全区 / 对手碰撞避让 | **当前仅局部生效**：`opponent_alert`（`VIS_FLAG_OPPONENT_NEAR` 或 `VIS_FLAG_OPPONENT_ZONE_NEAR`）会清空 `Proven_Rear_Clear_M` 统计、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车，并在倒车停稳阶段选择 `EMERGENCY_STOP`（`BACK_OUT_SEPARATE` / `DROP_BACKOUT_VERIFY` 主动倒车与**前向行驶状态**暂未开启对手触发中止/脱困，待 Phase 4 实车补齐） |
-| 每轮运行 **3 分钟**、堵转脱困 | 计时满 `180 s` 自动进入 `MISSION_MATCH_FINISHED` 停机；仅场中寻物/寻区/逼近阶段（`SEARCH_TARGET` / `APPROACH_TARGET` / `FIND_HOME` / `APPROACH_HOME`）的真实堵转（高扭矩低轮速 `>= 1200 ms`）进入 `ESCAPE_RECOVERY`（发车越减速带与推坡卸货已移出脱困触发）。**当前未启用连续脱困上限锁停**（`Start_Escape()` 仅统计 `Consecutive_Escapes`，未校验 `max_consecutive_escapes` 触发 `FAULT_STOP`；视觉打滑与 10 s 无进展锁停亦已关闭） |
+| 每轮运行 **3 分钟**、堵转脱困 | 计时满 `180 s` 自动进入 `MISSION_MATCH_FINISHED` 停机；仅场中寻物/寻区/逼近阶段（`SEARCH_TARGET` / `APPROACH_TARGET` / `FIND_HOME` / `APPROACH_HOME`）的真实堵转（高扭矩低轮速 `>= 1200 ms`）进入 `ESCAPE_RECOVERY`（发车越减速带与推坡卸货已移出脱困触发）。**当前未启用连续脱困上限锁停**（`Start_Escape()` 仅统计 `Consecutive_Escapes`，视觉打滑与 10 s 无进展锁停亦已关闭，对应死配置字段已清理） |
 | 裁判发令后仅按一次键启动，之后禁止触碰车体或屏幕 | 赛前在 MaixCAM 触屏选红/蓝方、`Z1~Z4` 与 `LOAD:1..3`，DM-MC02 用 WS2812 回显；按一次 `PA15` 启动并锁定配置（运行中再按 `PA15` 安全停车完赛） |
 
 ---
@@ -75,7 +75,7 @@
 | **1_Middleware / Protocol** | [rescue_protocol.h/.cpp](../User_File/1_Middleware/Protocol/rescue_protocol.h) | 小端二进制协议（`ver=0x02`）编解码、`CRC16-CCITT` 与流式重同步解析器 `Class_Rescue_Protocol_Parser` |
 | **2_Device** | `Battery/dvc_battery.h`、`IMU/BMI088/{dvc,alg}_bmi088.c`、`Motor/Motor_DJI/dvc_motor_dji.*`、`Servo/dvc_servo.*`、`Remote/dvc_sbus*`、`BSP/{Buzzer,Key,Power,WS2812}` | 6S 电压监测（冷启动不误锁 + 10 帧欠压消抖）、BMI088+EKF、C610+M2006、50 Hz 缓动舵机 `Class_Servo_Controller` / `Class_PWM_Servo`、25 字节 SBUS 解码与 UART5 绑定、板载声光电源驱动 |
 | **3_Robot / Drive** | [straight_drive.h/.cpp](../User_File/3_Robot/Drive/straight_drive.h)、[chassis_drive.h/.cpp](../User_File/3_Robot/Drive/chassis_drive.h) | 单轮 `Class_Wheel_LADRC` 速度环；台架 1 m 定距直行 `Class_Straight_Drive`；差速运动学与 `VELOCITY / DISTANCE / TURN / STOPPING` 四模式控制器 `Class_Chassis_Drive`（含机械堵转检测：输出扭矩 `>= 78%` 上限且轮速 `< 0.35 rad/s` 持续 `>= 1200 ms`，手动模式独立爬升率 `120 rpm/s`） |
-| **3_Robot / Mission** | [rescue_mission.h/.cpp](../User_File/3_Robot/Mission/rescue_mission.h)、[remote_drive.h/.cpp](../User_File/3_Robot/Mission/remote_drive.h) | 自主救援任务状态机 `Class_Rescue_Mission`（含红线校验、安全联锁、脱困与超时管理）；SBUS 手动驾驶仲裁器 `Class_Remote_Drive`（`Mission / Disarmed / Awaiting_Neutral / Manual` 四态，线速上限 `0.15 m/s`、角速上限 `0.60 rad/s`） |
+| **3_Robot / Mission** | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h) 与 5 个实现文件（`rescue_mission.cpp` 主调度/赛前/发车、`rescue_mission_state.cpp` 协议/红线/公共工具、`rescue_mission_target.cpp` 寻块/吞块/分离、`rescue_mission_drop.cpp` 寻区/推坡/复推、`rescue_mission_escape.cpp` 脱困/弧线绕行）、[remote_drive.h/.cpp](../User_File/3_Robot/Mission/remote_drive.h) | 自主救援任务状态机 `Class_Rescue_Mission`（含红线校验、安全联锁、脱困与超时管理）；SBUS 手动驾驶仲裁器 `Class_Remote_Drive`（`Mission / Disarmed / Awaiting_Neutral / Manual` 四态，线速上限 `0.15 m/s`、角速上限 `0.60 rad/s`） |
 | **4_Task** | [tsk_config_and_callback.cpp](../User_File/4_Task/tsk_config_and_callback.cpp) | FreeRTOS 三任务编排、双串口无锁环缓冲与热切、舵机与底盘硬件联锁、SBUS 遥控与自动任务仲裁、遥测发布 |
 
 ### 3.2 FreeRTOS 任务分配（严格控制在 `12 KiB` Heap 内）
@@ -105,7 +105,7 @@
 
 ## 4. 现行比赛状态机、安全联锁与关键设计取舍
 
-### 4.1 实际状态流转（对应 `rescue_mission.cpp`）
+### 4.1 实际状态流转（对应 `rescue_mission*.cpp`）
 
 ```text
 PRE_MATCH (触屏选队色/出发区/模式；BENCH 1M 支持 SBUS 手动驾驶与舵机端点标定)
