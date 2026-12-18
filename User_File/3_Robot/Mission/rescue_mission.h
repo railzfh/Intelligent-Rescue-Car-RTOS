@@ -51,9 +51,6 @@ struct Struct_Mission_Config
     uint32_t vision_abort_ms = 10000U;         // Sustained vision outage -> fault stop
     uint32_t camera_restart_resync_ms = 1000U; // Outage before considering a delayed startup sequence
     uint32_t heartbeat_timeout_ms = 1500U;     // Link liveness window (never refreshes vision)
-    uint32_t visual_stall_ms = 800U;           // Unused when visual slip escape is disabled
-    uint32_t progress_watchdog_ms = 10000U;    // Unused when progress fault-lock is disabled
-    uint8_t max_consecutive_escapes = 3U;      // Bounded escape attempts before latching fault
     uint32_t inspect_timeout_ms = 2500U;
     uint32_t drop_verify_timeout_ms = 2500U;
     uint8_t confirm_frames_required = 3U;
@@ -90,7 +87,6 @@ struct Struct_Mission_Config
     uint16_t home_align_far_bottom_y = 119U;   // Full runway-approach bias applied at or above this bottom_y (farther)
 
     float min_proven_reverse_m = 0.06f;        // Minimum proven swept corridor before reverse is authorized
-    float reverse_stop_margin_m = 0.04f;       // Reserved stopping buffer behind authorized reverse distance
     float max_proven_reverse_m = 0.26f;        // Maximum tracked forward swept corridor
     float separate_backout_m = -0.18f;
     float separate_turn_rad = 0.45f;
@@ -235,6 +231,14 @@ private:
         float yaw_d = 0.0f;
     };
 
+    static constexpr float Millirad_To_Rad = 0.001f;
+    static constexpr float Pi_Rad = 3.14159265359f;
+    static constexpr float Two_Pi_Rad = 6.28318530718f;
+
+    static float Wrap_Angle_Rad(float angle_rad);
+    float Bearing_Err_To_Rad(int16_t err_mrad) const;
+    void Clear_Pending_Vision_Events();
+
     void Enter_State(Enum_Mission_State next, uint32_t now_ms);
     void Reset_Confirm_Streak();
     void Reset_Drop_Recovery();
@@ -248,7 +252,17 @@ private:
     bool Is_Active_Reverse_State() const;
     bool Is_Fresh_Standstill(const Struct_Mission_Inputs &in) const;
     void Engage_Standstill_Gate(uint32_t now_ms, const Struct_Mission_Inputs &in);
+    bool Wait_Chassis_Still_Or_Fault(const Struct_Mission_Inputs &in, bool hard_stop, Struct_Mission_Output &out);
+    void Enter_Reverse_Standstill(uint8_t next_sub_phase, bool abrupt_stop, const Struct_Mission_Inputs &in,
+                                  Struct_Mission_Output &out);
+    void Command_Distance_Move(float distance_m, float speed_mps, uint32_t timeout_ms,
+                               Struct_Mission_Output &out) const;
+    void Command_Turn_Move(float delta_yaw_rad, uint32_t timeout_ms, Struct_Mission_Output &out) const;
     float Compute_Align_Omega(float err_rad, float min_omega_rad_s) const;
+    float Compute_Approach_Linear_Mps(float abs_err_rad) const;
+    void Abort_Inspect_To_Separate(uint32_t now_ms);
+    void Start_Separate_Turn(uint32_t now_ms, Struct_Mission_Output &out);
+    void Abort_Drop_Precheck_To_Separate(uint32_t now_ms);
     void Output_Escape_Wiggle_Reverse(uint32_t elapsed_ms, Struct_Mission_Output &out) const;
     void Start_Escape(const Struct_Mission_Inputs &in, float reverse_abs_m, Struct_Mission_Output &out,
                       bool straight_reverse = false, float turn_sign = 0.0f, float turn_rad = 0.0f,

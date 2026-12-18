@@ -2329,6 +2329,10 @@ cmd = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable
        str(repo / "User_File/3_Robot/Drive/straight_drive.cpp"),
        str(repo / "User_File/3_Robot/Drive/chassis_drive.cpp"),
        str(repo / "User_File/3_Robot/Mission/rescue_mission.cpp"),
+       str(repo / "User_File/3_Robot/Mission/rescue_mission_state.cpp"),
+       str(repo / "User_File/3_Robot/Mission/rescue_mission_target.cpp"),
+       str(repo / "User_File/3_Robot/Mission/rescue_mission_drop.cpp"),
+       str(repo / "User_File/3_Robot/Mission/rescue_mission_escape.cpp"),
        str(repo / "User_File/3_Robot/Mission/remote_drive.cpp"),
        "-o", str(exe)]
 if os.name == "nt":

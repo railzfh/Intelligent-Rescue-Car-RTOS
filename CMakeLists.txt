@@ -77,8 +77,10 @@ file(
 
 # Keep the CubeMX C implementation; the C++ copy is no longer used.
 list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/USB_DEVICE/App/usbd_cdc_if.cpp")
-# Exclude unused vendor template drivers from firmware build (0 warnings + faster build + save BSS).
-list(FILTER SOURCES EXCLUDE REGEX "/User_File/2_Device/(Motor/Motor_DM|Plotter|Powermeter|BSP/W25Q64JV|BSP/BMI088)/")
+# Exclude unused vendor template drivers/algorithms from firmware build (files kept on disk for reference).
+list(FILTER SOURCES EXCLUDE REGEX "/User_File/1_Middleware/Algorithm/(Complex|Filter/(EKF|Frequency|Kalman)|FSM|Matrix|Quaternion|Queue|Slope)/")
+list(FILTER SOURCES EXCLUDE REGEX "/User_File/1_Middleware/Driver/OSPI/")
+list(FILTER SOURCES EXCLUDE REGEX "/User_File/2_Device/(Motor/Motor_DM|Plotter|Powermeter|BSP/W25Q64JV|BSP/BMI088|BSP/Key)/")
 
 set(LINKER_SCRIPT ${CMAKE_SOURCE_DIR}/STM32H723VGTX_FLASH.ld)
 
