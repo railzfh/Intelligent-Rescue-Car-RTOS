@@ -44,7 +44,7 @@
   - 保留 YOLO 输出的整框安全区，通过 `refine_yolo_zone_with_lab()` 定位 `20 mm` 黑色分隔条 `divider_x`（**优先**取中心落在安全区内、面积包含率 `>= 0.7` 且置信度最高的 YOLO `blackbar` 框中心并裁剪至 `[8%, 92%]`，阈值 `yolo_blackbar_conf_th` 默认 `0.35` 且不参与物块跨类冲突；未检出或使用旧 6 类模型时回退 LAB 找左右色块间隙/中部竖直黑条，再回退 `home.cx`），并继续在区域底缘 `20%~80%` 宽度内提取前向紫色斜坡条。
   - **绝不对已由 YOLO 模型覆盖的安全区类别回退到整帧 LAB**，避免场地外红墙、蓝凳等误触发虚假安全区；仅对模型未包含的表面类别（例如 6/7 类模型中未训练的 `purple_ramp`）按需调用 LAB。
   - **远视安全区物块屏蔽**：`_collect_safe_zone_regions()` 收集红/蓝安全区及关联紫坡区域，`_select_best_target()` 按物块底边接地点 `(cx, y2)` 过滤已送达安全区内的物块，防止卸货后回头复抓；安全区前方的场中物块不会被误过滤。
-  - 近视围框/扫杆保留轻量检查（当前 `config.json` 开启 `hybrid_lab_cyan_backup: true`、关闭 `hybrid_lab_unknown_backup: false`）。`far_lane_roi` / `far_lane_min_pixels` 当前仅保留在配置校验中，尚未接入远视推理流程。
+  - 近视围框/扫杆保留轻量检查（当前 `config.json` 开启 `hybrid_lab_cyan_backup: true`、关闭 `hybrid_lab_unknown_backup: false`）。
 
 纯 LAB 或模型缺失回退时，如果四边紫框连成一块，只有垫子下缘实测到连续紫色横条才认作前坡。仅剩左右侧边不会授权卸货；两块垫子间形状完整的黑色分隔条不算货物，超出分隔条的附着物仍按障碍处理。
 

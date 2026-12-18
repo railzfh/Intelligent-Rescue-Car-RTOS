@@ -101,8 +101,6 @@ class RescueVisionConfig:
 
     # FAR-view vertical pixel thresholds (larger y2 = closer to the robot).
     opponent_near_y: int = 145
-    far_lane_roi: List[int] = field(default_factory=lambda: [88, 145, 144, 79])
-    far_lane_min_pixels: int = 600
     opponent_zone_near_y: int = 150
 
     # Half-zone side convention when facing own safe zone from the arena center:
@@ -206,7 +204,6 @@ class RescueVisionConfig:
             if not _is_exact_int(val) or val < 0:
                 raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
         for name, roi in (
-            ("far_lane_roi", self.far_lane_roi),
             ("near_corral_roi", self.near_corral_roi),
             ("near_sweep_roi", self.near_sweep_roi),
             ("near_drop_roi", self.near_drop_roi),
@@ -232,10 +229,6 @@ class RescueVisionConfig:
                 raise ValueError("lab_thresholds keys must be non-empty strings")
             _validate_lab_band(f"lab_thresholds[{lbl!r}]", band)
         _validate_lab_band("arena_floor_lab", self.arena_floor_lab)
-        if not _is_exact_int(self.far_lane_min_pixels) or not (
-            0 < self.far_lane_min_pixels <= self.far_lane_roi[2] * self.far_lane_roi[3]
-        ):
-            raise ValueError("far_lane_min_pixels must fit inside far_lane_roi")
         if self.serial_mode not in ("auto", "usb", "uart"):
             raise ValueError(f"unsupported serial_mode: {self.serial_mode!r}")
         if self.fill_light_on_near and (

@@ -147,14 +147,14 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `3` | `VIS_FLAG_RAMP_VISIBLE` | 可见与本方安全区关联的紫色三角斜坡 |
 | `4` | `VIS_FLAG_CORRAL_SAFE` | 近视围框内无浅蓝危险块且无未知前景障碍（视觉端计算保留；现行 `Validate_Corral()` 仅按 `corral_cyan_cnt` 与各色计数判定，未硬校验本位） |
 | `5` | `VIS_FLAG_SWEEP_CLEAR` | 前杆扫掠区（`near_sweep_roi`）清空，无危险块/未知物/压线物块（视觉端计算保留；现行 `Validate_Corral()` 未硬校验本位） |
-| `6` | `VIS_FLAG_DROP_CONFIRMED` | `FAR` 态且处于 `MISSION_DROP_BACKOUT_VERIFY` 时表示正前方扇区（`\|bearing\| <= 385 mrad`、前景 `y2 >= max(115, home.y2 - 24)`）安全区垫面外无与本趟货型同色的残留未推入物块（原图可用时结合底边下方红/蓝垫面 LAB 像素防斜视角误吞；`NEAR` 态亦保留原有基线核验计算）；固件连续 3 帧置位才计入送达并解锁首单，连续 3 帧为 `0` 则进入分级复推/清门 |
+| `6` | `VIS_FLAG_DROP_CONFIRMED` | `FAR` 态且处于 `MISSION_DROP_BACKOUT_VERIFY` 时表示正前方扇区（`\|bearing\| <= 385 mrad`、前景 `y2 >= max(115, home.y2 - 24)`）安全区垫面外无与本趟货型同色的残留未推入物块（原图可用时结合底边下方红/蓝垫面 LAB 像素防斜视角误吞）；固件连续 3 帧置位才计入送达并解锁首单，连续 3 帧为 `0` 则进入分级复推/清门 |
 | `7` | `VIS_FLAG_OPPONENT_NEAR` | 检测到对手目标临近（`opponent` 框底边 `y2 >= opponent_near_y`）；当前固件会清空 `Proven_Rear_Clear_M`、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车并在倒车停稳阶段改用 `EMERGENCY_STOP`（前向避让与其余倒车状态主动中止待 Phase 4 补齐） |
 | `8` | `VIS_FLAG_OPPONENT_ZONE_NEAR` | 检测到对方安全区临近（底部超过 `opponent_zone_near_y`）；生效范围同 `VIS_FLAG_OPPONENT_NEAR` |
 | `9` | `VIS_FLAG_REAR_CLEAR` | 显式后向传感器清空许可（当前仅前视单摄固定填 `0`；现行固件 `Available_Reverse_M()` 已旁路走廊裁切，直接按各状态配置距离执行倒车） |
 | `10` | `VIS_FLAG_MOTION_STALLED` | 16×12 去均值空间运动估计器判定底盘有速度指令但画面停滞打滑（当前固件已关闭视觉打滑脱困触发） |
 | `11` | `VIS_FLAG_DROP_PATH_CLEAR` | 冲坡前低头复核路径清空标志：`near_drop_roi`、衔接走廊及可见时的本方区/紫坡无浅蓝危险块（纯 `LAB` 或开启 `hybrid_lab_unknown_backup` 时亦含 `unknown`），且在闭杆冲坡前复核（`gate_closed=True`、`MISSION_DROP_OPEN_AND_PUSH`、`drop_pushing=False`）时框前无与当前货物冲突的普通块；置 `0` 连续 3 帧触发闭杆带货弧线绕角 |
-| `12` | `VIS_FLAG_GATE_OPEN_SETTLED_ACK` | MaixCAM 已收到开杆到位遥测、排空旧图像缓冲且 `VIS_FLAG_DROP_BASELINE_READY` 为真（协议保留，现行远视直推流程未阻塞等待） |
-| `13` | `VIS_FLAG_DROP_BASELINE_READY` | 卸货前基线已清洁锁定：未处于显式推进态、紫坡/中线无压线物块、当前框内货型与基线一致且路径安全（协议保留，现行远视直推流程未阻塞等待） |
+| `12` | `VIS_FLAG_GATE_OPEN_SETTLED_ACK` | 协议位保留兼容 `ver=0x02`（旧版开杆卸货基线握手已退役，现行视觉固定置 `0`） |
+| `13` | `VIS_FLAG_DROP_BASELINE_READY` | 协议位保留兼容 `ver=0x02`（旧版近视卸货基线已退役，现行视觉固定置 `0`） |
 | `14..15` | `VIS_FLAG_SETTLE_GEN` (`3 << 14`) | 2 位非零到位代号回传（`1..3`，`0` 表示无回执）：远视下对应 `PRE_MATCH`，近视下对应 `GATE_CLOSE` / `GATE_OPEN` |
 
 ### 5.2 遥测状态位 `TEL_FLAG_*`（`MSG_TELEMETRY.status_flags`）
@@ -174,7 +174,7 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `10` | `TEL_FLAG_STALLED` | 底盘机械堵转检测触发 |
 | `11` | `TEL_FLAG_LINK_ALIVE` | 心跳链路存活（`< 1500 ms`） |
 | `12` | `TEL_FLAG_CARRYING_CASUALTY` | 当前本趟锁定的货物为橘色伤员（决定对准伤员半区） |
-| `13` | `TEL_FLAG_DROP_PUSHING` | 显式处于卸货推坡阶段（供视觉冻结本趟卸货基线，不误清路径标志） |
+| `13` | `TEL_FLAG_DROP_PUSHING` | 显式处于卸货推坡阶段（视觉据此跳过闭杆冲坡前冲突普通块拦截，仅保留浅蓝危险块检查） |
 | `14..15` | `TEL_FLAG_SETTLE_GEN` (`3 << 14`) | MC02 下发的 2 位非零到位代号（`1..3`），仅在相关舵机到位且处于对应状态时非零 |
 
 ### 5.3 故障标志位 `FAULT_FLAG_*`（`MSG_TELEMETRY.fault_flags`）
@@ -203,9 +203,9 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `7` | `MISSION_CLOSE_GATE_VERIFY` | `CLOSE_VER` | 旧版关杆复核态（主流程及闭杆脱困/断流恢复路径均已不再跳转，仅保留协议枚举兼容） |
 | `8` | `MISSION_FIND_HOME` | `FIND_HOME` | 保持闭杆，抬头平视 `1310 µs` 原地扫描寻找本方安全区 |
 | `9` | `MISSION_APPROACH_HOME` | `GO_HOME` | 平视对准本趟货型对应的安全区半区并叠加 `BMI088` 跑道对正偏置（`home_bottom_y = 119 → 176 px` 归零），逼近至 `>= 198 px` |
-| `10` | `MISSION_DROP_OPEN_AND_PUSH` | `DROP_PUSH` | Sub 0 保持闭杆（`1513 µs`）并低头近视（`1000 µs`）连续 3 帧复核围框合法无浅蓝且框前 `VIS_FLAG_DROP_PATH_CLEAR` 无浅蓝块；Sub 2 保持闭杆同时抬头回平视，直线推 `0.40 m` 冲过 `20 mm` 紫坡（不触发脱困，到位或顶停后进入卸货抬杆倒车） |
-| `11` | `MISSION_DROP_BACKOUT_VERIFY` | `DROP_VER` | 停稳后先抬杆开框（`2100 µs`）并等待 `gate_settled` → 直线倒车 `0.35 m`（当前 `Available_Reverse_M()` 旁路走廊裁切）→ 计入交付并解锁首单 → 原地掉头 `150°` 离开安全区 |
-| `12` | `MISSION_ESCAPE_RECOVERY` | `ESCAPE` | 场中寻物/寻区/逼近阶段真实机械堵转（`>= 1200 ms`）后的边左右摆头边倒退 `0.18 m` 与交替 `45°` 脱困 |
+| `10` | `MISSION_DROP_OPEN_AND_PUSH` | `DROP_PUSH` | Sub 0 保持闭杆（`1513 µs`）并低头近视（`1000 µs`）连续 3 帧复核围框合法无浅蓝且框前 `VIS_FLAG_DROP_PATH_CLEAR` 无浅蓝/冲突块（受阻则闭杆平滑弧线绕角）；Sub 2 保持闭杆同时抬头回平视，直线推 `0.40 m` 冲过 `20 mm` 紫坡 |
+| `11` | `MISSION_DROP_BACKOUT_VERIFY` | `DROP_VER` | 停稳后抬杆开框（`2100 µs`）并等待 `gate_settled` → 直线倒车 `0.35 m` → 平视 `FAR` 连续 3 帧核验 `VIS_FLAG_DROP_CONFIRMED`（无残留才计入交付/首单解锁并掉头 `150°`，有残留则进入分级复推/换角/清门） |
+| `12` | `MISSION_ESCAPE_RECOVERY` | `ESCAPE` | 场中机械堵转脱困（摆退 `0.18 m` + 交替 `45°`），以及冲坡前闭杆平滑弧线绕角、第 3 次带货换角复推与第 4 次拉离紫坡清门动作 |
 | `13` | `MISSION_MATCH_FINISHED` | `FINISHED` | 运行满 `180 s`（或运行中按下 `PA15`）自动停机完赛 |
 | `14` | `MISSION_FAULT_STOP` | `FAULT` | 严重硬件故障、持续视觉中断（`10 s`）或停稳联锁超时（`1.5 s`）；注：当前 `Start_Escape()` 未启用连续脱困上限锁停 |
 
@@ -218,6 +218,6 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
    - 若心跳无重启信号但视觉静默 `>= 150 ms` 后 `frame_seq` 倒退至 `0..5`（步长 `> 4`），或静默 `>= 1000 ms` 后倒退至 `0..32`，需连续 3 帧按节奏（间隔 `>= 20 ms`、每步 `<= 4`）递增的观测才会确认相机重启并建立新会话。
 2. **2 位到位代号（`SETTLE_GEN`）与相机队列排空**：
    - Sipeed MaixCAM MMF 的 `Camera.clear_buff()` 在部分固件上为空操作，因此 `maixcam/main.py` 在每次观察到视角切换、舵机到位或新 `TEL_FLAG_SETTLE_GEN`（`1..3` 循环）时，主动通过真实 `cam.read()` 排空 `buff_num + 1` 帧（开启 `yolo_dual_buff=True` 时再 `+1` 帧覆盖 NPU 双缓冲管线延迟）。
-   - 排空完成前，MaixCAM 主动扣留 `camera_settled` / `gate_settled` / `VIS_FLAG_SETTLE_GEN` 与 `VIS_FLAG_GATE_OPEN_SETTLED_ACK`，防止切换前的陈旧画面误授权发车、关杆确认或开杆推坡。
+   - 排空完成前，MaixCAM 主动扣留 `camera_settled` / `gate_settled` 与 `VIS_FLAG_SETTLE_GEN`，防止切换前的陈旧画面误授权发车或核验。
 3. **倒车停稳硬件边界联锁**：
    - 任一主动倒车中止或正常结束后，DM-MC02 必须等待左右两路 FDCAN 的零扭矩帧实际完成硬件发送（`TXBTO == 1`、`TXBRP == 0`、`TXBCF == 0`）且硬件 `RX FIFO0` 为空后，才锁存停稳边界，并要求左右电机此后各自上报新的静止 CAN 反馈帧后才放行后续转向动作。

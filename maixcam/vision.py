@@ -24,10 +24,8 @@ from .protocol import (
     TEAM_BLUE,
     TEAM_RED,
     VIS_FLAG_CORRAL_SAFE,
-    VIS_FLAG_DROP_BASELINE_READY,
     VIS_FLAG_DROP_CONFIRMED,
     VIS_FLAG_DROP_PATH_CLEAR,
-    VIS_FLAG_GATE_OPEN_SETTLED_ACK,
     VIS_FLAG_HOME_HALF_MATCH,
     VIS_FLAG_HOME_VALID,
     VIS_FLAG_MOTION_STALLED,
@@ -44,17 +42,6 @@ from .protocol import (
 
 _SURFACE_LABELS = ("purple_ramp", "red_zone", "blue_zone")
 _OBJECT_LABELS = ("green", "black", "orange", "cyan")
-
-
-@dataclass(frozen=True)
-class DropBaseline:
-    team: int
-    first_green_unlocked: bool
-    carrying_casualty: bool
-    expected_cargo: Tuple[int, int, int]
-    target_half_counts: Tuple[int, int, int]
-    other_half_counts: Tuple[int, int, int]
-    misplaced_counts: Tuple[int, int, int]
 
 
 @dataclass(frozen=True)
@@ -448,10 +435,6 @@ class RescueVisionProcessor:
         config.validate()
         self.cfg = config
         self._frame_seq = 0
-        self._drop_baseline: Optional[DropBaseline] = None
-
-    def reset_drop_baseline(self) -> None:
-        self._drop_baseline = None
 
     def bearing_mrad(self, cx: float) -> int:
         # Positive error means target is to the LEFT of image center (matches +omega CCW).
@@ -638,77 +621,17 @@ class RescueVisionProcessor:
         candidates.sort(key=lambda item: (item[0], item[1], item[2]))
         return candidates[0][3]
 
-    def _zone_half_bounds(
-        self, home: Blob, team: int, carrying_casualty: bool
-    ) -> Tuple[Tuple[float, float], Tuple[float, float], float]:
-        """Return ((target_x1, target_x2), (other_x1, other_x2), aim_x) past the 20 mm divider."""
+    def _target_half_bounds(self, home: Blob, team: int, carrying_casualty: bool) -> Tuple[float, float, float]:
+        """Return (target_x1, target_x2, aim_x) past the 20 mm divider for the active cargo half."""
         material_left = (
             self.cfg.material_half_on_left_red if team == TEAM_RED else self.cfg.material_half_on_left_blue
         )
         want_left = (not carrying_casualty) if material_left else carrying_casualty
         divider_x = float(home.divider_x) if home.divider_x is not None else home.cx
         margin = float(self.cfg.half_match_margin_px)
-        left_bounds = (float(home.x), divider_x - margin)
-        right_bounds = (divider_x + margin, float(home.x2))
         if want_left:
-            return left_bounds, right_bounds, 0.5 * (home.x + divider_x)
-        return right_bounds, left_bounds, 0.5 * (divider_x + home.x2)
-
-    def _target_half_bounds(self, home: Blob, team: int, carrying_casualty: bool) -> Tuple[float, float, float]:
-        target_bounds, _, aim_x = self._zone_half_bounds(home, team, carrying_casualty)
-        return target_bounds[0], target_bounds[1], aim_x
-
-    def _is_valid_trip_cargo(
-        self,
-        cargo: Tuple[int, int, int],
-        first_green_unlocked: bool,
-        carrying_casualty: bool,
-        max_materials_per_trip: int,
-    ) -> bool:
-        g, b, o = cargo
-        if not first_green_unlocked:
-            return g == 1 and b == 0 and o == 0
-        if carrying_casualty:
-            return o == 1 and g == 0 and b == 0
-        limit = max(1, min(3, max_materials_per_trip))
-        return 1 <= (g + b) <= limit and o == 0
-
-    def _partition_home_blocks(
-        self,
-        home: Blob,
-        assoc_ramp: Blob,
-        blocks: List[Blob],
-        target_bounds: Tuple[float, float],
-        other_bounds: Tuple[float, float],
-    ) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]:
-        """Partition blocks in/on home or ramp into (target_half, other_half, misplaced) counts."""
-        inner_limit_y = min(home.y2, assoc_ramp.y)
-        ramp_bot_y = assoc_ramp.y2
-        seam_x1 = min(home.x, assoc_ramp.x)
-        seam_x2 = max(home.x2, assoc_ramp.x2)
-        tgt = [0, 0, 0]
-        oth = [0, 0, 0]
-        mis = [0, 0, 0]
-        idx_map = {"green": 0, "black": 1, "orange": 2}
-        for b in blocks:
-            idx = idx_map.get(b.label)
-            if idx is None:
-                continue
-            in_home = _rects_intersect(b.x, b.y, b.w, b.h, home.x, home.y, home.w, home.h)
-            on_full_ramp = _rects_intersect(b.x, b.y, b.w, b.h, assoc_ramp.x, assoc_ramp.y, assoc_ramp.w, assoc_ramp.h)
-            in_home_ramp_seam = b.y < ramp_bot_y and b.y2 > inner_limit_y and b.x < seam_x2 and b.x2 > seam_x1
-            on_ramp = on_full_ramp or in_home_ramp_seam
-            if not (in_home or on_ramp):
-                continue
-            if not on_ramp and b.y >= home.y and b.y2 <= inner_limit_y:
-                if target_bounds[1] > target_bounds[0] and b.x >= target_bounds[0] and b.x2 <= target_bounds[1]:
-                    tgt[idx] += 1
-                    continue
-                if other_bounds[1] > other_bounds[0] and b.x >= other_bounds[0] and b.x2 <= other_bounds[1]:
-                    oth[idx] += 1
-                    continue
-            mis[idx] += 1
-        return (tgt[0], tgt[1], tgt[2]), (oth[0], oth[1], oth[2]), (mis[0], mis[1], mis[2])
+            return float(home.x), divider_x - margin, 0.5 * (home.x + divider_x)
+        return divider_x + margin, float(home.x2), 0.5 * (divider_x + home.x2)
 
     def _select_own_home_blob(self, own_zones: List[Blob]) -> Optional[Blob]:
         """Return the whole safe-zone blob, merging two LAB halves split by the 20 mm black divider."""
@@ -926,15 +849,6 @@ class RescueVisionProcessor:
                 blocking.append(bad)
         return blocking
 
-    def _is_drop_path_hazards_clear(
-        self,
-        home: Optional[Blob],
-        assoc_ramp: Optional[Blob],
-        hazards: List[Blob],
-        unknowns: List[Blob],
-    ) -> bool:
-        return not self._collect_drop_path_hazards(home, assoc_ramp, hazards, unknowns)
-
     def _collect_front_conflicting_blocks(
         self,
         zones: List[Blob],
@@ -969,166 +883,6 @@ class RescueVisionProcessor:
             blocking.append(b)
         return blocking
 
-    def _has_front_conflicting_block(
-        self,
-        zones: List[Blob],
-        ramps: List[Blob],
-        blocks: List[Blob],
-        first_green_unlocked: bool,
-        carrying_casualty: bool,
-    ) -> bool:
-        return bool(
-            self._collect_front_conflicting_blocks(
-                zones=zones,
-                ramps=ramps,
-                blocks=blocks,
-                first_green_unlocked=first_green_unlocked,
-                carrying_casualty=carrying_casualty,
-            )
-        )
-
-    def _update_drop_baseline(
-        self,
-        home: Optional[Blob],
-        assoc_ramp: Optional[Blob],
-        blocks: List[Blob],
-        corral_cargo: Tuple[int, int, int],
-        corral_safe: bool,
-        drop_path_hazards_clear: bool,
-        team: int,
-        first_green_unlocked: bool,
-        carrying_casualty: bool,
-        max_materials_per_trip: int,
-        mission_state: Optional[int],
-        gate_closed: Optional[bool],
-        gate_settled: Optional[bool],
-        drop_pushing: bool,
-    ) -> Tuple[bool, Tuple[int, int, int]]:
-        _ = gate_settled
-        if drop_pushing or (mission_state is not None and mission_state != MISSION_DROP_OPEN_AND_PUSH):
-            return False, (0, 0, 0)
-        if not corral_safe or not drop_path_hazards_clear or home is None or assoc_ramp is None:
-            if gate_closed is True:
-                self._drop_baseline = None
-            return False, (0, 0, 0)
-
-        target_bounds, other_bounds, _ = self._zone_half_bounds(home, team, carrying_casualty)
-        if target_bounds[1] <= target_bounds[0]:
-            return False, (0, 0, 0)
-        tgt_cnt, oth_cnt, mis_cnt = self._partition_home_blocks(home, assoc_ramp, blocks, target_bounds, other_bounds)
-
-        if not self._is_valid_trip_cargo(corral_cargo, first_green_unlocked, carrying_casualty, max_materials_per_trip):
-            return False, mis_cnt
-
-        if mis_cnt != (0, 0, 0):
-            if gate_closed is True or self._drop_baseline is None:
-                self._drop_baseline = None
-            return False, mis_cnt
-
-        if gate_closed is True:
-            self._drop_baseline = DropBaseline(
-                team=team,
-                first_green_unlocked=first_green_unlocked,
-                carrying_casualty=carrying_casualty,
-                expected_cargo=corral_cargo,
-                target_half_counts=tgt_cnt,
-                other_half_counts=oth_cnt,
-                misplaced_counts=mis_cnt,
-            )
-            return True, mis_cnt
-
-        if gate_closed is False:
-            if self._drop_baseline is None:
-                return False, mis_cnt
-            prev = self._drop_baseline
-            exact_match = (
-                corral_cargo == prev.expected_cargo
-                and tgt_cnt == prev.target_half_counts
-                and oth_cnt == prev.other_half_counts
-                and mis_cnt == (0, 0, 0)
-            )
-            if exact_match:
-                return True, mis_cnt
-            if sum(corral_cargo) > sum(prev.expected_cargo):
-                self._drop_baseline = None
-            return False, mis_cnt
-
-        if self._drop_baseline is None:
-            self._drop_baseline = DropBaseline(
-                team=team,
-                first_green_unlocked=first_green_unlocked,
-                carrying_casualty=carrying_casualty,
-                expected_cargo=corral_cargo,
-                target_half_counts=tgt_cnt,
-                other_half_counts=oth_cnt,
-                misplaced_counts=mis_cnt,
-            )
-            return True, mis_cnt
-
-        prev = self._drop_baseline
-        if corral_cargo == prev.expected_cargo and tgt_cnt == prev.target_half_counts and oth_cnt == prev.other_half_counts:
-            return True, mis_cnt
-        if sum(corral_cargo) > sum(prev.expected_cargo):
-            self._drop_baseline = None
-        return False, mis_cnt
-
-    def _verify_drop_inside_correct_half(
-        self,
-        home: Optional[Blob],
-        assoc_ramp: Optional[Blob],
-        blocks: List[Blob],
-        hazards: List[Blob],
-        unknowns: List[Blob],
-        corral_empty: bool,
-        team: int,
-        first_green_unlocked: bool,
-        carrying_casualty: bool,
-        max_materials_per_trip: int,
-        mission_state: Optional[int] = None,
-    ) -> bool:
-        base = self._drop_baseline
-        if base is None or base.misplaced_counts != (0, 0, 0) or not corral_empty or home is None or assoc_ramp is None:
-            return False
-        if mission_state is not None and mission_state != MISSION_DROP_BACKOUT_VERIFY:
-            return False
-        if (
-            base.team != team
-            or base.first_green_unlocked != first_green_unlocked
-            or base.carrying_casualty != carrying_casualty
-        ):
-            return False
-        if not self._is_valid_trip_cargo(
-            base.expected_cargo, first_green_unlocked, carrying_casualty, max_materials_per_trip
-        ):
-            return False
-
-        target_bounds, other_bounds, _ = self._zone_half_bounds(home, team, carrying_casualty)
-        if target_bounds[1] <= target_bounds[0]:
-            return False
-
-        if not self._is_drop_path_hazards_clear(home, assoc_ramp, hazards, unknowns):
-            return False
-
-        tgt_now, oth_now, mis_now = self._partition_home_blocks(home, assoc_ramp, blocks, target_bounds, other_bounds)
-        if mis_now != (0, 0, 0):
-            return False
-
-        delta_target = (
-            tgt_now[0] - base.target_half_counts[0],
-            tgt_now[1] - base.target_half_counts[1],
-            tgt_now[2] - base.target_half_counts[2],
-        )
-        if delta_target != base.expected_cargo:
-            return False
-
-        for i in range(3):
-            if oth_now[i] > base.other_half_counts[i]:
-                return False
-            if base.expected_cargo[i] > 0 and oth_now[i] != base.other_half_counts[i]:
-                return False
-
-        return True
-
     def process(
         self,
         blobs: Iterable[Blob],
@@ -1149,56 +903,51 @@ class RescueVisionProcessor:
         gate_settle_gen: int = 0,
         aligned_img=None,
     ) -> VisionState:
+        _ = (max_materials_per_trip, wheels_moving)
         self._frame_seq = (self._frame_seq + 1) & 0xFFFF
         view = CAMERA_VIEW_TRANSITION
         if camera_settled:
             view = CAMERA_VIEW_NEAR if camera_near_cmd else CAMERA_VIEW_FAR
 
-        if view == CAMERA_VIEW_FAR or (
-            mission_state is not None
-            and mission_state not in (MISSION_DROP_OPEN_AND_PUSH, MISSION_DROP_BACKOUT_VERIFY)
-        ):
-            self._drop_baseline = None
-        elif self._drop_baseline is not None and (
-            self._drop_baseline.team != team
-            or self._drop_baseline.first_green_unlocked != first_green_unlocked
-            or self._drop_baseline.carrying_casualty != carrying_casualty
-        ):
-            self._drop_baseline = None
-
-        all_blobs = list(blobs)
         hazards: List[Blob] = []
         blocks: List[Blob] = []
         unknowns: List[Blob] = []
-        for b in all_blobs:
-            min_hz = self.cfg.yolo_min_box_pixels if b.from_yolo else self.cfg.min_hazard_pixels
-            if b.label == "cyan":
-                if b.pixels >= min_hz:
+        zones: List[Blob] = []
+        ramps: List[Blob] = []
+        opponent_near = False
+        yolo_min_px = self.cfg.yolo_min_box_pixels
+        min_hz_lab = self.cfg.min_hazard_pixels
+        min_ramp_px = self.cfg.min_ramp_pixels
+        min_opp_lab = self.cfg.min_opponent_pixels
+        opp_near_y = self.cfg.opponent_near_y
+        for b in blobs:
+            lbl = b.label
+            if lbl == "cyan":
+                if b.pixels >= (yolo_min_px if b.from_yolo else min_hz_lab):
                     hazards.append(b)
-            elif b.label in ("green", "black", "orange"):
+            elif lbl in ("green", "black", "orange"):
                 if self._is_valid_target_block(b):
                     blocks.append(b)
-                elif b.pixels >= min_hz:
+                elif b.pixels >= (yolo_min_px if b.from_yolo else min_hz_lab):
                     unknowns.append(b)
-            elif b.label == "unknown":
-                if b.pixels >= min_hz:
+            elif lbl == "unknown":
+                if b.pixels >= (yolo_min_px if b.from_yolo else min_hz_lab):
                     unknowns.append(b)
-
-        zones = [b for b in all_blobs if b.label in ("red_zone", "blue_zone")]
-        ramps = [b for b in all_blobs if b.label == "purple_ramp" and b.pixels >= self.cfg.min_ramp_pixels]
-        opponents = [
-            b
-            for b in all_blobs
-            if b.label == "opponent"
-            and b.pixels >= (self.cfg.yolo_min_box_pixels if b.from_yolo else self.cfg.min_opponent_pixels)
-        ]
+            elif lbl in ("red_zone", "blue_zone"):
+                zones.append(b)
+            elif lbl == "purple_ramp":
+                if b.pixels >= min_ramp_px:
+                    ramps.append(b)
+            elif lbl == "opponent":
+                if b.pixels >= (yolo_min_px if b.from_yolo else min_opp_lab) and b.y2 >= opp_near_y:
+                    opponent_near = True
 
         flags = 0
         if rear_clear:
             flags |= VIS_FLAG_REAR_CLEAR
         if ramps:
             flags |= VIS_FLAG_RAMP_VISIBLE
-        if any(op.y2 >= self.cfg.opponent_near_y for op in opponents):
+        if opponent_near:
             flags |= VIS_FLAG_OPPONENT_NEAR
         if motion_stalled:
             flags |= VIS_FLAG_MOTION_STALLED
@@ -1296,18 +1045,35 @@ class RescueVisionProcessor:
         elif view == CAMERA_VIEW_NEAR:
             corral_roi = self.cfg.near_corral_roi
             sweep_roi = self.cfg.near_sweep_roi
+            green_cnt = 0
+            black_cnt = 0
+            orange_cnt = 0
+            cyan_cnt = 0
+            unknown_cnt = 0
+            sweep_occupied = False
 
-            def _in_corral(b: Blob) -> bool:
-                return b.in_corral if b.in_corral is not None else _blob_in_roi(b, corral_roi)
+            for b in blocks:
+                if b.in_corral if b.in_corral is not None else _blob_in_roi(b, corral_roi):
+                    if b.label == "green":
+                        green_cnt += 1
+                    elif b.label == "black":
+                        black_cnt += 1
+                    elif b.label == "orange":
+                        orange_cnt += 1
+                if not sweep_occupied and (b.in_sweep if b.in_sweep is not None else _blob_in_roi(b, sweep_roi)):
+                    sweep_occupied = True
 
-            def _in_sweep(b: Blob) -> bool:
-                return b.in_sweep if b.in_sweep is not None else _blob_in_roi(b, sweep_roi)
+            for b in hazards:
+                if b.in_corral if b.in_corral is not None else _blob_in_roi(b, corral_roi):
+                    cyan_cnt += 1
+                if not sweep_occupied and (b.in_sweep if b.in_sweep is not None else _blob_in_roi(b, sweep_roi)):
+                    sweep_occupied = True
 
-            green_cnt = sum(1 for b in blocks if b.label == "green" and _in_corral(b))
-            black_cnt = sum(1 for b in blocks if b.label == "black" and _in_corral(b))
-            orange_cnt = sum(1 for b in blocks if b.label == "orange" and _in_corral(b))
-            cyan_cnt = sum(1 for b in hazards if _in_corral(b))
-            unknown_cnt = sum(1 for b in unknowns if _in_corral(b))
+            for b in unknowns:
+                if b.in_corral if b.in_corral is not None else _blob_in_roi(b, corral_roi):
+                    unknown_cnt += 1
+                if not sweep_occupied and (b.in_sweep if b.in_sweep is not None else _blob_in_roi(b, sweep_roi)):
+                    sweep_occupied = True
 
             state.corral_green_cnt = min(255, green_cnt)
             state.corral_black_cnt = min(255, black_cnt)
@@ -1315,15 +1081,11 @@ class RescueVisionProcessor:
             state.corral_cyan_cnt = min(255, cyan_cnt)
             state.corral_unknown_cnt = min(255, unknown_cnt)
 
-            corral_safe = cyan_cnt == 0 and unknown_cnt == 0
-            if corral_safe:
+            if cyan_cnt == 0 and unknown_cnt == 0:
                 flags |= VIS_FLAG_CORRAL_SAFE
-
-            sweep_occupied = any(_in_sweep(b) for b in blocks + hazards + unknowns)
             if not sweep_occupied:
                 flags |= VIS_FLAG_SWEEP_CLEAR
 
-            _ = wheels_moving
             blocking_hazards = self._collect_drop_path_hazards(home, assoc_ramp, hazards, unknowns)
             blocking_conflicts: List[Blob] = []
             if (
@@ -1339,67 +1101,15 @@ class RescueVisionProcessor:
                     carrying_casualty=carrying_casualty,
                     aligned_img=aligned_img,
                 )
-            drop_path_hazards_clear = (not blocking_hazards) and (not blocking_conflicts)
-            if not drop_path_hazards_clear:
+            if not blocking_hazards and not blocking_conflicts:
+                flags |= VIS_FLAG_DROP_PATH_CLEAR
+            else:
                 blockers = blocking_hazards + blocking_conflicts
                 mean_cx = sum(b.cx for b in blockers) / float(len(blockers))
                 state.target_err_x_mrad = self.bearing_mrad(mean_cx)
 
-            baseline_ok, mis_cnt = self._update_drop_baseline(
-                home=home,
-                assoc_ramp=assoc_ramp,
-                blocks=blocks,
-                corral_cargo=(green_cnt, black_cnt, orange_cnt),
-                corral_safe=corral_safe,
-                drop_path_hazards_clear=drop_path_hazards_clear,
-                team=team,
-                first_green_unlocked=first_green_unlocked,
-                carrying_casualty=carrying_casualty,
-                max_materials_per_trip=max_materials_per_trip,
-                mission_state=mission_state,
-                gate_closed=gate_closed,
-                gate_settled=gate_settled,
-                drop_pushing=drop_pushing,
-            )
-
-            corral_empty = (
-                green_cnt == 0 and black_cnt == 0 and orange_cnt == 0 and cyan_cnt == 0 and unknown_cnt == 0
-            )
-            if drop_path_hazards_clear:
-                flags |= VIS_FLAG_DROP_PATH_CLEAR
-
-            in_pre_push_phase = (mission_state is None or mission_state == MISSION_DROP_OPEN_AND_PUSH) and not drop_pushing
-            baseline_ready = (
-                in_pre_push_phase
-                and baseline_ok
-                and corral_safe
-                and drop_path_hazards_clear
-                and mis_cnt == (0, 0, 0)
-            )
-            if baseline_ready:
-                flags |= VIS_FLAG_DROP_BASELINE_READY
-
-            if gate_closed is False and gate_settled is True and baseline_ready:
-                flags |= VIS_FLAG_GATE_OPEN_SETTLED_ACK
-                if 1 <= gate_settle_gen <= 3:
-                    flags |= (gate_settle_gen & 0x3) << VIS_FLAG_SETTLE_GEN_SHIFT
-            elif gate_closed is True and gate_settled is True and 1 <= gate_settle_gen <= 3:
+            if gate_closed is True and gate_settled is True and 1 <= gate_settle_gen <= 3:
                 flags |= (gate_settle_gen & 0x3) << VIS_FLAG_SETTLE_GEN_SHIFT
-
-            if self._verify_drop_inside_correct_half(
-                home=home,
-                assoc_ramp=assoc_ramp,
-                blocks=blocks,
-                hazards=hazards,
-                unknowns=unknowns,
-                corral_empty=corral_empty,
-                team=team,
-                first_green_unlocked=first_green_unlocked,
-                carrying_casualty=carrying_casualty,
-                max_materials_per_trip=max_materials_per_trip,
-                mission_state=mission_state,
-            ):
-                flags |= VIS_FLAG_DROP_CONFIRMED
 
             state.confidence = 92
 
