@@ -104,6 +104,23 @@ struct Struct_Mission_Config
     uint32_t escape_wiggle_half_period_ms = 350U;
     uint32_t escape_reverse_timeout_ms = 2500U;
     float escape_turn_rad = 0.785398f;         // 45 deg alternating escape turn
+    float drop_detour_backout_m = -0.30f;          // Straight closed-gate backout before curved detour arc
+    float drop_detour_turn_rad = 1.134464f;        // ~65 deg initial tangent turn toward clear side
+    float drop_detour_arc_speed_mps = 0.14f;       // Smooth forward arc speed (both tracks rolling forward)
+    float drop_detour_arc_omega_rad_s = 0.50f;     // Curvature back toward safe zone (R ~ 0.28 m)
+    float drop_detour_arc_min_m = 0.22f;           // Min arc travel before seamless visual handoff to APPROACH_HOME
+    float drop_detour_arc_distance_m = 0.36f;      // Full curved arc travel (~17-20 cm lateral shift)
+    float drop_detour_arc_handoff_err_rad = 0.26f; // ~15 deg home bearing window for seamless arc handoff
+    uint32_t drop_detour_arc_timeout_ms = 3500U;
+
+    uint8_t drop_repush_max_straight = 2U;           // Max Way-B straight re-pushes before angled reposition
+    float drop_reposition_backout_m = -0.15f;        // 3rd retry: pull block 15 cm off ramp foot with gate closed
+    float drop_reposition_turn_rad = 0.959931f;      // ~55 deg turn toward safe-zone center side
+    float drop_reposition_forward_m = 0.13f;         // 13 cm lateral shift (~10.6 cm sideways, ~7.5 cm ramp margin)
+    float drop_relocate_backout_m = -0.30f;          // Abandon: pull block 30 cm away from purple ramp with gate closed
+    float drop_relocate_turn_rad = 1.570796f;        // 90 deg turn away from safe zone before dropping on open floor
+    float drop_relocate_leave_turn_rad = 1.047198f;  // 60 deg extra turn after open-gate backout (total 150 deg away)
+    uint32_t drop_repush_approach_timeout_ms = 6000U; // Bounded re-approach timeout during drop recovery
 };
 
 struct Struct_Mission_Inputs
@@ -190,13 +207,23 @@ public:
     uint8_t Get_Delivered_Black() const { return Delivered_Black; }
     uint8_t Get_Delivered_Orange() const { return Delivered_Orange; }
     uint8_t Get_Consecutive_Escapes() const { return Consecutive_Escapes; }
+    uint8_t Get_Drop_Repush_Count() const { return Drop_Repush_Count; }
     float Get_Proven_Rear_Clear_M() const { return Proven_Rear_Clear_M; }
     bool Is_Home_Heading_Valid() const { return Home_Heading_Valid; }
     float Get_Home_Entry_Heading_Rad() const { return Home_Entry_Heading_Rad; }
 
 private:
+    enum Enum_Drop_Recovery_Mode : uint8_t
+    {
+        DROP_RECOVERY_NONE = 0U,
+        DROP_RECOVERY_REPUSH = 1U,
+        DROP_RECOVERY_REPOSITION = 2U,
+        DROP_RECOVERY_RELOCATE = 3U,
+    };
+
     void Enter_State(Enum_Mission_State next, uint32_t now_ms);
     void Reset_Confirm_Streak();
+    void Reset_Drop_Recovery();
     bool Accept_Vision_Sequence(uint16_t seq, uint32_t now_ms);
     void Invalidate_Vision_Session();
     void Clear_Cargo();
@@ -208,7 +235,14 @@ private:
     bool Is_Fresh_Standstill(const Struct_Mission_Inputs &in) const;
     void Engage_Standstill_Gate(uint32_t now_ms, const Struct_Mission_Inputs &in);
     void Output_Escape_Wiggle_Reverse(uint32_t elapsed_ms, Struct_Mission_Output &out) const;
-    void Start_Escape(const Struct_Mission_Inputs &in, float reverse_abs_m, Struct_Mission_Output &out);
+    void Start_Escape(const Struct_Mission_Inputs &in, float reverse_abs_m, Struct_Mission_Output &out,
+                      bool straight_reverse = false, float turn_sign = 0.0f, float turn_rad = 0.0f,
+                      float arc_m = 0.0f, float arc_omega = 0.0f);
+    void Start_Drop_Detour(const Struct_Mission_Inputs &in, float reverse_abs_m, Struct_Mission_Output &out);
+    void Start_Drop_Turn_Away(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
+    void Handle_Drop_Residual_Detected(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
+    void Start_Drop_Reposition(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
+    void Start_Drop_Relocate(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
     void Reset_Home_Align_Filter();
     float Update_Home_Align_Bias_Rad(const Struct_Mission_Inputs &in, float vis_err_rad);
 
@@ -252,6 +286,7 @@ private:
     bool Pending_Non_Near_View_Event = false;
     bool Pending_Non_Far_View_Event = false;
     bool Pending_Near_Hazard_Event = false;
+    bool Pending_Near_Cyan_Event = false;
     bool Pending_Near_Non_Valid_Corral_Event = false;
     bool Pending_Opponent_Alert_Event = false;
     bool Pending_Rear_Clear_Lost_Event = false;
@@ -273,6 +308,17 @@ private:
     uint8_t Confirm_Count = 0U;
     uint8_t Drop_Blocked_Count = 0U;
     uint8_t Drop_Empty_Count = 0U;
+    uint8_t Drop_Excess_Count = 0U;
+    uint8_t Drop_Residual_Count = 0U;
+    bool Drop_Verify_Saw_Residual = false;
+    uint8_t Drop_Repush_Count = 0U;
+    Enum_Drop_Recovery_Mode Drop_Recovery_Mode = DROP_RECOVERY_NONE;
+    float Drop_Reposition_Sign = 1.0f;
+    uint8_t Drop_Recovery_Target_Type = TARGET_NONE;
+    bool Drop_Precheck_Blocked_With_Valid_Cargo = false;
+    float Drop_Precheck_Blocker_Err_Rad = 0.0f;
+    uint8_t Drop_Detour_Attempts = 0U;
+    float Last_Drop_Detour_Sign = 1.0f;
     uint32_t Visual_Stall_Counter_Ms = 0U;
     float Escape_Sign = 1.0f;
     uint32_t Last_Target_Seen_Ms = 0U;
@@ -296,6 +342,17 @@ private:
     uint32_t Last_Forward_Clear_Ms = 0U;
     float Pending_Escape_Reverse_M = 0.0f;
     float Escape_Reversed_M = 0.0f;
+    bool Escape_Straight_Reverse = false;
+    float Pending_Escape_Turn_Sign = 1.0f;
+    float Pending_Escape_Turn_Rad = 0.0f;
+    float Pending_Escape_Arc_M = 0.0f;
+    float Pending_Escape_Arc_Omega_Rad_S = 0.0f;
+    float Pending_Escape_Forward_M = 0.0f;
+    bool Escape_Relocate_On_Done = false;
+    float Pending_Separate_Turn_Rad = 0.0f;
+    float Pending_Separate_Turn_Sign = 0.0f;
+    float Escape_Arc_Travelled_M = 0.0f;
+    float Escape_Arc_Turned_Rad = 0.0f;
     float Launch_Travelled_M = 0.0f;
     uint8_t Launch_Retry_Count = 0U;
     bool Home_Heading_Valid = false;

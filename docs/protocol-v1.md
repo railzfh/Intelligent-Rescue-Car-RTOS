@@ -91,7 +91,7 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `2` | `uint8` | `camera_view` | `0 = TRANSITION`（切换中），`1 = FAR`（抬头远视），`2 = NEAR`（低头近视） |
 | `3` | `uint8` | `target_type` | `0 = NONE`，`1 = GREEN`，`2 = BLACK`，`3 = ORANGE`，`4 = CYAN` |
 | `4..5` | `uint16` | `flags` | 视觉状态位掩码（见第 5.1 节 `VIS_FLAG_*`） |
-| `6..7` | `int16` | `target_err_x_mrad` | 选中目标相对图像中心水平角误差（mrad，**目标偏左为正**，与车体 `+omega` 左转一致） |
+| `6..7` | `int16` | `target_err_x_mrad` | `FAR` 态：选中目标相对图像中心水平角误差（mrad，**目标偏左为正**，与车体 `+omega` 左转一致）；`NEAR` 态且 `VIS_FLAG_DROP_PATH_CLEAR = 0` 时：复用回传框前阻挡块（浅蓝/冲突色块）平均水平角（mrad，偏左为正），供下位机冲坡前弧线绕角自动选择背离障碍的一侧（清障时填 `0`） |
 | `8..9` | `uint16` | `target_bottom_y` | 选中目标框底边像素 `y2`（`0..frame_height`，`0` 表示无有效目标；`320×224` 下 `1..224`，数值越大越近） |
 | `10..11` | `int16` | `home_err_x_mrad` | 本方目标半区相对图像中心水平角误差（mrad，偏左为正） |
 | `12..13` | `uint16` | `home_bottom_y` | 本方安全区/关联紫坡底边像素 `y2`（`0..frame_height`，`0` 表示未检出；数值越大越近） |
@@ -147,12 +147,12 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `3` | `VIS_FLAG_RAMP_VISIBLE` | 可见与本方安全区关联的紫色三角斜坡 |
 | `4` | `VIS_FLAG_CORRAL_SAFE` | 近视围框内无浅蓝危险块且无未知前景障碍（视觉端计算保留；现行 `Validate_Corral()` 仅按 `corral_cyan_cnt` 与各色计数判定，未硬校验本位） |
 | `5` | `VIS_FLAG_SWEEP_CLEAR` | 前杆扫掠区（`near_sweep_roi`）清空，无危险块/未知物/压线物块（视觉端计算保留；现行 `Validate_Corral()` 未硬校验本位） |
-| `6` | `VIS_FLAG_DROP_CONFIRMED` | 卸货倒车后确认本趟预期货块已完整越过紫坡内沿进入目标半区且未误入错半区（视觉端仍计算；现行固件卸货流程已简化，未硬阻塞等待该位） |
+| `6` | `VIS_FLAG_DROP_CONFIRMED` | `FAR` 态且处于 `MISSION_DROP_BACKOUT_VERIFY` 时表示正前方扇区（`\|bearing\| <= 385 mrad`、前景 `y2 >= max(115, home.y2 - 24)`）安全区垫面外无与本趟货型同色的残留未推入物块（原图可用时结合底边下方红/蓝垫面 LAB 像素防斜视角误吞；`NEAR` 态亦保留原有基线核验计算）；固件连续 3 帧置位才计入送达并解锁首单，连续 3 帧为 `0` 则进入分级复推/清门 |
 | `7` | `VIS_FLAG_OPPONENT_NEAR` | 检测到对手目标临近（`opponent` 框底边 `y2 >= opponent_near_y`）；当前固件会清空 `Proven_Rear_Clear_M`、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车并在倒车停稳阶段改用 `EMERGENCY_STOP`（前向避让与其余倒车状态主动中止待 Phase 4 补齐） |
 | `8` | `VIS_FLAG_OPPONENT_ZONE_NEAR` | 检测到对方安全区临近（底部超过 `opponent_zone_near_y`）；生效范围同 `VIS_FLAG_OPPONENT_NEAR` |
 | `9` | `VIS_FLAG_REAR_CLEAR` | 显式后向传感器清空许可（当前仅前视单摄固定填 `0`；现行固件 `Available_Reverse_M()` 已旁路走廊裁切，直接按各状态配置距离执行倒车） |
 | `10` | `VIS_FLAG_MOTION_STALLED` | 16×12 去均值空间运动估计器判定底盘有速度指令但画面停滞打滑（当前固件已关闭视觉打滑脱困触发） |
-| `11` | `VIS_FLAG_DROP_PATH_CLEAR` | 卸货推进路径（本方区、关联紫坡、卸货区及前向推进走廊）连续无浅蓝危险块与未知前景（协议保留，现行远视直推流程未阻塞等待） |
+| `11` | `VIS_FLAG_DROP_PATH_CLEAR` | 冲坡前低头复核路径清空标志：`near_drop_roi`、衔接走廊及可见时的本方区/紫坡无浅蓝危险块（纯 `LAB` 或开启 `hybrid_lab_unknown_backup` 时亦含 `unknown`），且在闭杆冲坡前复核（`gate_closed=True`、`MISSION_DROP_OPEN_AND_PUSH`、`drop_pushing=False`）时框前无与当前货物冲突的普通块；置 `0` 连续 3 帧触发闭杆带货弧线绕角 |
 | `12` | `VIS_FLAG_GATE_OPEN_SETTLED_ACK` | MaixCAM 已收到开杆到位遥测、排空旧图像缓冲且 `VIS_FLAG_DROP_BASELINE_READY` 为真（协议保留，现行远视直推流程未阻塞等待） |
 | `13` | `VIS_FLAG_DROP_BASELINE_READY` | 卸货前基线已清洁锁定：未处于显式推进态、紫坡/中线无压线物块、当前框内货型与基线一致且路径安全（协议保留，现行远视直推流程未阻塞等待） |
 | `14..15` | `VIS_FLAG_SETTLE_GEN` (`3 << 14`) | 2 位非零到位代号回传（`1..3`，`0` 表示无回执）：远视下对应 `PRE_MATCH`，近视下对应 `GATE_CLOSE` / `GATE_OPEN` |

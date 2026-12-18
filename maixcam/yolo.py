@@ -190,16 +190,26 @@ def _box_in_corral(x: int, y: int, w: int, h: int, label: str, roi: Sequence[int
     inter = _rect_intersection(x, y, w, h, roi[0], roi[1], roi[2], roi[3])
     if inter is None:
         return False
-    # Hazards & unknowns fail closed on any overlap with the corral ROI.
-    if label in ("cyan", "unknown"):
-        return True
+    area = max(1, w * h)
+    inter_area = (inter[2] - inter[0]) * (inter[3] - inter[1])
     cx = x + 0.5 * w
     cy = y + 0.5 * h
-    if roi[0] <= cx < roi[0] + roi[2] and roi[1] <= cy < roi[1] + roi[3]:
+    cx_in = roi[0] <= cx < roi[0] + roi[2]
+    cy_in = roi[1] <= cy < roi[1] + roi[3]
+    if label in ("cyan", "unknown"):
+        # Hazards & unknowns fail closed when centered in X/Y with the corral or overlapping
+        # >= 5%, while ignoring tiny diagonal box clips from outside front-corner blocks
+        # (which remain strictly blocked by near_drop_roi / corridor_roi).
+        return cx_in or cy_in or (inter_area * 20 >= area)
+    if cx_in and cy_in:
         return True
-    inter_area = (inter[2] - inter[0]) * (inter[3] - inter[1])
-    min_overlap = min(25, max(1, int(round(0.15 * w * h))))
-    return inter_area >= min_overlap
+    if cx_in:
+        # Block pushed tight against the front horizontal white bar: require >= 25% of box
+        # area inside corral_roi so outside front-bar boxes extending past y1 are rejected.
+        return inter_area * 4 >= area
+    # Center horizontally outside corral side walls (e.g., outside front-right corner block):
+    # reject bounding-box corner grazes unless >= 40% of the box lies inside corral_roi.
+    return inter_area * 5 >= area * 2
 
 
 def detections_to_blobs(
