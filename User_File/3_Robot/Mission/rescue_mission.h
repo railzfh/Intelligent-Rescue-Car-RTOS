@@ -199,8 +199,6 @@ public:
     bool Is_Drop_Pushing() const { return State == MISSION_DROP_OPEN_AND_PUSH && Sub_Phase == 2U; }
     bool Is_Standstill_Gate_Pending_Boundary() const { return Require_Standstill_Gate && Standstill_Boundary_Pending; }
     uint8_t Get_Pre_Match_Settle_Gen() const { return Pre_Match_Settle_Gen; }
-    uint8_t Get_Gate_Close_Settle_Gen() const { return Gate_Close_Settle_Gen; }
-    uint8_t Get_Gate_Open_Settle_Gen() const { return Gate_Open_Settle_Gen; }
     bool Consume_Pre_Match_Rx_Fence();
     uint32_t Get_Match_Elapsed_Ms(uint32_t now_ms) const;
     uint8_t Get_Delivered_Green() const { return Delivered_Green; }
@@ -221,6 +219,22 @@ private:
         DROP_RECOVERY_RELOCATE = 3U,
     };
 
+    struct Struct_Update_Context
+    {
+        bool vision_fresh = false;
+        bool non_near_view_event = false;
+        bool near_hazard_event = false;
+        bool near_cyan_event = false;
+        bool near_non_valid_corral_event = false;
+        bool opponent_alert = false;
+        bool rear_sensor_clear = false;
+        bool drop_path_blocked_event = false;
+        bool near_cargo_mismatch_event = false;
+        bool drop_unconfirmed_event = false;
+        float fwd_d = 0.0f;
+        float yaw_d = 0.0f;
+    };
+
     void Enter_State(Enum_Mission_State next, uint32_t now_ms);
     void Reset_Confirm_Streak();
     void Reset_Drop_Recovery();
@@ -234,6 +248,7 @@ private:
     bool Is_Active_Reverse_State() const;
     bool Is_Fresh_Standstill(const Struct_Mission_Inputs &in) const;
     void Engage_Standstill_Gate(uint32_t now_ms, const Struct_Mission_Inputs &in);
+    float Compute_Align_Omega(float err_rad, float min_omega_rad_s) const;
     void Output_Escape_Wiggle_Reverse(uint32_t elapsed_ms, Struct_Mission_Output &out) const;
     void Start_Escape(const Struct_Mission_Inputs &in, float reverse_abs_m, Struct_Mission_Output &out,
                       bool straight_reverse = false, float turn_sign = 0.0f, float turn_rad = 0.0f,
@@ -245,6 +260,25 @@ private:
     void Start_Drop_Relocate(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
     void Reset_Home_Align_Filter();
     float Update_Home_Align_Bias_Rad(const Struct_Mission_Inputs &in, float vis_err_rad);
+
+    void Step_Pre_Match(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx, Struct_Mission_Output &out);
+    void Step_Launch_Cross_Bumps(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
+                                 Struct_Mission_Output &out);
+    void Step_Search_Target(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
+    void Step_Approach_Target(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
+    void Step_Inspect_Corral(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
+                             Struct_Mission_Output &out);
+    void Step_Back_Out_Separate(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
+                                Struct_Mission_Output &out);
+    void Step_Find_Home(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
+    void Step_Approach_Home(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
+    void Step_Drop_Open_And_Push(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
+                                 Struct_Mission_Output &out);
+    void Step_Drop_Backout_Verify(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
+                                  Struct_Mission_Output &out);
+    void Step_Escape_Recovery(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
+                              Struct_Mission_Output &out);
+    void Step_Terminal_State(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
 
     const Struct_Mission_Config Config;
 
@@ -291,8 +325,6 @@ private:
     bool Pending_Opponent_Alert_Event = false;
     bool Pending_Rear_Clear_Lost_Event = false;
     bool Pending_Drop_Path_Blocked_Event = false;
-    bool Pending_Drop_Baseline_Not_Ready_Event = false;
-    bool Pending_Home_Half_Mismatch_Event = false;
     bool Pending_Near_Cargo_Mismatch_Event = false;
     bool Pending_Drop_Unconfirmed_Event = false;
 
@@ -319,7 +351,6 @@ private:
     float Drop_Precheck_Blocker_Err_Rad = 0.0f;
     uint8_t Drop_Detour_Attempts = 0U;
     float Last_Drop_Detour_Sign = 1.0f;
-    uint32_t Visual_Stall_Counter_Ms = 0U;
     float Escape_Sign = 1.0f;
     uint32_t Last_Target_Seen_Ms = 0U;
     float Last_Target_Err_Rad = 0.0f;
@@ -363,14 +394,7 @@ private:
     uint32_t Last_Home_Align_Accept_Id = 0U;
     bool Standstill_Abrupt_Stop = false;
 
-    // Post-settle gate check latches & global standstill interlock tracking reverse through braking.
-    // Shared monotonic Gate_Settle_Last_Gen (1..3) guarantees adjacent open/close cycles never collide.
-    bool Gate_Close_Settled_Latched = false;
-    uint8_t Gate_Close_Settle_Gen = 0U;
-    bool Gate_Open_Settled_Latched = false;
-    uint8_t Gate_Open_Settle_Gen = 0U;
-    uint8_t Gate_Settle_Last_Gen = 0U;
-    uint32_t Gate_Open_Settle_Accept_Id = 0U;
+    // Global standstill interlock tracking reverse through braking.
     bool Reverse_Motion_In_Flight = false;
     bool Require_Standstill_Gate = false;
     bool Standstill_Boundary_Pending = false;
