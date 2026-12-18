@@ -1247,16 +1247,6 @@ static uint8_t Drive_Active_Settle_Gen_Locked(uint16_t status_flags)
     {
         return Rescue_Mission.Get_Pre_Match_Settle_Gen();
     }
-    if (state == MISSION_CLOSE_GATE_VERIFY &&
-        Rescue_Mission.Is_Gate_Closed_Cmd() && Rescue_Mission.Is_Camera_Near_Cmd())
-    {
-        return Rescue_Mission.Get_Gate_Close_Settle_Gen();
-    }
-    if (state == MISSION_DROP_OPEN_AND_PUSH && !Rescue_Mission.Is_Drop_Pushing() &&
-        !Rescue_Mission.Is_Gate_Closed_Cmd() && Rescue_Mission.Is_Camera_Near_Cmd())
-    {
-        return Rescue_Mission.Get_Gate_Open_Settle_Gen();
-    }
     return 0U;
 }
 
