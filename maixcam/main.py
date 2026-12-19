@@ -59,8 +59,6 @@ from .protocol import (
     TEL_FLAG_FIRST_GREEN_UNLOCKED,
     TEL_FLAG_GATE_CLOSED,
     TEL_FLAG_GATE_SETTLED,
-    TEL_FLAG_PRE_MATCH_GEN_MASK,
-    TEL_FLAG_PRE_MATCH_GEN_SHIFT,
     TEL_FLAG_SETTLE_GEN_MASK,
     TEL_FLAG_SETTLE_GEN_SHIFT,
     Telemetry,
@@ -72,15 +70,8 @@ from .protocol import (
 )
 from .serial_link import DualSerialTransport, open_serial_link
 from .ui import TouchUIController, render_touch_overlay
-from .vision import RescueVisionProcessor, SpatialMotionEstimator, extract_blobs_from_maix_image
+from .vision import RescueVisionProcessor
 from .yolo import HybridVisionExtractor, build_hybrid_extractor
-
-
-def _extract_motion_grid(img, width: int, height: int) -> list[int]:
-    from maix import image
-
-    small = img.resize(width, height).to_format(image.Format.FMT_GRAYSCALE)
-    return list(small.to_bytes())
 
 
 _CAMERA_BUFF_NUM = 3  # MaixCDK MMF default camera buffer queue depth
@@ -319,12 +310,10 @@ def _apply_debug_command(
 
     if action == "set_vision_mode":
         backend = str(cmd.payload.get("backend", "")).strip().lower()
-        if backend not in ("hybrid", "yolo", "lab"):
-            cmd.resolve(400, {"ok": False, "error": f"invalid backend: {backend!r}"})
+        if backend != "yolo":
+            cmd.resolve(400, {"ok": False, "error": f"only 'yolo' backend is supported, got {backend!r}"})
             return light_mode
-        ui.vision_mode = backend
-        ui.vision_mode_dirty = True
-        cmd.resolve(200, {"ok": True, "vision_mode": backend})
+        cmd.resolve(200, {"ok": True, "vision_mode": "yolo"})
         return light_mode
 
     if action == "bench_gate":
@@ -412,18 +401,12 @@ def run_maixcam(config_path: Path | None = None) -> None:
     cfg = RescueVisionConfig.load(cfg_file)
     cfg.validate()
 
-    extractor = build_hybrid_extractor(cfg, lab_extractor=extract_blobs_from_maix_image)
-    if extractor.fallback_active:
-        print(
-            f"[maixcam] YOLO unavailable ({extractor.load_error}); falling back to LAB mode.",
-            flush=True,
-        )
-    else:
-        print(
-            f"[maixcam] vision backend={extractor.active_backend} "
-            f"dual_buff={extractor.uses_dual_buff} model={cfg.yolo_model_path}",
-            flush=True,
-        )
+    extractor = build_hybrid_extractor(cfg)
+    print(
+        f"[maixcam] vision backend={extractor.active_backend} "
+        f"dual_buff={extractor.uses_dual_buff} model={cfg.yolo_model_path}",
+        flush=True,
+    )
 
     fill_light = FillLightController(
         cfg.fill_light_pin,
@@ -481,15 +464,8 @@ def run_maixcam(config_path: Path | None = None) -> None:
         disp = display.Display()
         ts = touchscreen.TouchScreen()
 
-        ui = TouchUIController(width=disp.width(), height=disp.height(), vision_mode=extractor.active_backend)
+        ui = TouchUIController(width=disp.width(), height=disp.height())
         processor = RescueVisionProcessor(cfg)
-        motion_estimator = SpatialMotionEstimator(
-            width=cfg.motion_grid_w,
-            height=cfg.motion_grid_h,
-            min_texture_std=cfg.motion_min_texture_std,
-            static_sad_max=cfg.motion_static_sad_max,
-            min_cells_per_s=cfg.motion_min_cells_per_s,
-        )
         parser = RescueProtocolParser()
         telemetry = Telemetry()
 
@@ -501,12 +477,10 @@ def run_maixcam(config_path: Path | None = None) -> None:
         last_cfg_s = 0.0
         last_vis_s = 0.0
         last_tel_s = -1e9
-        last_motion_s = -1e9
         last_disp_s = -1e9
         last_log_s = -1e9
         last_debug_meta_s = -1e9
         light_mode = "auto"
-        motion_stalled = False
         prev_camera_near = False
         prev_camera_settled = False
         prev_gate_open_settled = False
@@ -536,7 +510,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
             tel_gen = (tel.status_flags & TEL_FLAG_SETTLE_GEN_MASK) >> TEL_FLAG_SETTLE_GEN_SHIFT
 
             if cam_near != prev_camera_near or not cam_settled:
-                motion_estimator.reset()
                 cam_settle_drain_remaining = drain_depth
                 prev_camera_near = cam_near
             elif cam_settled and not prev_camera_settled:
@@ -640,7 +613,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
             gate_closed_settled = gate_closed and gate_settled
             drop_pushing = bool(telemetry.status_flags & TEL_FLAG_DROP_PUSHING)
             tel_settle_gen = (telemetry.status_flags & TEL_FLAG_SETTLE_GEN_MASK) >> TEL_FLAG_SETTLE_GEN_SHIFT
-            wheels_moving = abs(telemetry.vx_mm_s) > 35 or abs(telemetry.omega_mrad_s) > 250
             pre_match_ready_state = (
                 (not camera_near)
                 and camera_settled
@@ -721,10 +693,7 @@ def run_maixcam(config_path: Path | None = None) -> None:
             else:
                 effective_gate_settle_gen = 0
 
-            blobs, aligned_img, frame_ready = extractor.extract(
-                img,
-                scan_unknown_near=(camera_near and effective_camera_settled),
-            )
+            blobs, aligned_img, frame_ready = extractor.extract(img)
             if not frame_ready:
                 # Cold-start priming frame under YOLO dual_buff=True; wait for aligned frame.
                 continue
@@ -733,15 +702,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
             last_loop_s = now_s
             inst_fps = 1.0 / loop_dt
             fps_ema = inst_fps if fps_ema <= 0.0 else (0.85 * fps_ema + 0.15 * inst_fps)
-
-            if cfg.enable_motion_stall_estimator and effective_camera_settled and wheels_moving:
-                if now_s - last_motion_s >= 0.10:
-                    last_motion_s = now_s
-                    grid = _extract_motion_grid(aligned_img, cfg.motion_grid_w, cfg.motion_grid_h)
-                    motion_stalled, _ = motion_estimator.update(grid, now_s, wheels_moving=True)
-            else:
-                motion_estimator.reset()
-                motion_stalled = False
 
             vision_state = processor.process(
                 blobs=blobs,
@@ -752,7 +712,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
                 first_green_unlocked=first_green_unlocked,
                 carrying_casualty=carrying_casualty,
                 max_materials_per_trip=telemetry.max_materials_per_trip or ui.config.max_materials_per_trip,
-                motion_stalled=motion_stalled,
                 rear_clear=False,
                 mission_state=telemetry.mission_state,
                 gate_closed=gate_closed,
@@ -765,15 +724,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
             # 3. Poll touchscreen (locked automatically once MC02 confirms launch).
             tx, ty, pressed = ts.read()
             touch_evt = ui.handle_touch(tx, ty, bool(pressed), telemetry)
-            if ui.vision_mode_dirty and not (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED):
-                ui.vision_mode_dirty = False
-                try:
-                    extractor.set_backend(ui.vision_mode)
-                except RuntimeError:
-                    ui.vision_mode = extractor.active_backend
-                drain_depth = _effective_drain_frames(cam, extractor)
-                motion_estimator.reset()
-                cam_settle_drain_remaining = drain_depth
 
             if debug_server is not None and serialize_frame_meta is not None:
                 if debug_server.has_snapshot_waiters or (now_s - last_debug_meta_s) >= 0.20:

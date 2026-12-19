@@ -64,241 +64,56 @@ from maixcam.protocol import (
     encode_vision_state,
 )
 from maixcam.ui import TouchUIController
-from maixcam.vision import (
-    Blob,
-    RescueVisionProcessor,
-    SpatialMotionEstimator,
-    _lab_ranges_overlap,
-    classify_unknown_foreground,
-    extract_blobs_from_maix_image,
-)
+from maixcam.vision import Blob, RescueVisionProcessor
+from maixcam.yolo import HybridVisionExtractor, MaixYoloAdapter
 
 
-class _FakeMaixBlob:
-    def __init__(self, x: int, y: int, w: int, h: int, pixels: int) -> None:
-        self._x, self._y, self._w, self._h, self._px = x, y, w, h, pixels
+class _FakeRgbCrop:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
 
-    def x(self) -> int:
-        return self._x
-
-    def y(self) -> int:
-        return self._y
-
-    def w(self) -> int:
-        return self._w
-
-    def h(self) -> int:
-        return self._h
-
-    def pixels(self) -> int:
-        return self._px
+    def to_bytes(self) -> bytes:
+        return self._data
 
 
-class _FakeMaixImage:
-    """Minimal LAB pixel-grid image implementing find_blobs() for desktop tests."""
+class _FakeRgbImage:
+    """Minimal RGB888 image mock implementing crop().to_bytes() and resize() for desktop tests."""
 
-    def __init__(self, width: int, height: int, fill_lab: tuple[int, int, int]) -> None:
+    def __init__(self, width: int, height: int, fill_rgb: tuple[int, int, int] = (200, 200, 200), tag: str = "") -> None:
         self.width = width
         self.height = height
-        self._grid = [[fill_lab for _ in range(width)] for _ in range(height)]
+        self.tag = tag
+        r, g, b = fill_rgb
+        self._buf = bytearray(bytes((r, g, b)) * (width * height))
 
-    def fill_rect(self, x: int, y: int, w: int, h: int, lab: tuple[int, int, int]) -> None:
-        for yy in range(max(0, y), min(self.height, y + h)):
-            row = self._grid[yy]
-            for xx in range(max(0, x), min(self.width, x + w)):
-                row[xx] = lab
-
-    def find_blobs(
-        self,
-        thresholds: list[tuple[int, int, int, int, int, int]],
-        roi: tuple[int, int, int, int] | None = None,
-        x_stride: int = 1,
-        y_stride: int = 1,
-        pixels_threshold: int = 1,
-        area_threshold: int = 1,
-        invert: bool = False,
-        merge: bool = False,
-    ) -> list[_FakeMaixBlob]:
-        _ = (x_stride, y_stride)
-        rx, ry, rw, rh = roi if roi is not None else (0, 0, self.width, self.height)
-        x1, y1 = max(0, rx), max(0, ry)
-        x2, y2 = min(self.width, rx + rw), min(self.height, ry + rh)
-        t = thresholds[0]
-
-        def matches(px: tuple[int, int, int]) -> bool:
-            inside = (t[0] <= px[0] <= t[1]) and (t[2] <= px[1] <= t[3]) and (t[4] <= px[2] <= t[5])
-            return (not inside) if invert else inside
-
-        visited = [[False] * (x2 - x1) for _ in range(y2 - y1)]
-        comps: list[tuple[int, int, int, int, int]] = []
+    def fill_rect(self, x: int, y: int, w: int, h: int, rgb: tuple[int, int, int]) -> None:
+        x1 = max(0, x)
+        y1 = max(0, y)
+        x2 = min(self.width, x + w)
+        y2 = min(self.height, y + h)
+        if x2 <= x1 or y2 <= y1:
+            return
+        row_bytes = bytes(rgb) * (x2 - x1)
+        row_len = len(row_bytes)
+        stride = self.width * 3
         for yy in range(y1, y2):
-            for xx in range(x1, x2):
-                if visited[yy - y1][xx - x1] or not matches(self._grid[yy][xx]):
-                    continue
-                stack = [(xx, yy)]
-                visited[yy - y1][xx - x1] = True
-                min_x = max_x = xx
-                min_y = max_y = yy
-                cnt = 0
-                while stack:
-                    cx, cy = stack.pop()
-                    cnt += 1
-                    if cx < min_x:
-                        min_x = cx
-                    if cx > max_x:
-                        max_x = cx
-                    if cy < min_y:
-                        min_y = cy
-                    if cy > max_y:
-                        max_y = cy
-                    for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
-                        if x1 <= nx < x2 and y1 <= ny < y2 and not visited[ny - y1][nx - x1]:
-                            if matches(self._grid[ny][nx]):
-                                visited[ny - y1][nx - x1] = True
-                                stack.append((nx, ny))
-                bw = max_x - min_x + 1
-                bh = max_y - min_y + 1
-                comps.append((min_x, min_y, bw, bh, cnt))
+            off = yy * stride + x1 * 3
+            self._buf[off : off + row_len] = row_bytes
 
-        if merge and comps:
-            mx1 = min(c[0] for c in comps)
-            my1 = min(c[1] for c in comps)
-            mx2 = max(c[0] + c[2] for c in comps)
-            my2 = max(c[1] + c[3] for c in comps)
-            total_px = sum(c[4] for c in comps)
-            comps = [(mx1, my1, mx2 - mx1, my2 - my1, total_px)]
+    def crop(self, x: int, y: int, w: int, h: int) -> _FakeRgbCrop:
+        if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > self.width or y + h > self.height:
+            raise ValueError(f"crop out of bounds: {(x, y, w, h)} vs {(self.width, self.height)}")
+        out = bytearray(w * h * 3)
+        src_stride = self.width * 3
+        dst_stride = w * 3
+        for dy in range(h):
+            s_off = (y + dy) * src_stride + x * 3
+            d_off = dy * dst_stride
+            out[d_off : d_off + dst_stride] = self._buf[s_off : s_off + dst_stride]
+        return _FakeRgbCrop(bytes(out))
 
-        out: list[_FakeMaixBlob] = []
-        for bx, by, bw, bh, cnt in comps:
-            if cnt >= pixels_threshold and (bw * bh) >= area_threshold:
-                out.append(_FakeMaixBlob(bx, by, bw, bh, cnt))
-        return out
-
-
-class _FakeMaixBinaryImage:
-    """Real-MaixPy-faithful Image mock exposing find_blobs(), crop(), and binary()."""
-
-    def __init__(self, width: int, height: int, fill_lab: tuple[int, int, int]) -> None:
-        self.width = width
-        self.height = height
-        self._lab_rows = [[fill_lab for _ in range(width)] for _ in range(height)]
-
-    def fill_rect(self, x: int, y: int, w: int, h: int, lab: tuple[int, int, int]) -> None:
-        for yy in range(max(0, y), min(self.height, y + h)):
-            row = self._lab_rows[yy]
-            for xx in range(max(0, x), min(self.width, x + w)):
-                row[xx] = lab
-
-    def crop(self, x: int, y: int, w: int, h: int) -> "_FakeMaixBinaryImage":
-        x1, y1 = max(0, x), max(0, y)
-        x2, y2 = min(self.width, x + w), min(self.height, y + h)
-        sub = _FakeMaixBinaryImage(max(1, x2 - x1), max(1, y2 - y1), (0, 0, 0))
-        sub._lab_rows = [row[x1:x2] for row in self._lab_rows[y1:y2]]
-        return sub
-
-    def binary(
-        self,
-        thresholds: list[list[int] | tuple[int, int, int, int, int, int]],
-        invert: bool = False,
-        copy: bool = True,
-    ) -> "_FakeMaixBinaryImage":
-        white = (100, 0, 0)
-        black = (0, 0, 0)
-        out = _FakeMaixBinaryImage(self.width, self.height, black) if copy else self
-        new_rows: list[list[tuple[int, int, int]]] = []
-        for row in self._lab_rows:
-            out_row: list[tuple[int, int, int]] = []
-            for px in row:
-                matched = any(
-                    (t[0] <= px[0] <= t[1]) and (t[2] <= px[1] <= t[3]) and (t[4] <= px[2] <= t[5])
-                    for t in thresholds
-                )
-                if invert:
-                    matched = not matched
-                out_row.append(white if matched else black)
-            new_rows.append(out_row)
-        out._lab_rows = new_rows
-        return out
-
-    def find_blobs(
-        self,
-        thresholds: list[tuple[int, int, int, int, int, int]],
-        roi: tuple[int, int, int, int] | None = None,
-        x_stride: int = 1,
-        y_stride: int = 1,
-        pixels_threshold: int = 1,
-        area_threshold: int = 1,
-        invert: bool = False,
-        merge: bool = False,
-    ) -> list[_FakeMaixBlob]:
-        _ = (x_stride, y_stride)
-        rx, ry, rw, rh = roi if roi is not None else (0, 0, self.width, self.height)
-        x1, y1 = max(0, rx), max(0, ry)
-        x2, y2 = min(self.width, rx + rw), min(self.height, ry + rh)
-        t = thresholds[0]
-
-        def matches(px: tuple[int, int, int]) -> bool:
-            inside = (t[0] <= px[0] <= t[1]) and (t[2] <= px[1] <= t[3]) and (t[4] <= px[2] <= t[5])
-            return (not inside) if invert else inside
-
-        visited = [[False] * (x2 - x1) for _ in range(y2 - y1)]
-        comps: list[tuple[int, int, int, int, int]] = []
-        for yy in range(y1, y2):
-            for xx in range(x1, x2):
-                if visited[yy - y1][xx - x1] or not matches(self._lab_rows[yy][xx]):
-                    continue
-                stack = [(xx, yy)]
-                visited[yy - y1][xx - x1] = True
-                min_x = max_x = xx
-                min_y = max_y = yy
-                cnt = 0
-                while stack:
-                    cx, cy = stack.pop()
-                    cnt += 1
-                    if cx < min_x:
-                        min_x = cx
-                    if cx > max_x:
-                        max_x = cx
-                    if cy < min_y:
-                        min_y = cy
-                    if cy > max_y:
-                        max_y = cy
-                    for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
-                        if x1 <= nx < x2 and y1 <= ny < y2 and not visited[ny - y1][nx - x1]:
-                            if matches(self._lab_rows[ny][nx]):
-                                visited[ny - y1][nx - x1] = True
-                                stack.append((nx, ny))
-                bw = max_x - min_x + 1
-                bh = max_y - min_y + 1
-                if cnt >= pixels_threshold and (bw * bh) >= area_threshold:
-                    comps.append((min_x, min_y, bw, bh, cnt))
-
-        if merge and len(comps) > 1:
-            merged = list(comps)
-            changed = True
-            while changed:
-                changed = False
-                next_list: list[tuple[int, int, int, int, int]] = []
-                while merged:
-                    ax, ay, aw, ah, apx = merged.pop(0)
-                    i = 0
-                    while i < len(merged):
-                        bx, by, bw, bh, bpx = merged[i]
-                        if ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by:
-                            nx1 = min(ax, bx)
-                            ny1 = min(ay, by)
-                            nx2 = max(ax + aw, bx + bw)
-                            ny2 = max(ay + ah, by + bh)
-                            ax, ay, aw, ah, apx = nx1, ny1, nx2 - nx1, ny2 - ny1, apx + bpx
-                            merged.pop(i)
-                            changed = True
-                        else:
-                            i += 1
-                    next_list.append((ax, ay, aw, ah, apx))
-                merged = next_list
-            comps = merged
-
-        return [_FakeMaixBlob(bx, by, bw, bh, cnt) for bx, by, bw, bh, cnt in comps]
+    def resize(self, *_args, **_kwargs) -> "_FakeRgbImage":
+        return self
 
 
 class MaixcamProtocolTest(unittest.TestCase):
@@ -477,17 +292,6 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.cfg = RescueVisionConfig()
         self.proc = RescueVisionProcessor(self.cfg)
 
-    def test_stock_lab_bands_are_pairwise_disjoint(self) -> None:
-        all_bands = dict(self.cfg.lab_thresholds)
-        all_bands["arena_floor_lab"] = self.cfg.arena_floor_lab
-        names = sorted(all_bands.keys())
-        for i in range(len(names)):
-            for j in range(i + 1, len(names)):
-                self.assertFalse(
-                    _lab_ranges_overlap(all_bands[names[i]], all_bands[names[j]]),
-                    f"Stock LAB bands overlap: {names[i]} vs {names[j]}",
-                )
-
     def test_geometry_validation_checks_bottom_y_bounds_and_ignores_legacy_keys(self) -> None:
         import json as _json
         import tempfile as _tempfile
@@ -502,6 +306,15 @@ class MaixcamVisionAndUITest(unittest.TestCase):
                         "far_dist_k": 34000.0,
                         "far_lane_roi": [88, 145, 144, 79],
                         "far_lane_min_pixels": 600,
+                        "lab_thresholds": {"green": [30, 82, -60, -18, 12, 55]},
+                        "arena_floor_lab": [68, 100, -14, 14, -14, 14],
+                        "vision_backend": "hybrid",
+                        "near_ramp_band_y": [95, 145],
+                        "enable_motion_stall_estimator": False,
+                        "yolo_use_lab_surfaces": False,
+                        "hybrid_lab_cyan_backup": True,
+                        "hybrid_lab_unknown_backup": False,
+                        "min_block_pixels": 90,
                         "frame_height": 224,
                     }
                 ),
@@ -509,10 +322,28 @@ class MaixcamVisionAndUITest(unittest.TestCase):
             )
             loaded = RescueVisionConfig.load(legacy_path)
             loaded.validate()
-            self.assertFalse(hasattr(loaded, "far_horizon_y"))
-            self.assertFalse(hasattr(loaded, "far_dist_k"))
-            self.assertFalse(hasattr(loaded, "far_lane_roi"))
-            self.assertFalse(hasattr(loaded, "far_lane_min_pixels"))
+            for removed_key in (
+                "far_horizon_y",
+                "far_dist_k",
+                "far_lane_roi",
+                "far_lane_min_pixels",
+                "lab_thresholds",
+                "arena_floor_lab",
+                "vision_backend",
+                "near_ramp_band_y",
+                "enable_motion_stall_estimator",
+                "yolo_use_lab_surfaces",
+                "hybrid_lab_cyan_backup",
+                "hybrid_lab_unknown_backup",
+                "min_block_pixels",
+            ):
+                self.assertFalse(hasattr(loaded, removed_key), msg=removed_key)
+
+        for ok_sat in (0.0, 0.25, 1.0):
+            RescueVisionConfig(zone_inside_sat_th=ok_sat).validate()
+        for bad_sat in (-0.01, 1.01, True, float("nan")):
+            with self.assertRaises(ValueError):
+                RescueVisionConfig(zone_inside_sat_th=bad_sat).validate()  # type: ignore[arg-type]
 
         short_cfg = RescueVisionConfig(
             frame_width=320,
@@ -594,18 +425,8 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertTrue(st_front.flags & VIS_FLAG_TARGET_VALID)
         self.assertEqual(st_front.target_type, TARGET_GREEN_MATERIAL)
 
-        # Split LAB safe-zone halves merge across the black divider, excluding a block straddling the divider.
-        left_half = Blob("red_zone", 40, 40, 55, 60, 2600, from_yolo=False)
-        right_half = Blob("red_zone", 107, 40, 55, 60, 2600, from_yolo=False)
-        divider_block = Blob("green", 90, 55, 22, 22, 440)  # bottom-center (101, 77) in divider gap [95, 107]
-        st_div = self.proc.process(
-            [left_half, right_half, divider_block],
-            camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
-        )
-        self.assertFalse(st_div.flags & VIS_FLAG_TARGET_VALID)
-
         # Tiny red noise below zone pixel threshold must NOT mask a valid floor block.
-        tiny_noise = Blob("red_zone", 140, 135, 10, 10, 80, from_yolo=False)
+        tiny_noise = Blob("red_zone", 140, 135, 10, 10, 80, from_yolo=True)
         st_noise = self.proc.process(
             [tiny_noise, floor_green],
             camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
@@ -619,8 +440,8 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertEqual(st_cyan.corral_cyan_cnt, 1)
         self.assertFalse(st_cyan.flags & VIS_FLAG_CORRAL_SAFE)
 
-        big_green = [Blob("green", 120, 130, 110, 100, 10500)]
-        st_unk = self.proc.process(big_green, camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False)
+        oversized_green = [Blob("green", 80, 100, 160, 160, 25600)]  # > yolo_max_box_pixels=24000
+        st_unk = self.proc.process(oversized_green, camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False)
         self.assertEqual(st_unk.corral_unknown_cnt, 1)
         self.assertFalse(st_unk.flags & VIS_FLAG_CORRAL_SAFE)
 
@@ -628,64 +449,6 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         st_sw = self.proc.process(sweep_hazard, camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False)
         self.assertTrue(st_sw.flags & VIS_FLAG_CORRAL_SAFE)
         self.assertFalse(st_sw.flags & VIS_FLAG_SWEEP_CLEAR)
-
-    def test_fast_lab_extraction_unknown_and_opponent_detection(self) -> None:
-        # Box-level deduplication for unknown foreground classification.
-        known = [Blob("green", 100, 140, 24, 24, 500), Blob("red_zone", 80, 120, 160, 100, 12000)]
-        fg = [Blob("unknown", 100, 140, 24, 24, 500), Blob("unknown", 121, 140, 24, 24, 500)]
-        unknowns = classify_unknown_foreground(fg, known, min_pixels=60)
-        self.assertEqual(len(unknowns), 1)
-        self.assertEqual(unknowns[0].x, 121)
-
-        floor_lab = (85, 0, 0)
-        ramp_lab = (45, 40, -35)
-        green_lab = (55, -35, 30)
-        red_lab = (50, 45, 30)
-        unknown_lab = (55, 0, 45)
-
-        # Clean calibrated ramp in corral -> 0 unknown, CORRAL_SAFE=True.
-        img_ramp = _FakeMaixBinaryImage(320, 240, floor_lab)
-        img_ramp.fill_rect(40, 105, 240, 35, ramp_lab)
-        blobs_ramp = extract_blobs_from_maix_image(img_ramp, self.cfg, scan_unknown_near=True)
-        self.assertTrue(any(b.label == "purple_ramp" for b in blobs_ramp))
-        self.assertEqual([b for b in blobs_ramp if b.label == "unknown"], [])
-        st_ramp = self.proc.process(blobs_ramp, True, True, TEAM_RED, False)
-        self.assertTrue(st_ramp.flags & VIS_FLAG_CORRAL_SAFE)
-
-        # Unknown foreign object on top of ramp in corral -> caught and CORRAL_SAFE=False.
-        img_ramp.fill_rect(140, 128, 18, 12, unknown_lab)
-        blobs_unk = extract_blobs_from_maix_image(img_ramp, self.cfg, scan_unknown_near=True)
-        st_unk = self.proc.process(blobs_unk, True, True, TEAM_RED, False)
-        self.assertGreaterEqual(st_unk.corral_unknown_cnt, 1)
-        self.assertFalse(st_unk.flags & VIS_FLAG_CORRAL_SAFE)
-
-        # Small unverified purple debris (< min_ramp_pixels) without a full ramp -> flagged unknown.
-        img_sp = _FakeMaixBinaryImage(320, 240, floor_lab)
-        img_sp.fill_rect(140, 150, 14, 14, ramp_lab)
-        blobs_sp = extract_blobs_from_maix_image(img_sp, self.cfg, scan_unknown_near=True)
-        self.assertTrue(any(b.label == "unknown" for b in blobs_sp))
-
-        # Unknown inside near_drop_roi blocks DROP_PATH_CLEAR.
-        img_drop = _FakeMaixBinaryImage(320, 240, floor_lab)
-        img_drop.fill_rect(100, 20, 220, 76, red_lab)
-        img_drop.fill_rect(100, 96, 220, 24, ramp_lab)
-        img_drop.fill_rect(148, 156, 24, 24, green_lab)
-        img_drop.fill_rect(145, 40, 16, 14, unknown_lab)
-        blobs_drop = extract_blobs_from_maix_image(img_drop, self.cfg, scan_unknown_near=True)
-        st_drop = self.proc.process(
-            blobs_drop, True, True, TEAM_RED, False,
-            mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True,
-        )
-        self.assertEqual(st_drop.corral_unknown_cnt, 0)
-        self.assertFalse(st_drop.flags & VIS_FLAG_DROP_PATH_CLEAR)
-
-        # Plain floor -> 0 opponent; dark-grey opponent near bottom -> VIS_FLAG_OPPONENT_NEAR.
-        img_opp = _FakeMaixBinaryImage(320, 240, floor_lab)
-        self.assertEqual([b for b in extract_blobs_from_maix_image(img_opp, self.cfg) if b.label == "opponent"], [])
-        img_opp.fill_rect(100, 100, 60, 60, (50, 0, 0))
-        blobs_opp = extract_blobs_from_maix_image(img_opp, self.cfg)
-        st_opp = self.proc.process(blobs_opp, False, True, TEAM_RED, False)
-        self.assertTrue(st_opp.flags & VIS_FLAG_OPPONENT_NEAR)
 
     def test_near_drop_path_clear_and_blocker_bearing_without_legacy_baseline(self) -> None:
         proc = RescueVisionProcessor(self.cfg)
@@ -741,8 +504,6 @@ class MaixcamVisionAndUITest(unittest.TestCase):
             frame_height=224,
             near_corral_roi=[30, 80, 236, 144],
             near_drop_roi=[24, 0, 256, 72],
-            vision_backend="hybrid",
-            hybrid_lab_unknown_backup=False,
         )
         proc = RescueVisionProcessor(cfg)
         green_in_corral = Blob("green", 110, 140, 60, 60, 3600, from_yolo=True, score=0.9)
@@ -756,7 +517,7 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertTrue(st_clear.flags & VIS_FLAG_DROP_PATH_CLEAR)
         self.assertEqual(st_clear.corral_green_cnt, 1)
 
-        # Unknown speck in front does NOT false-block when hybrid_lab_unknown_backup=False.
+        # Unknown speck in front does NOT false-block DROP_PATH_CLEAR (only cyan & conflicting blocks do).
         unk_front = Blob("unknown", 130, 20, 18, 18, 324)
         st_unk = proc.process(
             [green_in_corral, unk_front], True, True, TEAM_BLUE, False,
@@ -787,8 +548,6 @@ class MaixcamVisionAndUITest(unittest.TestCase):
             frame_height=224,
             near_corral_roi=[30, 108, 236, 116],
             near_drop_roi=[24, 0, 256, 66],
-            vision_backend="hybrid",
-            hybrid_lab_unknown_backup=False,
         )
         proc = RescueVisionProcessor(cfg)
         green_corral = Blob("green", 120, 140, 40, 40, 1600, from_yolo=True, score=0.9)
@@ -831,8 +590,8 @@ class MaixcamVisionAndUITest(unittest.TestCase):
 
         # 4. Block inside safe zone or on ramp is ignored; block on floor in front of ramp (even if top overlaps) blocks.
         zone = Blob("blue_zone", 40, 0, 220, 32, 7040, from_yolo=True, score=0.95)
-        ramp = Blob("purple_ramp", 40, 28, 220, 12, 2640, from_yolo=False)
-        inside_zone = front_box("orange", y=4, h=20)    # y2=24 <= 32
+        ramp = Blob("purple_ramp", 40, 28, 220, 12, 2640, from_yolo=True)
+        inside_zone = front_box("orange", y=2, h=18)    # y2=20 -> rel_bot=0.375 >= 0.35
         on_ramp = front_box("orange", y=22, h=16)       # y2=38 <= 40
         in_front_floor = front_box("orange", y=34, h=24)  # y2=58 > 40 (top overlaps ramp)
         self.assertTrue(_is_clear([zone, ramp, inside_zone], unlocked=False))
@@ -869,45 +628,6 @@ class MaixcamVisionAndUITest(unittest.TestCase):
             first_green_unlocked=True, carrying_casualty=True,
         )
         self.assertFalse(st_cas.flags & VIS_FLAG_HOME_HALF_MATCH)
-
-    def test_spatial_motion_estimator_rejects_exposure_and_short_circuits_when_still(self) -> None:
-        est = SpatialMotionEstimator(width=16, height=12)
-
-        def make_stripe_grid(shift_x: int, brightness_offset: float = 0.0) -> list[float]:
-            grid = []
-            for y in range(12):
-                for x in range(16):
-                    val = 160.0 if ((x + shift_x) % 4) < 2 else 60.0
-                    if (y % 4) < 2:
-                        val += 20.0
-                    grid.append(val + brightness_offset)
-            return grid
-
-        g0 = make_stripe_grid(0)
-        g1 = make_stripe_grid(1)
-        est.update(g0, 1.0, wheels_moving=True)
-        stalled_moving, speed = est.update(g1, 1.1, wheels_moving=True)
-        self.assertFalse(stalled_moving)
-        self.assertGreaterEqual(speed, 9.0)
-
-        # Stationary wheels short-circuit immediately without reporting stall.
-        stalled_idle, speed_idle = est.update(g1, 1.2, wheels_moving=False)
-        self.assertFalse(stalled_idle)
-        self.assertEqual(speed_idle, 0.0)
-
-        # Exposure shift while stationary with spinning wheels -> stalled.
-        est.reset()
-        est.update(make_stripe_grid(0, 0.0), 2.0, wheels_moving=True)
-        stalled_exp, _ = est.update(make_stripe_grid(0, 35.0), 2.1, wheels_moving=True)
-        self.assertTrue(stalled_exp)
-
-        # Checkerboard alias rejection.
-        est.reset()
-        checker = [180.0 if ((x + y) % 2 == 0) else 40.0 for y in range(12) for x in range(16)]
-        est.update(checker, 2.5, wheels_moving=True)
-        stalled_chk, speed_chk = est.update(checker, 2.6, wheels_moving=True)
-        self.assertTrue(stalled_chk)
-        self.assertEqual(speed_chk, 0.0)
 
     def test_touch_ui_setup_and_lock(self) -> None:
         ui = TouchUIController(552, 368)
@@ -957,8 +677,8 @@ class MaixcamVisionAndUITest(unittest.TestCase):
                 | (1 << TEL_FLAG_PRE_MATCH_GEN_SHIFT),
             ),
         )
-        stale_frames = [SimpleNamespace(resize=lambda *_: None, tag=f"stale_{i}") for i in range(4)]
-        fresh = SimpleNamespace(resize=lambda *_: None, tag="fresh", find_blobs=lambda *a, **kw: [])
+        stale_frames = [_FakeRgbImage(320, 224, tag=f"stale_{i}") for i in range(4)]
+        fresh = _FakeRgbImage(320, 224, tag="fresh")
         queue = list(stale_frames)
         written: list[bytes] = []
 
@@ -972,14 +692,25 @@ class MaixcamVisionAndUITest(unittest.TestCase):
             uart=SimpleNamespace(UART=lambda *_: SimpleNamespace(read=lambda: payload_gen1, write=written.append)),
         )
 
-        def _fake_blobs(frame, *_a, **_k):
-            return [Blob("green", 145, 150, 30, 25, 750, 1.0)] if getattr(frame, "tag", "") != "fresh" else []
+        class _StubDet1:
+            labels = ["green", "cyan"]
+
+            def input_format(self):
+                return "FMT_RGB888"
+
+            def detect(self, frame, conf_th=0.25, iou_th=0.45):
+                _ = (conf_th, iou_th)
+                if getattr(frame, "tag", "") != "fresh":
+                    return [SimpleNamespace(x=145, y=150, w=30, h=25, class_id=0, score=0.90)]
+                return []
+
+        def _make_ext1(cfg):
+            return HybridVisionExtractor(cfg, detector=MaixYoloAdapter("stub.mud", dual_buff=False, detector=_StubDet1()))
 
         with (
             patch.dict(sys.modules, {"maix": fake_maix}),
             patch.object(maix_main, "time", SimpleNamespace(monotonic=iter([0.0] + [1.0 + 0.06 * i for i in range(5)]).__next__)),
-            patch.object(maix_main, "extract_blobs_from_maix_image", side_effect=_fake_blobs),
-            patch.object(maix_main, "_extract_motion_grid", return_value=[0] * (16 * 12)),
+            patch.object(maix_main, "build_hybrid_extractor", side_effect=_make_ext1),
             patch.object(maix_main, "render_touch_overlay"),
         ):
             maix_main.run_maixcam()
@@ -1014,7 +745,7 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         )
         tags = [f"open_drain_{i}" for i in range(4)] + ["open_live", "pre0", "pre_cyan", "pre2", "pre3", "post_fresh"]
         rx_seq = [tel_near_open, b"", b"", b"", b"", tel_near_closed_gen1, b"", b"", b"", b""]
-        frames = [SimpleNamespace(resize=lambda *_: None, tag=t) for t in tags]
+        frames = [_FakeRgbImage(320, 224, tag=t) for t in tags]
         written2: list[bytes] = []
         fake_maix2 = SimpleNamespace(
             app=SimpleNamespace(need_exit=iter([False] * len(tags) + [True]).__next__),
@@ -1025,16 +756,26 @@ class MaixcamVisionAndUITest(unittest.TestCase):
             uart=SimpleNamespace(UART=lambda *_: SimpleNamespace(read=iter(rx_seq).__next__, write=written2.append)),
         )
 
-        def _blobs_by_tag(frame, *_a, **_k):
-            if frame.tag == "pre_cyan":
-                return [Blob("green", 140, 150, 16, 16, 256, 1.0), Blob("cyan", 120, 150, 10, 10, 100, 1.0)]
-            return [Blob("green", 140, 150, 16, 16, 256, 1.0)]
+        class _StubDet2:
+            labels = ["green", "cyan"]
+
+            def input_format(self):
+                return "FMT_RGB888"
+
+            def detect(self, frame, conf_th=0.25, iou_th=0.45):
+                _ = (conf_th, iou_th)
+                out = [SimpleNamespace(x=140, y=150, w=16, h=16, class_id=0, score=0.90)]
+                if getattr(frame, "tag", "") == "pre_cyan":
+                    out.append(SimpleNamespace(x=120, y=150, w=10, h=10, class_id=1, score=0.85))
+                return out
+
+        def _make_ext2(cfg):
+            return HybridVisionExtractor(cfg, detector=MaixYoloAdapter("stub.mud", dual_buff=False, detector=_StubDet2()))
 
         with (
             patch.dict(sys.modules, {"maix": fake_maix2}),
             patch.object(maix_main, "time", SimpleNamespace(monotonic=iter([0.0] + [1.0 + 0.06 * i for i in range(len(tags))]).__next__)),
-            patch.object(maix_main, "extract_blobs_from_maix_image", side_effect=_blobs_by_tag),
-            patch.object(maix_main, "_extract_motion_grid", return_value=[0] * (16 * 12)),
+            patch.object(maix_main, "build_hybrid_extractor", side_effect=_make_ext2),
             patch.object(maix_main, "render_touch_overlay"),
         ):
             maix_main.run_maixcam()
@@ -1137,11 +878,26 @@ class MaixcamVisionAndUITest(unittest.TestCase):
             uart=SimpleNamespace(UART=lambda *_: SimpleNamespace(read=iter(rx_seq).__next__, write=lambda _: None)),
         )
 
+        class _EmptyDet:
+            labels = ["green"]
+
+            def input_format(self):
+                return "FMT_RGB888"
+
+            def detect(self, _frame, conf_th=0.25, iou_th=0.45):
+                _ = (conf_th, iou_th)
+                return []
+
         with (
             patch.dict(sys.modules, {"maix": fake_maix}),
             patch.object(maix_main, "time", SimpleNamespace(monotonic=iter(mono_seq).__next__)),
-            patch.object(maix_main, "extract_blobs_from_maix_image", return_value=[]),
-            patch.object(maix_main, "_extract_motion_grid", return_value=[0] * (16 * 12)),
+            patch.object(
+                maix_main,
+                "build_hybrid_extractor",
+                side_effect=lambda cfg: HybridVisionExtractor(
+                    cfg, detector=MaixYoloAdapter("stub.mud", dual_buff=False, detector=_EmptyDet())
+                ),
+            ),
             patch.object(maix_main, "render_touch_overlay"),
         ):
             maix_main.run_maixcam()

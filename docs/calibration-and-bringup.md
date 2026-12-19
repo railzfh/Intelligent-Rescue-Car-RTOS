@@ -108,18 +108,18 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 
 进入正式比赛场地后的 3 分钟调试窗口内，按以下优先级核对 [maixcam/config.json](../maixcam/config.json)：
 
-1. **确认视觉模式与模型加载**：
-   - 启动程序后观察触屏顶部状态栏，确认显示 `HYB <fps>fps USB`（或 `UART`）；若出现琥珀色 `LAB(FB)`，说明 `yolo_model_path` 缺失或加载失败，需核对 `/root/models/` 下 `.mud`/`.cvimodel` 路径或切至 `VIS:LAB` 并完成下方 LAB 核对。
+1. **确认纯 YOLO 模型加载正常**：
+   - 启动程序后观察触屏顶部状态栏，确认显示 `YOLO <fps>fps USB`（或 `UART`）；若程序启动报错退出，需核对 `/root/models/` 下 `yolo_model_path` 对应的 `.mud` 与 `.cvimodel` 是否完整上传（已移除旧版静默回退 LAB 机制）。
 2. **核对红/蓝安全区左右半区分布**：
    - 从场地中央正对本方安全区观察：若“物资半区”在中间 `20 mm` 黑色分隔条**左侧**、“伤员半区”在**右侧**，则保持 `material_half_on_left_red = true` / `material_half_on_left_blue = true`；若镜像相反则改为 `false`。
 3. **核对近视 ROI 像素框（低头 NEAR 档）**：
    - 切至 `BENCH 1M` 并点击 `PITCH` 低头，通过屏幕叠画的 ROI 框肉眼对齐：
      - `near_corral_roi`（实机 `config.json` 为 `[30, 108, 236, 116]`）：覆盖前推板 + 左挡杆 + 前杆合围后的围框内腔。
      - `near_sweep_roi`（默认 `[232, 118, 64, 106]`）：覆盖前杆放下时的扫掠路径，确保有异物/浅蓝块时禁止关杆。
-     - `near_drop_roi`（实机 `config.json` 为 `[24, 0, 256, 66]`）与 `near_ramp_band_y`（默认 `[95, 145]`）：覆盖前横杆外侧杆前浅蓝检测及紫坡前缘视野。
-4. **现场光照 LAB 阈值快速校准**：
-   - `hybrid` 模式下重点核对 `red_zone`、`blue_zone`、`purple_ramp`、`cyan` 与 `arena_floor_lab`；若开启 6 类 YOLO（`yolo_use_lab_surfaces: false`），也需确保 `black`（用于 20 mm 黑色中线回退定位）与 `purple_ramp`（用于前缘紫坡条提取）在现场光下有效。
-   - 若现场反光导致近视 LAB 未知障碍误报偏多，可通过触屏切至 `VIS:YOLO` 临时关闭近视 LAB 兜底；若模型表现异常，一键切至 `VIS:LAB` 回退纯 LAB。
+     - `near_drop_roi`（实机 `config.json` 为 `[24, 0, 256, 66]`）：覆盖前横杆外侧杆前浅蓝及冲突普通块检测视野。
+4. **现场安全区判内阈值核验（免手动调 LAB）**：
+   - 系统使用**同帧白地自适应 RGB 窄列核验**（`zone_inside_sat_th = 0.25`）区分“已推入红/蓝安全区垫面/紫坡的物块”与“斜视角外框套住的坡外白地物块”，自动适配现场冷暖白平衡与暗光阴影，无需再调 `lab_thresholds`。
+   - 若特殊场地底布出现强彩色反光，可在 PC 控制台在线微调 `zone_inside_sat_th`（范围 `0.15..0.35`，设为 `0.0` 可临时退回纯 YOLO 2D 内缩判定）。
 5. **发车前最终检查（切回 `MATCH` 模式）**：
    - 触屏选中本轮抽签队色（`RED` / `BLUE`）与出发区（`Z1`~`Z4`），并按纵深出区摆正车头（`Z1/Z2` 朝场地俯视图下方/南、`Z3/Z4` 朝俯视图上方/北，允许约 `±10°` 摆放误差），供 `BMI088` 在发车瞬间锁存己方安全区垂直入坡航向用于逼近对正；若 `Z` 未选或反摆 `180°`，对正偏置会自动退回 `0` 保持纯视觉逼近。
    - 首轮求稳建议保持 `LOAD:1`（`max_materials_per_trip = 1`），首单与混运稳定后再开 `2` 或 `3`。

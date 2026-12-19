@@ -45,6 +45,7 @@ from maixcam.protocol import (
 )
 from maixcam.ui import TouchUIController
 from maixcam.vision import Blob
+from maixcam.yolo import HybridVisionExtractor, MaixYoloAdapter
 from tools.maixcam_client import (
     MaixClientError,
     MaixDebugClient,
@@ -166,27 +167,29 @@ class MaixcamDebugServerAndGuiTest(unittest.TestCase):
             uart=SimpleNamespace(UART=lambda *_a: SimpleNamespace(read=_uart_read, write=_uart_write)),
         )
 
-        sample_blobs = [
-            Blob("green", 145, 130, 26, 24, 600, 0.96, from_yolo=True, score=0.91),
-            Blob("red_zone", 50, 30, 180, 70, 11000, 0.87, from_yolo=True, score=0.95, divider_x=140.0),
-        ]
-        motion_calls = [0]
+        class _StubDebugDet:
+            labels = ["green", "red_zone", "blackbar"]
 
-        def _counting_motion(*_a, **_k):
-            motion_calls[0] += 1
-            return [0] * (16 * 12)
+            def input_format(self):
+                return "FMT_RGB888"
+
+            def detect(self, _frame, conf_th=0.25, iou_th=0.45):
+                _ = (conf_th, iou_th)
+                return [
+                    SimpleNamespace(x=145, y=130, w=26, h=24, class_id=0, score=0.91),
+                    SimpleNamespace(x=50, y=30, w=180, h=70, class_id=1, score=0.95),
+                    SimpleNamespace(x=135, y=35, w=10, h=60, class_id=2, score=0.88),
+                ]
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"
             cfg = RescueVisionConfig(
                 frame_width=320,
                 frame_height=224,
-                vision_backend="lab",
                 fill_light_on_near=True,
                 debug_server_enabled=True,
                 debug_server_host="127.0.0.1",
                 debug_server_port=port,
-                enable_motion_stall_estimator=False,
             )
             cfg.save(cfg_path)
 
@@ -200,8 +203,13 @@ class MaixcamDebugServerAndGuiTest(unittest.TestCase):
 
             with (
                 patch.dict(sys.modules, {"maix": fake_maix}),
-                patch.object(maix_main, "extract_blobs_from_maix_image", return_value=sample_blobs),
-                patch.object(maix_main, "_extract_motion_grid", side_effect=_counting_motion),
+                patch.object(
+                    maix_main,
+                    "build_hybrid_extractor",
+                    side_effect=lambda c: HybridVisionExtractor(
+                        c, detector=MaixYoloAdapter("stub.mud", dual_buff=False, detector=_StubDebugDet())
+                    ),
+                ),
                 patch.object(maix_main, "render_touch_overlay"),
             ):
                 th = threading.Thread(target=_runner, daemon=True)
@@ -224,19 +232,17 @@ class MaixcamDebugServerAndGuiTest(unittest.TestCase):
                     # Status polling must NOT trigger JPEG encoding!
                     self.assertEqual(frame_img.to_jpeg_calls, 0)
 
-                    # Motion stall estimator disabled by default -> 0 calls!
-                    self.assertEqual(motion_calls[0], 0)
-
                     # 1. Request aligned snapshot (JPEG + blobs + telemetry + vision_state)
                     snap = client.get_snapshot(quality=80)
                     self.assertTrue(snap["ok"])
                     self.assertEqual(snap["image_bytes"], _FAKE_JPEG)
                     self.assertEqual(frame_img.to_jpeg_calls, 1)
                     meta = snap["meta"]
-                    self.assertEqual(len(meta["blobs"]), 2)
-                    self.assertEqual(meta["blobs"][0]["label"], "green")
-                    self.assertAlmostEqual(meta["blobs"][0]["score"], 0.91, places=2)
-                    self.assertAlmostEqual(meta["blobs"][1]["divider_x"], 140.0, places=1)
+                    self.assertEqual(meta["backend"], "YOLO")
+                    by_lbl = {b["label"]: b for b in meta["blobs"]}
+                    self.assertIn("green", by_lbl)
+                    self.assertAlmostEqual(by_lbl["green"]["score"], 0.91, places=2)
+                    self.assertAlmostEqual(by_lbl["red_zone"]["divider_x"], 140.0, places=1)
                     self.assertEqual(meta["telemetry"]["battery_mv"], 24120)
 
                     # 2. Save & reload offline snapshot bundle
@@ -246,12 +252,16 @@ class MaixcamDebugServerAndGuiTest(unittest.TestCase):
                     self.assertTrue((bundle_dir / "overlay.png").exists())
                     reloaded = load_snapshot_bundle(bundle_dir)
                     self.assertEqual(reloaded["image_bytes"], _FAKE_JPEG)
-                    self.assertEqual(reloaded["meta"]["blobs"][0]["label"], "green")
+                    self.assertIn("green", [b["label"] for b in reloaded["meta"]["blobs"]])
 
                     # 3. Remote pre-match & bench controls
                     self.assertTrue(client.send_control({"action": "set_team", "team": "blue"})["ok"])
                     self.assertTrue(client.send_control({"action": "set_zone", "zone": 3})["ok"])
                     self.assertTrue(client.send_control({"action": "set_max_mat", "count": 2})["ok"])
+                    self.assertTrue(client.send_control({"action": "set_vision_mode", "backend": "yolo"})["ok"])
+                    with self.assertRaises(MaixClientError) as ctx_lab:
+                        client.send_control({"action": "set_vision_mode", "backend": "lab"})
+                    self.assertEqual(ctx_lab.exception.status_code, 400)
 
                     # Bench actuator rejected in MATCH mode
                     with self.assertRaises(MaixClientError) as ctx_bench:
@@ -276,13 +286,18 @@ class MaixcamDebugServerAndGuiTest(unittest.TestCase):
                     # 4. Config read & live update (+ save to disk)
                     cfg_resp = client.get_config()
                     self.assertEqual(cfg_resp["config"]["opponent_near_y"], 145)
+                    self.assertAlmostEqual(cfg_resp["config"]["zone_inside_sat_th"], 0.25)
                     self.assertNotIn("far_horizon_y", cfg_resp["config"])
-                    self.assertNotIn("far_dist_k", cfg_resp["config"])
-                    upd = client.update_config({"opponent_near_y": 155, "yolo_conf_th": 0.52}, save=True)
+                    self.assertNotIn("lab_thresholds", cfg_resp["config"])
+                    upd = client.update_config(
+                        {"opponent_near_y": 155, "yolo_conf_th": 0.52, "zone_inside_sat_th": 0.30},
+                        save=True,
+                    )
                     self.assertTrue(upd["saved"])
                     saved_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
                     self.assertEqual(saved_disk["opponent_near_y"], 155)
                     self.assertAlmostEqual(saved_disk["yolo_conf_th"], 0.52, places=2)
+                    self.assertAlmostEqual(saved_disk["zone_inside_sat_th"], 0.30, places=2)
 
                     # Invalid or removed config keys rejected atomically
                     with self.assertRaises(MaixClientError) as ctx_bad:
@@ -472,6 +487,9 @@ snap = {{
 }}
 assert not hasattr(win, "spn_horizon")
 assert not hasattr(win, "spn_dist_k")
+assert not hasattr(win, "chk_cfg_motion")
+assert not hasattr(win, "btn_vis_lab")
+assert abs(win.spn_zone_sat_th.value() - 0.25) < 1e-6
 assert win.tbl_blobs.columnCount() == 8
 win.apply_snapshot(snap)
 assert win.tbl_blobs.rowCount() == 3
@@ -611,7 +629,7 @@ print("GUI_SMOKE_OK")
             finally:
                 srv_locked.stop()
 
-    def test_config_updates_reject_bad_types_merge_lab_and_save_atomically(self) -> None:
+    def test_config_updates_reject_bad_types_and_save_atomically(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = Path(tmpdir) / "config.json"
             cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam" / "config.json")
@@ -619,18 +637,18 @@ print("GUI_SMOKE_OK")
             orig_bytes = cfg_path.read_bytes()
             orig_opp = cfg.opponent_near_y
             orig_side = cfg.material_half_on_left_red
-            orig_purple = list(cfg.lab_thresholds["purple_ramp"])
 
             bad_payloads = [
-                {"lab_thresholds": "oops"},
-                {"lab_thresholds": {}},
-                {"lab_thresholds": {"unknown_label": [0, 10, 0, 10, 0, 10]}},
-                {"lab_thresholds": {"cyan": [0, 10]}},
-                {"lab_thresholds": {"cyan": [0.5, 10, 0, 10, 0, 10]}},
-                {"lab_thresholds": {"cyan": [True, 10, 0, 10, 0, 10]}},
-                {"lab_thresholds": {"cyan": [80, 20, 0, 10, 0, 10]}},
-                {"lab_thresholds": {"cyan": [0, 120, 0, 10, 0, 10]}},
-                {"arena_floor_lab": [0, 10]},
+                {"lab_thresholds": {"cyan": [44, 88, -46, -14, -40, -8]}},
+                {"arena_floor_lab": [68, 100, -14, 14, -14, 14]},
+                {"near_ramp_band_y": [95, 145]},
+                {"enable_motion_stall_estimator": False},
+                {"hybrid_lab_cyan_backup": True},
+                {"zone_inside_sat_th": -0.05},
+                {"zone_inside_sat_th": 1.05},
+                {"zone_inside_sat_th": True},
+                {"zone_inside_sat_th": "0.25"},
+                {"zone_inside_sat_th": float("nan")},
                 {"opponent_near_y": "abc"},
                 {"opponent_near_y": True},
                 {"opponent_near_y": 120.5},
@@ -639,9 +657,6 @@ print("GUI_SMOKE_OK")
                 {"material_half_on_left_red": "false"},
                 {"material_half_on_left_blue": 0},
                 {"fill_light_on_near": 1},
-                {"near_ramp_band_y": [1]},
-                {"near_ramp_band_y": [150, 90]},
-                {"near_ramp_band_y": [10.5, 20.5]},
                 {"near_drop_roi": [24.5, 0, 256, 66]},
                 {"near_drop_roi": [True, 0, 10, 10]},
                 {"near_drop_roi": ["24", "0", "10", "10"]},
@@ -661,19 +676,17 @@ print("GUI_SMOKE_OK")
             self.assertEqual(cfg.opponent_near_y, orig_opp)
             self.assertEqual(cfg.material_half_on_left_red, orig_side)
 
-            # Partial lab_thresholds merges without dropping other required labels.
-            new_cyan = [44, 88, -46, -14, -40, -8]
-            applied = apply_config_updates(cfg, {"lab_thresholds": {"cyan": new_cyan}}, save_path=cfg_path)
-            self.assertEqual(applied["lab_thresholds"]["cyan"], new_cyan)
-            self.assertEqual(cfg.lab_thresholds["purple_ramp"], orig_purple)
+            applied_sat = apply_config_updates(cfg, {"zone_inside_sat_th": 0.0}, save_path=cfg_path)
+            self.assertAlmostEqual(applied_sat["zone_inside_sat_th"], 0.0)
+            self.assertAlmostEqual(RescueVisionConfig.load(cfg_path).zone_inside_sat_th, 0.0)
+
+            applied_bb = apply_config_updates(cfg, {"yolo_blackbar_conf_th": 0.32, "zone_inside_sat_th": 0.28}, save_path=cfg_path)
+            self.assertAlmostEqual(applied_bb["yolo_blackbar_conf_th"], 0.32)
+            self.assertAlmostEqual(applied_bb["zone_inside_sat_th"], 0.28)
             reloaded = RescueVisionConfig.load(cfg_path)
             reloaded.validate()
-            self.assertEqual(reloaded.lab_thresholds["cyan"], new_cyan)
-            self.assertEqual(reloaded.lab_thresholds["purple_ramp"], orig_purple)
-
-            applied_bb = apply_config_updates(cfg, {"yolo_blackbar_conf_th": 0.32}, save_path=cfg_path)
-            self.assertAlmostEqual(applied_bb["yolo_blackbar_conf_th"], 0.32)
-            self.assertAlmostEqual(RescueVisionConfig.load(cfg_path).yolo_blackbar_conf_th, 0.32)
+            self.assertAlmostEqual(reloaded.yolo_blackbar_conf_th, 0.32)
+            self.assertAlmostEqual(reloaded.zone_inside_sat_th, 0.28)
 
             # Failed atomic save leaves live config, existing file, and directory clean (no temp file).
             before_fail_bytes = cfg_path.read_bytes()
@@ -685,13 +698,7 @@ print("GUI_SMOKE_OK")
             self.assertEqual(cfg_path.read_bytes(), before_fail_bytes)
             self.assertEqual(sorted(p.name for p in Path(tmpdir).iterdir()), ["config.json"])
 
-            # Reloading a config missing required LAB keys or non-object JSON fails cleanly.
-            broken_data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            broken_data["lab_thresholds"].pop("purple_ramp")
-            broken_path = Path(tmpdir) / "broken.json"
-            broken_path.write_text(json.dumps(broken_data), encoding="utf-8")
-            with self.assertRaises(ValueError):
-                RescueVisionConfig.load(broken_path).validate()
+            # Non-object JSON fails cleanly.
             non_obj_path = Path(tmpdir) / "non_obj.json"
             non_obj_path.write_text("[]", encoding="utf-8")
             with self.assertRaises(ValueError):

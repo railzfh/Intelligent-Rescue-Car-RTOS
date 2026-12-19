@@ -148,7 +148,7 @@ QTabBar::tab:selected {
 
 
 class VisionCanvasWidget(QWidget):
-    """Interactive image canvas drawing YOLO/LAB boxes, ROIs, zone divider, and cursor geometry."""
+    """Interactive image canvas drawing YOLO boxes, ROIs, zone divider, and cursor geometry."""
 
     blob_selected = pyqtSignal(int)
     cursor_moved = pyqtSignal(float, float, int)
@@ -692,15 +692,6 @@ class MaixCamGuiWindow(QMainWindow):
             btn_l = QPushButton(f"LOAD:{cnt}")
             btn_l.clicked.connect(lambda _chk=False, c=cnt: self.send_control({"action": "set_max_mat", "count": c}))
             g1.addWidget(btn_l, 3, idx)
-        self.btn_vis_hyb = QPushButton("HYB")
-        self.btn_vis_hyb.clicked.connect(lambda: self.send_control({"action": "set_vision_mode", "backend": "hybrid"}))
-        self.btn_vis_yolo = QPushButton("YOLO")
-        self.btn_vis_yolo.clicked.connect(lambda: self.send_control({"action": "set_vision_mode", "backend": "yolo"}))
-        self.btn_vis_lab = QPushButton("LAB")
-        self.btn_vis_lab.clicked.connect(lambda: self.send_control({"action": "set_vision_mode", "backend": "lab"}))
-        g1.addWidget(self.btn_vis_hyb, 4, 0)
-        g1.addWidget(self.btn_vis_yolo, 4, 1)
-        g1.addWidget(self.btn_vis_lab, 4, 2, 1, 2)
         right_v.addWidget(self.grp_prematch)
 
         # Group 2: Bench actuator controls
@@ -749,20 +740,23 @@ class MaixCamGuiWindow(QMainWindow):
         self.spn_hazard_conf.setRange(0.05, 0.99)
         self.spn_hazard_conf.setSingleStep(0.05)
         self.spn_hazard_conf.setValue(0.25)
+        self.spn_zone_sat_th = QDoubleSpinBox()
+        self.spn_zone_sat_th.setRange(0.00, 0.95)
+        self.spn_zone_sat_th.setSingleStep(0.05)
+        self.spn_zone_sat_th.setValue(0.25)
+        self.spn_zone_sat_th.setToolTip("同帧白地自适应 RGB 判内饱和度阈值；设为 0 则退回纯 YOLO 2D 内缩")
         self.edt_drop_roi = QLineEdit("24,0,256,66")
         self.edt_corral_roi = QLineEdit("30,108,236,116")
         self.chk_cfg_light_near = QCheckBox("低头自动开补光灯 (fill_light_on_near)")
         self.chk_cfg_light_near.setChecked(True)
-        self.chk_cfg_motion = QCheckBox("启用光流打滑估算 (耗 CPU，默认关)")
-        self.chk_cfg_motion.setChecked(False)
 
         form.addRow("YOLO 置信度阈值:", self.spn_yolo_conf)
         form.addRow("浅蓝危险块阈值:", self.spn_hazard_conf)
+        form.addRow("安全区判内阈值:", self.spn_zone_sat_th)
         form.addRow("杆前 ROI (x,y,w,h):", self.edt_drop_roi)
         form.addRow("围框 ROI (x,y,w,h):", self.edt_corral_roi)
         cfg_v.addLayout(form)
         cfg_v.addWidget(self.chk_cfg_light_near)
-        cfg_v.addWidget(self.chk_cfg_motion)
 
         cfg_btns = QHBoxLayout()
         self.btn_cfg_pull = QPushButton("拉取配置")
@@ -913,10 +907,10 @@ class MaixCamGuiWindow(QMainWindow):
             updates = {
                 "yolo_conf_th": round(float(self.spn_yolo_conf.value()), 3),
                 "yolo_hazard_conf_th": round(float(self.spn_hazard_conf.value()), 3),
+                "zone_inside_sat_th": round(float(self.spn_zone_sat_th.value()), 3),
                 "near_drop_roi": self._parse_roi_text(self.edt_drop_roi.text(), "杆前 ROI"),
                 "near_corral_roi": self._parse_roi_text(self.edt_corral_roi.text(), "围框 ROI"),
                 "fill_light_on_near": bool(self.chk_cfg_light_near.isChecked()),
-                "enable_motion_stall_estimator": bool(self.chk_cfg_motion.isChecked()),
             }
         except ValueError as exc:
             QMessageBox.warning(self, "参数格式错误", str(exc))
@@ -1119,14 +1113,14 @@ class MaixCamGuiWindow(QMainWindow):
             self.spn_yolo_conf.setValue(float(cfg["yolo_conf_th"]))
         if "yolo_hazard_conf_th" in cfg:
             self.spn_hazard_conf.setValue(float(cfg["yolo_hazard_conf_th"]))
+        if "zone_inside_sat_th" in cfg:
+            self.spn_zone_sat_th.setValue(float(cfg["zone_inside_sat_th"]))
         if isinstance(cfg.get("near_drop_roi"), list) and len(cfg["near_drop_roi"]) == 4:
             self.edt_drop_roi.setText(",".join(str(int(v)) for v in cfg["near_drop_roi"]))
         if isinstance(cfg.get("near_corral_roi"), list) and len(cfg["near_corral_roi"]) == 4:
             self.edt_corral_roi.setText(",".join(str(int(v)) for v in cfg["near_corral_roi"]))
         if "fill_light_on_near" in cfg:
             self.chk_cfg_light_near.setChecked(bool(cfg["fill_light_on_near"]))
-        if "enable_motion_stall_estimator" in cfg:
-            self.chk_cfg_motion.setChecked(bool(cfg["enable_motion_stall_estimator"]))
 
     def _sync_canvas_layers(self) -> None:
         self.canvas.set_layers(

@@ -61,9 +61,8 @@ class TouchButton:
 class TouchUIController:
     """Handles MaixCAM touchscreen team/zone/mode selection and config locking."""
 
-    _VISION_MODES = ("hybrid", "yolo", "lab")
-
-    def __init__(self, width: int = 552, height: int = 368, vision_mode: str = "hybrid") -> None:
+    def __init__(self, width: int = 552, height: int = 368, vision_mode: str = "yolo") -> None:
+        _ = vision_mode
         self.width = width
         self.height = height
         self.config = MatchConfigCmd(
@@ -72,8 +71,7 @@ class TouchUIController:
             run_mode=MODE_COMPETITION,
             max_materials_per_trip=1,
         )
-        self.vision_mode = vision_mode if vision_mode in self._VISION_MODES else "hybrid"
-        self.vision_mode_dirty = False
+        self.vision_mode = "yolo"
         self.bench_gate_closed = False
         self.bench_camera_near = False
         self.pending_bench_cmd: Optional[BenchActuatorCmd] = None
@@ -86,7 +84,7 @@ class TouchUIController:
         panel_w = max(168, int(self.width * 0.34))
         px = self.width - panel_w
         pad = 6
-        btn_h = max(32, (self.height - 44 - 7 * pad) // 6)
+        btn_h = max(28, (self.height - 44 - 6 * pad) // 5)
         half_w = (panel_w - 3 * pad) // 2
         qtr_w = (panel_w - 5 * pad) // 4
 
@@ -95,7 +93,6 @@ class TouchUIController:
         y2 = y1 + btn_h + pad
         y3 = y2 + btn_h + pad
         y4 = y3 + btn_h + pad
-        y5 = y4 + btn_h + pad
         return [
             TouchButton("team_red", "RED", px + pad, y0, half_w, btn_h),
             TouchButton("team_blue", "BLUE", px + 2 * pad + half_w, y0, half_w, btn_h),
@@ -107,7 +104,6 @@ class TouchUIController:
             TouchButton("max_mat", "LOAD:1", px + pad, y3, panel_w - 2 * pad, btn_h),
             TouchButton("bench_gate", "GATE", px + pad, y4, half_w, btn_h),
             TouchButton("bench_cam", "PITCH", px + 2 * pad + half_w, y4, half_w, btn_h),
-            TouchButton("vision_mode", "VIS:HYB", px + pad, y5, panel_w - 2 * pad, btn_h),
         ]
 
     def handle_touch(self, x: int, y: int, pressed: bool, telemetry: Telemetry) -> Optional[str]:
@@ -163,11 +159,6 @@ class TouchUIController:
                     gate_cmd=BENCH_SERVO_KEEP,
                     pitch_cmd=BENCH_SERVO_POS_B if self.bench_camera_near else BENCH_SERVO_POS_A,
                 )
-                return btn.button_id
-            if btn.button_id == "vision_mode":
-                idx = self._VISION_MODES.index(self.vision_mode)
-                self.vision_mode = self._VISION_MODES[(idx + 1) % len(self._VISION_MODES)]
-                self.vision_mode_dirty = True
                 return btn.button_id
         return None
 
@@ -298,14 +289,6 @@ def render_touch_overlay(
         elif btn.button_id == "bench_cam":
             label = "CAM:NEAR" if (telemetry.status_flags & TEL_FLAG_CAMERA_NEAR) else "CAM:FAR"
             color = c_amber if ui.config.run_mode == MODE_BENCH_STRAIGHT else c_bg
-        elif btn.button_id == "vision_mode":
-            if backend_tag.startswith("LAB(FB)"):
-                label = "VIS:LAB(FB)"
-                color = c_amber
-            else:
-                short = {"hybrid": "HYB", "yolo": "YOLO", "lab": "LAB"}.get(ui.vision_mode, "HYB")
-                label = f"VIS:{short}"
-                color = c_green if ui.vision_mode == "hybrid" else (c_blue if ui.vision_mode == "yolo" else c_dim)
 
         if locked:
             color = c_bg

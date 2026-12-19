@@ -1,4 +1,4 @@
-"""Unit tests for MaixCAM YOLO11/YOLOv8 + lightweight LAB hybrid vision pipeline."""
+"""Unit tests for MaixCAM pure-YOLO vision pipeline and adaptive RGB safe-zone checks."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -34,7 +34,6 @@ from maixcam.protocol import (
     TEL_FLAG_PRE_MATCH_GEN_SHIFT,
     Telemetry,
     VIS_FLAG_CORRAL_SAFE,
-    VIS_FLAG_DROP_BASELINE_READY,
     VIS_FLAG_DROP_CONFIRMED,
     VIS_FLAG_DROP_PATH_CLEAR,
     VIS_FLAG_HOME_HALF_MATCH,
@@ -53,15 +52,15 @@ from maixcam.yolo import (
     HybridVisionExtractor,
     MaixYoloAdapter,
     YoloDetection,
+    attach_zone_blackbar_dividers,
     build_hybrid_extractor,
     detections_to_blobs,
     min_yolo_detect_conf,
     normalize_yolo_label,
-    refine_yolo_zone_with_lab,
     resolve_cross_class_conflicts,
     threshold_for_label,
 )
-from test_maixcam_protocol_and_vision import _FakeMaixImage, _FakeMaixBinaryImage
+from test_maixcam_protocol_and_vision import _FakeRgbImage
 
 
 class _FakeRawYoloObj:
@@ -114,7 +113,7 @@ class _FakeMaixYoloDetector:
 
 class TestMaixcamYoloHybrid(unittest.TestCase):
     def test_config_validation_and_roundtrip_320x224(self) -> None:
-        cfg = RescueVisionConfig(frame_width=320, frame_height=224, vision_backend="hybrid", yolo_arch="yolo11")
+        cfg = RescueVisionConfig(frame_width=320, frame_height=224, yolo_arch="yolo11", zone_inside_sat_th=0.25)
         cfg.validate()
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "config.json"
@@ -122,19 +121,19 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             loaded = RescueVisionConfig.load(p)
             loaded.validate()
             self.assertEqual(loaded.frame_height, 224)
-            self.assertEqual(loaded.vision_backend, "hybrid")
             self.assertEqual(loaded.yolo_arch, "yolo11")
             self.assertAlmostEqual(loaded.yolo_hazard_conf_th, 0.25)
+            self.assertAlmostEqual(loaded.zone_inside_sat_th, 0.25)
 
-        bad = RescueVisionConfig(vision_backend="invalid")
-        with self.assertRaises(ValueError):
-            bad.validate()
         bad_arch = RescueVisionConfig(yolo_arch="yolov3")
         with self.assertRaises(ValueError):
             bad_arch.validate()
         bad_conf = RescueVisionConfig(yolo_hazard_conf_th=0.0)
         with self.assertRaises(ValueError):
             bad_conf.validate()
+        bad_sat = RescueVisionConfig(zone_inside_sat_th=-0.1)
+        with self.assertRaises(ValueError):
+            bad_sat.validate()
 
     def test_label_normalization_and_unmapped_fail_closed(self) -> None:
         cfg = RescueVisionConfig()
@@ -260,8 +259,6 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             frame_height=224,
             near_corral_roi=[30, 108, 236, 116],
             near_drop_roi=[24, 0, 256, 66],
-            vision_backend="hybrid",
-            hybrid_lab_unknown_backup=False,
         )
         proc = RescueVisionProcessor(cfg)
 
@@ -376,133 +373,16 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(st_tall_front.corral_orange_cnt, 0)
         self.assertFalse(bool(st_tall_front.flags & VIS_FLAG_DROP_PATH_CLEAR))
 
-    def test_hybrid_near_view_lab_cyan_and_unknown_safety_net_and_drop_confirm(self) -> None:
-        cfg = RescueVisionConfig(frame_width=320, frame_height=224)
-        floor = (85, 0, 0)
-        red_zone = (45, 55, 20)
-        purple_ramp = (45, 40, -35)
-        green_lab = (55, -35, 30)
-        cyan_lab = (65, -32, -24)
-        unknown_lab = (55, 5, 85)
-        labels = ["green", "black", "orange", "cyan", "opponent"]
-
-        # Pre-push frame: red safe zone positioned so frame center (x=160) aligns inside its LEFT
-        # (material) half [100, 192], plus associated purple ramp and 1 green block in corral.
-        pre_img = _FakeMaixImage(320, 224, floor)
-        pre_img.fill_rect(100, 20, 220, 75, red_zone)
-        pre_img.fill_rect(100, 95, 220, 15, purple_ramp)
-        pre_img.fill_rect(140, 150, 24, 24, green_lab)
-
-        # Post-push frame: green block moved into left half (material half) of red zone; corral empty.
-        post_img = _FakeMaixImage(320, 224, floor)
-        post_img.fill_rect(100, 20, 220, 75, red_zone)
-        post_img.fill_rect(100, 95, 220, 15, purple_ramp)
-        post_img.fill_rect(140, 40, 24, 24, green_lab)
-
-        # Hazard-miss frame: YOLO misses a cyan corner peeking into near_sweep_roi [232, 118, 64, 106].
-        cyan_miss_img = _FakeMaixImage(320, 224, floor)
-        cyan_miss_img.fill_rect(140, 150, 24, 24, green_lab)
-        cyan_miss_img.fill_rect(240, 150, 12, 10, cyan_lab)  # 120 px cyan in sweep ROI
-
-        # Unknown-obstacle frame: YOLO detects green block, misses an unknown object in corral.
-        unk_img = _FakeMaixImage(320, 224, floor)
-        unk_img.fill_rect(140, 150, 24, 24, green_lab)
-        unk_img.fill_rect(100, 150, 12, 10, unknown_lab)  # 120 px unknown in corral
-
-        # Both YOLO and LAB see the same cyan block in corral -> MUST NOT double-count (count == 1).
-        cyan_both_img = _FakeMaixImage(320, 224, floor)
-        cyan_both_img.fill_rect(140, 150, 20, 20, cyan_lab)
-
-        fake_det = _FakeMaixYoloDetector(
-            labels=labels,
-            per_image_outputs={
-                id(pre_img): [_FakeRawYoloObj(140, 150, 24, 24, 0, 0.90)],
-                id(post_img): [_FakeRawYoloObj(140, 40, 24, 24, 0, 0.88)],
-                id(cyan_miss_img): [_FakeRawYoloObj(140, 150, 24, 24, 0, 0.90)],
-                id(unk_img): [_FakeRawYoloObj(140, 150, 24, 24, 0, 0.90)],
-                id(cyan_both_img): [_FakeRawYoloObj(140, 150, 20, 20, 3, 0.65)],
-            },
-            dual_buff=False,
-        )
-        adapter = MaixYoloAdapter("stub.mud", dual_buff=False, detector=fake_det)
-        extractor = HybridVisionExtractor(cfg, detector=adapter)
-        processor = RescueVisionProcessor(cfg)
-
-        # 1. Pre-push NEAR check: clean corral + drop path clear + zero false unknown from YOLO green block.
-        pre_blobs, aligned_pre, ready = extractor.extract(pre_img, scan_unknown_near=True)
-        self.assertTrue(ready)
-        self.assertIs(aligned_pre, pre_img)
-        st_pre = processor.process(
-            pre_blobs,
-            camera_near_cmd=True,
-            camera_settled=True,
-            team=TEAM_RED,
-            first_green_unlocked=False,
-            mission_state=MISSION_DROP_OPEN_AND_PUSH,
-            gate_closed=True,
-            gate_settled=True,
-        )
-        self.assertEqual(st_pre.corral_green_cnt, 1)
-        self.assertEqual(st_pre.corral_unknown_cnt, 0)
-        self.assertTrue(bool(st_pre.flags & VIS_FLAG_HOME_VALID))
-        self.assertTrue(bool(st_pre.flags & VIS_FLAG_HOME_HALF_MATCH))
-        self.assertTrue(bool(st_pre.flags & VIS_FLAG_DROP_PATH_CLEAR))
-        self.assertFalse(bool(st_pre.flags & VIS_FLAG_DROP_BASELINE_READY))
-
-        # 2. Post-backout FAR verification confirms drop once green block rests inside red zone.
-        post_blobs, aligned_post, _ = extractor.extract(post_img, scan_unknown_near=False)
-        st_post = processor.process(
-            post_blobs,
-            camera_near_cmd=False,
-            camera_settled=True,
-            team=TEAM_RED,
-            first_green_unlocked=False,
-            mission_state=MISSION_DROP_BACKOUT_VERIFY,
-            gate_closed=False,
-            gate_settled=True,
-            aligned_img=aligned_post,
-        )
-        self.assertTrue(bool(st_post.flags & VIS_FLAG_DROP_CONFIRMED))
-
-        # 3. LAB cyan safety net catches YOLO miss in sweep ROI.
-        cm_blobs, _, _ = extractor.extract(cyan_miss_img, scan_unknown_near=True)
-        st_cm = RescueVisionProcessor(cfg).process(
-            cm_blobs, camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False
-        )
-        self.assertFalse(bool(st_cm.flags & VIS_FLAG_SWEEP_CLEAR))
-
-        # 4. LAB unknown safety net catches unmodeled obstacle in corral.
-        uk_blobs, _, _ = extractor.extract(unk_img, scan_unknown_near=True)
-        st_uk = RescueVisionProcessor(cfg).process(
-            uk_blobs, camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False
-        )
-        self.assertEqual(st_uk.corral_green_cnt, 1)
-        self.assertEqual(st_uk.corral_unknown_cnt, 1)
-        self.assertFalse(bool(st_uk.flags & VIS_FLAG_CORRAL_SAFE))
-
-        # 5. YOLO + LAB agreeing on cyan does not double-count.
-        cb_blobs, _, _ = extractor.extract(cyan_both_img, scan_unknown_near=True)
-        st_cb = RescueVisionProcessor(cfg).process(
-            cb_blobs, camera_near_cmd=True, camera_settled=True, team=TEAM_RED, first_green_unlocked=False
-        )
-        self.assertEqual(st_cb.corral_cyan_cnt, 1)
-        self.assertFalse(bool(st_cb.flags & VIS_FLAG_CORRAL_SAFE))
-
     def test_dual_buff_prev_frame_alignment_and_drain_depth(self) -> None:
         cfg = RescueVisionConfig(frame_width=320, frame_height=224, yolo_dual_buff=True)
-        floor = (85, 0, 0)
-        cyan_lab = (65, -32, -24)
-        green_lab = (55, -35, 30)
         labels = ["green", "black", "orange", "cyan", "opponent"]
 
         # Frame 1 (pre-settle): contains cyan hazard.
-        f1 = _FakeMaixImage(320, 224, floor)
-        f1.fill_rect(140, 150, 20, 20, cyan_lab)
+        f1 = _FakeRgbImage(320, 224, (200, 200, 200), tag="f1")
         # Frame 2 (post-settle): contains only 1 clean green block.
-        f2 = _FakeMaixImage(320, 224, floor)
-        f2.fill_rect(140, 150, 20, 20, green_lab)
+        f2 = _FakeRgbImage(320, 224, (200, 200, 200), tag="f2")
         # Frame 3: empty floor.
-        f3 = _FakeMaixImage(320, 224, floor)
+        f3 = _FakeRgbImage(320, 224, (200, 200, 200), tag="f3")
 
         fake_det = _FakeMaixYoloDetector(
             labels=labels,
@@ -520,14 +400,15 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(_camera_drain_frames(fake_cam), 4)
         self.assertEqual(extractor.pipeline_delay_frames, 1)
         self.assertEqual(_effective_drain_frames(fake_cam, extractor), 5)
+        self.assertEqual(extractor.status_tag, "YOLO")
 
         # Call 1 (cold start): primes NPU with f1, not ready yet.
-        b1, _, ready1 = extractor.extract(f1, scan_unknown_near=True)
+        b1, _, ready1 = extractor.extract(f1)
         self.assertFalse(ready1)
         self.assertEqual(b1, [])
 
-        # Call 2 (pass f2): returns detections for f1 AND aligns LAB against f1 (cyan only, no green!).
-        b2, aligned2, ready2 = extractor.extract(f2, scan_unknown_near=True)
+        # Call 2 (pass f2): returns detections for f1 AND aligns image to f1.
+        b2, aligned2, ready2 = extractor.extract(f2)
         self.assertTrue(ready2)
         self.assertIs(aligned2, f1)
         st2 = RescueVisionProcessor(cfg).process(
@@ -536,8 +417,8 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(st2.corral_cyan_cnt, 1)
         self.assertEqual(st2.corral_green_cnt, 0)
 
-        # Call 3 (pass f3): returns detections for f2 AND aligns LAB against f2 (green=1, cyan=0, safe!).
-        b3, aligned3, ready3 = extractor.extract(f3, scan_unknown_near=True)
+        # Call 3 (pass f3): returns detections for f2 AND aligns image to f2.
+        b3, aligned3, ready3 = extractor.extract(f3)
         self.assertTrue(ready3)
         self.assertIs(aligned3, f2)
         st3 = RescueVisionProcessor(cfg).process(
@@ -548,59 +429,28 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(st3.corral_unknown_cnt, 0)
         self.assertTrue(bool(st3.flags & VIS_FLAG_CORRAL_SAFE))
 
-    def test_missing_model_graceful_fallback_and_strict_error(self) -> None:
-        cfg_fb = RescueVisionConfig(
-            vision_backend="hybrid",
-            yolo_model_path="/nonexistent/path/rescue_yolo11n.mud",
-            yolo_fallback_to_lab=True,
-        )
-        ext = build_hybrid_extractor(cfg_fb)
-        self.assertEqual(ext.active_backend, "lab")
-        self.assertTrue(ext.fallback_active)
-        self.assertEqual(ext.status_tag, "LAB(FB)")
-        self.assertEqual(ext.pipeline_delay_frames, 0)
-
-        cfg_strict = RescueVisionConfig(
-            vision_backend="hybrid",
-            yolo_model_path="/nonexistent/path/rescue_yolo11n.mud",
-            yolo_fallback_to_lab=False,
-        )
+    def test_missing_model_fails_fast_without_lab_fallback(self) -> None:
+        cfg_missing = RescueVisionConfig(yolo_model_path="/nonexistent/path/model_13000.mud")
         with self.assertRaises(Exception):
-            build_hybrid_extractor(cfg_strict)
+            build_hybrid_extractor(cfg_missing)
+        with self.assertRaises(RuntimeError):
+            HybridVisionExtractor(cfg_missing, detector=None)
 
-    def test_touch_ui_vision_mode_toggle_and_lock(self) -> None:
-        ui = TouchUIController(width=552, height=368, vision_mode="hybrid")
-        btn = next(b for b in ui.buttons if b.button_id == "vision_mode")
-        self.assertLessEqual(btn.y + btn.h, ui.height)
-        cx, cy = btn.x + btn.w // 2, btn.y + btn.h // 2
-
-        tel_open = Telemetry(status_flags=0)
-        self.assertEqual(ui.handle_touch(cx, cy, True, tel_open), "vision_mode")
+    def test_touch_ui_five_row_layout_and_lock(self) -> None:
+        ui = TouchUIController(width=552, height=368)
         self.assertEqual(ui.vision_mode, "yolo")
-        self.assertTrue(ui.vision_mode_dirty)
-        ui.handle_touch(cx, cy, False, tel_open)
-
-        self.assertEqual(ui.handle_touch(cx, cy, True, tel_open), "vision_mode")
-        self.assertEqual(ui.vision_mode, "lab")
-        ui.handle_touch(cx, cy, False, tel_open)
-
-        self.assertEqual(ui.handle_touch(cx, cy, True, tel_open), "vision_mode")
-        self.assertEqual(ui.vision_mode, "hybrid")
-        ui.handle_touch(cx, cy, False, tel_open)
-
-        # Locked after launch -> touch ignored.
+        self.assertFalse(any(b.button_id == "vision_mode" for b in ui.buttons))
+        for btn in ui.buttons:
+            self.assertLessEqual(btn.y + btn.h, ui.height)
+        btn_red = next(b for b in ui.buttons if b.button_id == "team_red")
         tel_locked = Telemetry(status_flags=TEL_FLAG_CONFIG_LOCKED)
-        self.assertEqual(ui.handle_touch(cx, cy, True, tel_locked), "locked")
-        self.assertEqual(ui.vision_mode, "hybrid")
+        self.assertEqual(ui.handle_touch(btn_red.x + 5, btn_red.y + 5, True, tel_locked), "locked")
 
     def test_run_maixcam_end_to_end_with_yolo11_dual_buff_drain(self) -> None:
         """End-to-end run_maixcam() with YOLO11 dual_buff=True MUST drain buff_num+2 frames before acking gen=1."""
-        floor = (85, 0, 0)
         # 4 pre-settle frames contain a green block; 2 post-settle fresh frames are empty.
-        pre_frames = [_FakeMaixImage(320, 224, floor) for _ in range(4)]
-        fresh_frames = [_FakeMaixImage(320, 224, floor) for _ in range(2)]
-        for fr in pre_frames + fresh_frames:
-            fr.resize = lambda *_: fr  # type: ignore[attr-defined]
+        pre_frames = [_FakeRgbImage(320, 224) for _ in range(4)]
+        fresh_frames = [_FakeRgbImage(320, 224) for _ in range(2)]
         all_frames = pre_frames + fresh_frames
 
         outputs = {id(fr): [_FakeRawYoloObj(145, 130, 24, 24, 0, 0.90)] for fr in pre_frames}
@@ -639,13 +489,12 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmp:
-            mud_path = Path(tmp) / "rescue_yolo11n.mud"
+            mud_path = Path(tmp) / "model_13000.mud"
             mud_path.write_text("[basic]\ntype=cvimodel\n", encoding="utf-8")
             cfg_path = Path(tmp) / "config.json"
             cfg = RescueVisionConfig(
                 frame_width=320,
                 frame_height=224,
-                vision_backend="hybrid",
                 yolo_arch="yolo11",
                 yolo_model_path=str(mud_path),
                 yolo_dual_buff=True,
@@ -656,7 +505,6 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             with (
                 patch.dict(sys.modules, {"maix": fake_maix}),
                 patch.object(maix_main, "time", SimpleNamespace(monotonic=mono_seq)),
-                patch.object(maix_main, "_extract_motion_grid", return_value=[0] * (16 * 12)),
                 patch.object(maix_main, "render_touch_overlay"),
             ):
                 maix_main.run_maixcam(config_path=cfg_path)
@@ -685,7 +533,6 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         src_dir = REPO_ROOT / "maixcam"
         app_files = (
             "main.py",
-            "capture_dataset.py",
             "capture_standalone.py",
             "config.py",
             "debug_server.py",
@@ -702,17 +549,23 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             for fname in app_files:
                 shutil.copy2(src_dir / fname, app_dir / fname)
 
+            mud_path = app_dir / "model.mud"
+            mud_path.write_text("[basic]\ntype=cvimodel\n", encoding="utf-8")
+            RescueVisionConfig(
+                frame_width=320,
+                frame_height=224,
+                yolo_model_path=str(mud_path),
+                debug_server_enabled=False,
+            ).save(app_dir / "config.json")
+
             probe = (
-                "import runpy, sys\n"
+                "import runpy\n"
                 f"ns = runpy.run_path({str(app_dir / 'main.py')!r}, run_name='not_main')\n"
                 "assert callable(ns['run_maixcam'])\n"
                 "assert ns['RescueVisionConfig'].__module__ == '_maixcam_app.config'\n"
                 "assert ns['TouchUIController'].__module__ == '_maixcam_app.ui'\n"
                 "assert ns['RescueVisionProcessor'].__module__ == '_maixcam_app.vision'\n"
                 "assert ns['HybridVisionExtractor'].__module__ == '_maixcam_app.yolo'\n"
-                f"cap = runpy.run_path({str(app_dir / 'capture_dataset.py')!r}, run_name='not_main')\n"
-                "assert callable(cap['run_capture'])\n"
-                "assert cap['RescueVisionConfig'] is ns['RescueVisionConfig']\n"
             )
             res = subprocess.run(
                 [sys.executable, "-c", probe],
@@ -728,12 +581,18 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             site_stub.mkdir()
             (site_stub / "maix.py").write_text(
                 "from types import SimpleNamespace\n"
+                "class _FakeDet:\n"
+                "    labels = ['green']\n"
+                "    def __init__(self, model='', dual_buff=False): self.dual_buff = dual_buff\n"
+                "    def input_format(self): return 'FMT_RGB888'\n"
+                "    def detect(self, *_a, **_k): return []\n"
                 "app = SimpleNamespace(need_exit=lambda: True)\n"
                 "camera = SimpleNamespace(Camera=lambda *a, **k: SimpleNamespace(read=lambda: None, buff_num=3))\n"
                 "display = SimpleNamespace(Display=lambda: SimpleNamespace(width=lambda: 552, height=lambda: 368, show=lambda _: None))\n"
                 "pinmap = SimpleNamespace(set_pin_function=lambda *a: None)\n"
                 "touchscreen = SimpleNamespace(TouchScreen=lambda: SimpleNamespace(read=lambda: (0, 0, False)))\n"
-                "uart = SimpleNamespace(UART=lambda *a: SimpleNamespace(read=lambda: b'', write=lambda _: None))\n",
+                "uart = SimpleNamespace(UART=lambda *a: SimpleNamespace(read=lambda: b'', write=lambda _: None))\n"
+                "nn = SimpleNamespace(YOLO11=_FakeDet)\n",
                 encoding="utf-8",
             )
             env_cmd = (
@@ -752,212 +611,6 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             self.assertEqual(res_main.returncode, 0, msg=f"stdout={res_main.stdout}\nstderr={res_main.stderr}")
             self.assertIn("[maixcam]", res_main.stdout)
 
-    def test_six_class_yolo_whole_zone_black_divider_and_3d_purple_frame_ramp(self) -> None:
-        """6-class YOLO whole-zone box + 4-sided 3D purple frame + shifted 20 mm black divider."""
-        cfg = RescueVisionConfig(
-            frame_width=320,
-            frame_height=224,
-            vision_backend="hybrid",
-            yolo_use_lab_surfaces=False,
-        )
-        floor = (85, 0, 0)
-        red_lab = (45, 55, 20)
-        purple_lab = (45, 40, -35)
-        black_lab = (10, 0, 0)
-        green_lab = (55, -35, 30)
-        unknown_lab = (55, 5, 85)
-        labels = ["green", "black", "orange", "cyan", "red_zone", "blue_zone"]
-
-        def _make_3d_red_zone_frame(div_x: int = 204, fill_red: bool = True) -> _FakeMaixBinaryImage:
-            # Whole 3D safe zone box x=80..310 (w=230, cx=195), y=20..120 (h=100).
-            # 4-sided 10-px purple frame surrounds interior; 12-px black divider sits shifted at div_x.
-            im = _FakeMaixBinaryImage(320, 224, floor)
-            im.fill_rect(80, 20, 230, 10, purple_lab)    # top purple bar
-            im.fill_rect(80, 110, 230, 10, purple_lab)   # bottom (front approach) purple ramp
-            im.fill_rect(80, 20, 10, 100, purple_lab)    # left purple wall
-            im.fill_rect(300, 20, 10, 100, purple_lab)   # right purple wall
-            if fill_red:
-                im.fill_rect(90, 30, div_x - 6 - 90, 80, red_lab)        # left half
-                im.fill_rect(div_x + 6, 30, 300 - (div_x + 6), 80, red_lab)  # right half
-            im.fill_rect(div_x - 6, 30, 12, 80, black_lab)  # 20 mm black center divider
-            return im
-
-        # 1. Pre-push frame: 1 green in corral; shifted divider at x=204 -> material left half [80, 186]
-        #    contains full corral alignment footprint [136, 184] (whereas unshifted cx=195 -> [80, 177] would miss!).
-        pre_img = _make_3d_red_zone_frame(div_x=204, fill_red=True)
-        pre_img.fill_rect(140, 150, 24, 24, green_lab)
-
-        # 2. Post-backout FAR frame: green block cleanly inside red mat confirms drop.
-        clean_drop_img = _make_3d_red_zone_frame(div_x=204, fill_red=True)
-        clean_drop_img.fill_rect(120, 50, 24, 24, green_lab)
-
-        # 3. Black-bar fallback when red mat LAB is off-calibration (only black divider + purple frame match).
-        black_bar_only_img = _make_3d_red_zone_frame(div_x=204, fill_red=False)
-
-        # 4. Red wall in background with ZERO YOLO zone detections -> MUST NOT leak red_zone from LAB!
-        red_wall_img = _FakeMaixImage(320, 224, floor)
-        red_wall_img.fill_rect(20, 10, 200, 60, red_lab)
-
-        # 5. Near-view 4-sided 3D purple frame overlapping near_corral_roi: clean ramp gives 0 unknown,
-        #    foreign unknown object sitting ON TOP of the ramp/zone IS still caught!
-        near_ramp_clean = _FakeMaixBinaryImage(320, 224, floor)
-        near_ramp_clean.fill_rect(80, 36, 230, 10, purple_lab)
-        near_ramp_clean.fill_rect(80, 126, 230, 14, purple_lab)  # overlaps near_corral_roi y=128..140
-        near_ramp_clean.fill_rect(80, 36, 10, 104, purple_lab)
-        near_ramp_clean.fill_rect(300, 36, 10, 104, purple_lab)
-        near_ramp_clean.fill_rect(90, 46, 210, 80, red_lab)
-
-        near_ramp_unk = _FakeMaixBinaryImage(320, 224, floor)
-        near_ramp_unk.fill_rect(80, 36, 230, 10, purple_lab)
-        near_ramp_unk.fill_rect(80, 126, 230, 14, purple_lab)
-        near_ramp_unk.fill_rect(80, 36, 10, 104, purple_lab)
-        near_ramp_unk.fill_rect(300, 36, 10, 104, purple_lab)
-        near_ramp_unk.fill_rect(90, 46, 210, 80, red_lab)
-        near_ramp_unk.fill_rect(140, 128, 16, 12, unknown_lab)  # foreign object on top of ramp inside corral!
-
-        zone_det = _FakeRawYoloObj(80, 20, 230, 100, 4, 0.94)  # class 4 = red_zone
-        near_zone_det = _FakeRawYoloObj(80, 36, 230, 104, 4, 0.93)
-        fake_det = _FakeMaixYoloDetector(
-            labels=labels,
-            per_image_outputs={
-                id(pre_img): [zone_det, _FakeRawYoloObj(140, 150, 24, 24, 0, 0.92)],
-                id(clean_drop_img): [zone_det, _FakeRawYoloObj(120, 50, 24, 24, 0, 0.91)],
-                id(black_bar_only_img): [zone_det],
-                id(red_wall_img): [],
-                id(near_ramp_clean): [near_zone_det],
-                id(near_ramp_unk): [near_zone_det],
-            },
-            dual_buff=False,
-        )
-        extractor = HybridVisionExtractor(cfg, detector=MaixYoloAdapter("stub.mud", detector=fake_det))
-        proc = RescueVisionProcessor(cfg)
-
-        pre_blobs, _, _ = extractor.extract(pre_img, scan_unknown_near=True)
-        rz_pre = next(b for b in pre_blobs if b.label == "red_zone")
-        rp_pre = next(b for b in pre_blobs if b.label == "purple_ramp")
-        self.assertIsNotNone(rz_pre.divider_x)
-        self.assertAlmostEqual(rz_pre.divider_x, 204.0, delta=1.5)
-        self.assertGreaterEqual(rp_pre.y, 108)
-        self.assertLessEqual(rp_pre.y, 112)
-
-        st_pre = proc.process(
-            pre_blobs,
-            camera_near_cmd=True,
-            camera_settled=True,
-            team=TEAM_RED,
-            first_green_unlocked=False,
-            mission_state=MISSION_DROP_OPEN_AND_PUSH,
-            gate_closed=True,
-            gate_settled=True,
-        )
-        self.assertTrue(bool(st_pre.flags & VIS_FLAG_HOME_VALID))
-        self.assertTrue(bool(st_pre.flags & VIS_FLAG_HOME_HALF_MATCH))
-        self.assertTrue(bool(st_pre.flags & VIS_FLAG_DROP_PATH_CLEAR))
-        self.assertFalse(bool(st_pre.flags & VIS_FLAG_DROP_BASELINE_READY))
-
-        ok_blobs, aligned_ok, _ = extractor.extract(clean_drop_img, scan_unknown_near=False)
-        st_ok = proc.process(
-            ok_blobs,
-            False,
-            True,
-            TEAM_RED,
-            False,
-            mission_state=MISSION_DROP_BACKOUT_VERIFY,
-            gate_closed=False,
-            aligned_img=aligned_ok,
-        )
-        self.assertTrue(bool(st_ok.flags & VIS_FLAG_DROP_CONFIRMED))
-
-        bb_blobs, _, _ = extractor.extract(black_bar_only_img, scan_unknown_near=False)
-        rz_bb = next(b for b in bb_blobs if b.label == "red_zone")
-        self.assertIsNotNone(rz_bb.divider_x)
-        self.assertAlmostEqual(rz_bb.divider_x, 204.0, delta=1.5)
-
-        rw_blobs, _, _ = extractor.extract(red_wall_img, scan_unknown_near=False)
-        self.assertEqual([b for b in rw_blobs if b.label == "red_zone"], [])
-        st_rw = RescueVisionProcessor(cfg).process(rw_blobs, False, True, TEAM_RED, False)
-        self.assertFalse(bool(st_rw.flags & VIS_FLAG_HOME_VALID))
-
-        nrc_blobs, _, _ = extractor.extract(near_ramp_clean, scan_unknown_near=True)
-        st_nrc = RescueVisionProcessor(cfg).process(nrc_blobs, True, True, TEAM_RED, False)
-        self.assertEqual(st_nrc.corral_unknown_cnt, 0)
-        self.assertTrue(bool(st_nrc.flags & VIS_FLAG_CORRAL_SAFE))
-
-        nru_blobs, _, _ = extractor.extract(near_ramp_unk, scan_unknown_near=True)
-        st_nru = RescueVisionProcessor(cfg).process(nru_blobs, True, True, TEAM_RED, False)
-        self.assertGreaterEqual(st_nru.corral_unknown_cnt, 1)
-        self.assertFalse(bool(st_nru.flags & VIS_FLAG_CORRAL_SAFE))
-
-        # Foreign obstacle on the approach ramp inside near_drop_roi blocks drop authorization.
-        pre_img.fill_rect(145, 110, 12, 10, unknown_lab)
-        blocked, _, _ = extractor.extract(pre_img, scan_unknown_near=True)
-        status = RescueVisionProcessor(cfg).process(
-            blocked, True, True, TEAM_RED, False,
-            mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True,
-        )
-        self.assertFalse(status.flags & VIS_FLAG_DROP_PATH_CLEAR)
-        pre_img.fill_rect(145, 110, 12, 10, purple_lab)
-
-    def test_lab_and_missing_model_use_front_edge_of_connected_purple_frame(self) -> None:
-        img = _FakeMaixBinaryImage(320, 224, (85, 0, 0))
-        img.fill_rect(80, 20, 230, 100, (45, 40, -35))
-        img.fill_rect(90, 30, 210, 80, (45, 55, 20))
-        img.fill_rect(198, 30, 12, 80, (10, 0, 0))
-        img.fill_rect(140, 150, 24, 24, (55, -35, 30))
-        for requested in ("lab", "hybrid"):
-            cfg = RescueVisionConfig(vision_backend=requested)
-            ext = HybridVisionExtractor(cfg, detector=None)
-            def status():
-                blobs, aligned, _ = ext.extract(img, scan_unknown_near=True)
-                return RescueVisionProcessor(cfg).process(
-                    blobs, True, True, TEAM_RED, False, mission_state=MISSION_DROP_OPEN_AND_PUSH,
-                    gate_closed=True, gate_settled=True, aligned_img=aligned)
-            with self.subTest(backend=requested):
-                img.fill_rect(80, 110, 230, 10, (45, 40, -35))
-                st_ok = status()
-                self.assertTrue(bool(st_ok.flags & VIS_FLAG_DROP_PATH_CLEAR))
-                self.assertEqual(st_ok.home_bottom_y, 120)
-                img.fill_rect(210, 58, 12, 10, (10, 0, 0))  # foreign piece touching divider
-                self.assertFalse(bool(status().flags & VIS_FLAG_DROP_PATH_CLEAR))
-                img.fill_rect(210, 58, 12, 10, (45, 55, 20))
-                img.fill_rect(145, 110, 12, 10, (55, 5, 85))
-                self.assertFalse(bool(status().flags & VIS_FLAG_DROP_PATH_CLEAR))
-                # Without a front edge, the other three connected sides aren't a ramp.
-                img.fill_rect(90, 110, 210, 10, (85, 0, 0))
-                st_no_front = status()
-                self.assertFalse(bool(st_no_front.flags & VIS_FLAG_DROP_PATH_CLEAR))
-                self.assertEqual(st_no_front.home_bottom_y, 110)
-
-    def test_pure_lab_fallback_merges_black_divider_split_zone_halves(self) -> None:
-        """In pure LAB mode, two red_zone halves split by the 20 mm black divider merge into one home."""
-        cfg = RescueVisionConfig(frame_width=320, frame_height=224, vision_backend="lab")
-        floor = (85, 0, 0)
-        red_lab = (45, 55, 20)
-        black_lab = (10, 0, 0)
-        img = _FakeMaixImage(320, 224, floor)
-        # Left half x=100..198 (98x80), black divider x=198..210, right half x=210..308 (98x80).
-        img.fill_rect(100, 20, 98, 80, red_lab)
-        img.fill_rect(198, 20, 12, 80, black_lab)
-        img.fill_rect(210, 20, 98, 80, red_lab)
-
-        ext = HybridVisionExtractor(cfg, detector=None)
-        blobs, _, _ = ext.extract(img, scan_unknown_near=False)
-        self.assertEqual(sum(b.label == "red_zone" for b in blobs), 2)
-
-        # Frame center x=160 fits inside merged left material half [100, 204-18=186] (footprint [136, 184]).
-        st_mat = RescueVisionProcessor(cfg).process(
-            blobs, False, True, TEAM_RED, True, carrying_casualty=False
-        )
-        self.assertTrue(bool(st_mat.flags & VIS_FLAG_HOME_VALID))
-        self.assertTrue(bool(st_mat.flags & VIS_FLAG_HOME_HALF_MATCH))
-
-        # Same pose when carrying casualty (needs RIGHT half [222, 308]) MUST report half_match=False.
-        st_cas = RescueVisionProcessor(cfg).process(
-            blobs, False, True, TEAM_RED, True, carrying_casualty=True
-        )
-        self.assertTrue(bool(st_cas.flags & VIS_FLAG_HOME_VALID))
-        self.assertFalse(bool(st_cas.flags & VIS_FLAG_HOME_HALF_MATCH))
-
     def test_repo_maixcam_config_json_valid_for_7cls_model(self) -> None:
         cfg_path = REPO_ROOT / "maixcam" / "config.json"
         self.assertTrue(cfg_path.exists())
@@ -966,41 +619,24 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual((cfg.frame_width, cfg.frame_height), (320, 224))
         self.assertAlmostEqual(cfg.camera_hfov_deg, 57.0)
         self.assertEqual(cfg.serial_mode, "auto")
-        self.assertEqual(cfg.vision_backend, "hybrid")
         self.assertEqual(cfg.yolo_arch, "yolo11")
         self.assertEqual(cfg.yolo_model_path, "/root/models/model_13000.mud")
         self.assertAlmostEqual(cfg.yolo_blackbar_conf_th, 0.35)
+        self.assertAlmostEqual(cfg.zone_inside_sat_th, 0.25)
         self.assertEqual(cfg.yolo_label_map.get("blackbar"), "blackbar")
         self.assertEqual(cfg.near_drop_roi, [24, 0, 256, 66])
         self.assertEqual(cfg.near_corral_roi, [30, 108, 236, 116])
         self.assertTrue(cfg.yolo_dual_buff)
-        self.assertFalse(cfg.yolo_use_lab_surfaces)
-
-        # Off-center close-up blue_zone with black divider near left ~12% edge must still localize divider_x.
-        from maixcam.yolo import refine_yolo_zone_with_lab
-        from maixcam.vision import Blob as _Blob
-
-        im_oblique = _FakeMaixBinaryImage(320, 224, (85, 0, 0))
-        im_oblique.fill_rect(0, 94, 286, 128, (40, 2, -45))      # blue_zone mat
-        im_oblique.fill_rect(28, 102, 16, 110, (10, 0, 0))       # 20 mm black divider shifted to x=36 (~12.6% of w)
-        z_in = _Blob("blue_zone", 0, 94, 286, 128, 36608, 1.0, from_yolo=True, score=0.84)
-        z_ref, _ = refine_yolo_zone_with_lab(im_oblique, z_in, cfg, extract_front_ramp=False)
-        self.assertIsNotNone(z_ref.divider_x)
-        self.assertAlmostEqual(z_ref.divider_x, 36.0, delta=4.0)
+        for removed in ("lab_thresholds", "arena_floor_lab", "vision_backend", "near_ramp_band_y", "enable_motion_stall_estimator"):
+            self.assertFalse(hasattr(cfg, removed))
 
         bad_cfg = RescueVisionConfig(frame_width=320, frame_height=224, serial_mode="invalid")
         with self.assertRaises(ValueError):
             bad_cfg.validate()
 
     def test_seven_class_blackbar_divider_conflicts_and_ui(self) -> None:
-        """7-class v4 blackbar maps cleanly, skips block conflicts, drives divider_x with LAB fallback, and hides in NEAR."""
-        cfg = RescueVisionConfig(
-            frame_width=320,
-            frame_height=224,
-            vision_backend="hybrid",
-            yolo_use_lab_surfaces=False,
-            hybrid_lab_unknown_backup=False,
-        )
+        """7-class v4 blackbar maps cleanly, skips block conflicts, drives divider_x purely from YOLO, and hides in NEAR."""
+        cfg = RescueVisionConfig(frame_width=320, frame_height=224)
         for alias in ("blackbar", "Black_Bar", "black-bar", "divider"):
             self.assertEqual(normalize_yolo_label(alias, cfg), "blackbar")
         self.assertEqual(normalize_yolo_label("mystery_obj", cfg), "unknown")
@@ -1029,29 +665,11 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         )
         self.assertEqual(sorted(d.label for d in resolved), ["black", "blackbar"])
 
-        floor = (85, 0, 0)
-        red_lab = (45, 55, 20)
-        purple_lab = (45, 40, -35)
-        black_lab = (10, 0, 0)
-        img = _FakeMaixBinaryImage(320, 224, floor)
-        # Zone x=80..280 (w=200), y=20..120 (h=100); LAB divider sits at x=204, front purple ramp at y=110..120.
-        img.fill_rect(80, 20, 200, 10, purple_lab)
-        img.fill_rect(80, 110, 200, 10, purple_lab)
-        img.fill_rect(80, 20, 10, 100, purple_lab)
-        img.fill_rect(270, 20, 10, 100, purple_lab)
-        img.fill_rect(90, 30, 108, 80, red_lab)
-        img.fill_rect(198, 30, 12, 80, black_lab)
-        img.fill_rect(210, 30, 60, 80, red_lab)
-
         labels_7 = ["green", "black", "orange", "cyan", "red_zone", "blue_zone", "blackbar"]
         zone_det = _FakeRawYoloObj(80, 20, 200, 100, 4, 0.95)
-        # Candidates: outside (0.99), low containment 6/10 (0.98), valid exact 7/10 at x=120 (0.60), winner at cx=162 (0.85).
-        img_match = img
-        img_clamp = _FakeMaixBinaryImage(320, 224, floor)
-        img_fallback = _FakeMaixBinaryImage(320, 224, floor)
-        img_fallback.fill_rect(90, 30, 108, 80, red_lab)
-        img_fallback.fill_rect(198, 30, 12, 80, black_lab)
-        img_fallback.fill_rect(210, 30, 60, 80, red_lab)
+        img_match = _FakeRgbImage(320, 224)
+        img_clamp = _FakeRgbImage(320, 224)
+        img_no_bb = _FakeRgbImage(320, 224)
         fake_det = _FakeMaixYoloDetector(
             labels=labels_7,
             per_image_outputs={
@@ -1068,56 +686,39 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
                     zone_det,
                     _FakeRawYoloObj(80, 30, 4, 60, 6, 0.80),    # cx=82 -> clamped to 80 + 0.08*200 = 96
                 ],
-                id(img_fallback): [
+                id(img_no_bb): [
                     zone_det,
-                    _FakeRawYoloObj(156, 32, 12, 68, 6, 0.20),  # below threshold -> LAB fallback
+                    _FakeRawYoloObj(156, 32, 12, 68, 6, 0.20),  # below threshold -> divider_x=None (uses zone.cx)
                 ],
             },
         )
         ext = HybridVisionExtractor(cfg, detector=MaixYoloAdapter("stub.mud", detector=fake_det))
 
-        blobs, _, ready = ext.extract(img_match, scan_unknown_near=False)
+        blobs, _, ready = ext.extract(img_match)
         self.assertTrue(ready)
         rz = next(b for b in blobs if b.label == "red_zone")
         self.assertAlmostEqual(rz.divider_x, 162.0)
-        self.assertTrue(any(b.label == "purple_ramp" for b in blobs))
         self.assertTrue(any(b.label == "black" for b in blobs))
         self.assertTrue(any(b.label == "blackbar" for b in blobs))
         self.assertFalse(any(b.label == "unknown" for b in blobs))
 
-        blobs_clamp, _, _ = ext.extract(img_clamp, scan_unknown_near=False)
+        blobs_clamp, _, _ = ext.extract(img_clamp)
         self.assertAlmostEqual(next(b for b in blobs_clamp if b.label == "red_zone").divider_x, 96.0)
 
-        blobs_fb, _, _ = ext.extract(img_fallback, scan_unknown_near=False)
-        rz_fb = next(b for b in blobs_fb if b.label == "red_zone")
-        self.assertIsNotNone(rz_fb.divider_x)
-        self.assertAlmostEqual(rz_fb.divider_x, 204.0, delta=1.5)
+        blobs_no_bb, _, _ = ext.extract(img_no_bb)
+        rz_no_bb = next(b for b in blobs_no_bb if b.label == "red_zone")
+        self.assertIsNone(rz_no_bb.divider_x)
 
-        # extract_front_ramp=False with matched blackbar skips LAB blob scanning completely;
-        # also verify exact 7/10 containment acceptance, 6/10 rejection, and right-edge 92% clamp.
-        with patch("maixcam.yolo._find_blobs_fast", side_effect=AssertionError("LAB should be skipped")):
-            z_in = Blob("red_zone", 80, 20, 200, 100, 20000, 1.0, from_yolo=True, score=0.95)
-            bb = Blob("blackbar", 156, 32, 12, 68, 816, 1.0, from_yolo=True, score=0.85)
-            z_out, ramp_out = refine_yolo_zone_with_lab(img_match, z_in, cfg, extract_front_ramp=False, blackbars=[bb])
-            self.assertAlmostEqual(z_out.divider_x, 162.0)
-            self.assertIsNone(ramp_out)
+        # Direct unit check of exact 7/10 containment acceptance, 6/10 rejection, and right-edge 92% clamp.
+        z_in = Blob("red_zone", 80, 20, 200, 100, 20000, 1.0, from_yolo=True, score=0.95)
+        bb_60 = Blob("blackbar", 150, 0, 10, 50, 500, 1.0, from_yolo=True, score=0.99)   # 30/50 = 0.6 < 0.7
+        bb_70 = Blob("blackbar", 120, 5, 10, 50, 500, 1.0, from_yolo=True, score=0.60)   # 35/50 = 0.7 exact
+        out_70 = attach_zone_blackbar_dividers([z_in, bb_60, bb_70], cfg)
+        self.assertAlmostEqual(next(b for b in out_70 if b.label == "red_zone").divider_x, 125.0)
 
-            bb_60 = Blob("blackbar", 150, 0, 10, 50, 500, 1.0, from_yolo=True, score=0.99)   # 30/50 = 0.6 < 0.7
-            bb_70 = Blob("blackbar", 120, 5, 10, 50, 500, 1.0, from_yolo=True, score=0.60)   # 35/50 = 0.7 exact
-            z_70, _ = refine_yolo_zone_with_lab(img_match, z_in, cfg, extract_front_ramp=False, blackbars=[bb_60, bb_70])
-            self.assertAlmostEqual(z_70.divider_x, 125.0)
-
-            bb_right = Blob("blackbar", 276, 30, 4, 60, 240, 1.0, from_yolo=True, score=0.80)  # cx=278 -> 80+0.92*200=264
-            z_r, _ = refine_yolo_zone_with_lab(img_match, z_in, cfg, extract_front_ramp=False, blackbars=[bb_right])
-            self.assertAlmostEqual(z_r.divider_x, 264.0)
-
-        # yolo_use_lab_surfaces=True drops stray blackbar detections alongside YOLO surfaces.
-        cfg_lab_surf = RescueVisionConfig(
-            frame_width=320, frame_height=224, vision_backend="hybrid", yolo_use_lab_surfaces=True
-        )
-        ext_lab = HybridVisionExtractor(cfg_lab_surf, detector=MaixYoloAdapter("stub.mud", detector=fake_det))
-        blobs_lab, _, _ = ext_lab.extract(img_match, scan_unknown_near=False)
-        self.assertFalse(any(b.label == "blackbar" for b in blobs_lab))
+        bb_right = Blob("blackbar", 276, 30, 4, 60, 240, 1.0, from_yolo=True, score=0.80)  # cx=278 -> 80+0.92*200=264
+        out_r = attach_zone_blackbar_dividers([z_in, bb_right], cfg)
+        self.assertAlmostEqual(next(b for b in out_r if b.label == "red_zone").divider_x, 264.0)
 
         # RescueVisionProcessor ignores blackbar in both FAR and NEAR (even inside corral/drop ROIs).
         near_bb_corral = Blob("blackbar", 130, 140, 12, 50, 600, 1.0, from_yolo=True, score=0.9)
@@ -1288,51 +889,42 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         tr_uart.service(now_s=2.0)
         self.assertEqual(tr_uart.active_kind, "UART")
 
-    def test_far_drop_backout_front_residual_and_mat_base_check(self) -> None:
-        """FAR DROP_BACKOUT_VERIFY flags un-pushed front residual blocks and uses foot LAB mat check on oblique zones."""
-        cfg = RescueVisionConfig(frame_width=320, frame_height=224, camera_hfov_deg=57.0)
+    def test_far_drop_backout_front_residual_and_adaptive_rgb_zone_check(self) -> None:
+        """FAR DROP_BACKOUT_VERIFY flags un-pushed residuals using white-floor adaptive RGB column checks."""
+        cfg = RescueVisionConfig(frame_width=320, frame_height=224, camera_hfov_deg=57.0, zone_inside_sat_th=0.25)
         proc = RescueVisionProcessor(cfg)
 
         # Real snapshot geometry from snap_20261218_164220_579:
         # #2 green sits on white floor right outside front-left ramp corner (y2=173, bearing=+64 mrad);
         # #3 orange (y2=151) & #4 green (y2=138) sit on white floor inside oblique red_zone AABB (y2=152).
         red_zone = Blob("red_zone", 87, 56, 233, 96, 22368, 1.0, from_yolo=True, score=0.88, divider_x=231.5)
-        ramp = Blob("purple_ramp", 169, 107, 86, 37, 902, 0.28, from_yolo=False)
         green_stuck = Blob("green", 123, 134, 33, 39, 1287, 1.0, from_yolo=True, score=0.88)
         orange_outside = Blob("orange", 236, 107, 43, 44, 1892, 1.0, from_yolo=True, score=0.88)
         green_far_right = Blob("green", 274, 108, 29, 30, 870, 1.0, from_yolo=True, score=0.88)
 
-        class _FakeFootImg:
-            def __init__(self, mat_rects: list[tuple[int, int, int, int]], purple_rects: list[tuple[int, int, int, int]] | None = None) -> None:
-                self._mat_rects = mat_rects
-                self._purple_rects = purple_rects or []
+        def _make_scene(
+            *,
+            floor_rgb: tuple[int, int, int] = (205, 205, 205),
+            mat_rgb: tuple[int, int, int] = (185, 42, 48),
+            ramp_rgb: tuple[int, int, int] = (88, 36, 118),
+        ) -> _FakeRgbImage:
+            im = _FakeRgbImage(320, 224, floor_rgb)
+            im.fill_rect(105, 65, 115, 53, mat_rgb)   # oblique red mat [105..220, 65..118]
+            im.fill_rect(100, 118, 125, 16, ramp_rgb)  # 3D purple front ramp [100..225, 118..134]
+            return im
 
-            def find_blobs(self, thresholds, roi=(0, 0, 320, 224), **_kwargs):
-                th = thresholds[0]
-                is_red = th == tuple(cfg.lab_thresholds["red_zone"])
-                is_purple = th == tuple(cfg.lab_thresholds["purple_ramp"])
-                rects = self._mat_rects if is_red else (self._purple_rects if is_purple else [])
-                rx, ry, rw, rh = roi
-                out = []
-                for mx1, my1, mx2, my2 in rects:
-                    ix1, iy1 = max(rx, mx1), max(ry, my1)
-                    ix2, iy2 = min(rx + rw, mx2), min(ry + rh, my2)
-                    if ix2 > ix1 and iy2 > iy1:
-                        px = (ix2 - ix1) * (iy2 - iy1)
-                        out.append(SimpleNamespace(pixels=lambda p=px: p))
-                return out
+        scene_img = _make_scene()
 
         # 1. Pure-floor snapshot: #2 green is a front residual -> VIS_FLAG_DROP_CONFIRMED=0, target points at #2 green.
-        white_floor_img = _FakeFootImg(mat_rects=[(105, 65, 220, 118)])
         st_res = proc.process(
-            [red_zone, ramp, green_stuck, orange_outside, green_far_right],
+            [red_zone, green_stuck, orange_outside, green_far_right],
             camera_near_cmd=False,
             camera_settled=True,
             team=TEAM_RED,
             first_green_unlocked=False,
             carrying_casualty=False,
             mission_state=MISSION_DROP_BACKOUT_VERIFY,
-            aligned_img=white_floor_img,
+            aligned_img=scene_img,
         )
         self.assertFalse(bool(st_res.flags & VIS_FLAG_DROP_CONFIRMED))
         self.assertTrue(bool(st_res.flags & VIS_FLAG_TARGET_VALID))
@@ -1340,65 +932,95 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(st_res.target_err_x_mrad, proc.bearing_mrad(green_stuck.cx))
 
         # 2. Same oblique floor image when delivering orange casualty (unlocked): #3 orange is on white floor
-        #    (0 red-mat pixels under y2=151) and within +/-22 deg -> caught as residual, NOT swallowed by red_zone AABB!
+        #    inside red_zone AABB -> caught as residual, NOT swallowed by red_zone AABB!
         st_orange_res = proc.process(
-            [red_zone, ramp, orange_outside, green_far_right],
+            [red_zone, orange_outside, green_far_right],
             camera_near_cmd=False,
             camera_settled=True,
             team=TEAM_RED,
             first_green_unlocked=True,
             carrying_casualty=True,
             mission_state=MISSION_DROP_BACKOUT_VERIFY,
-            aligned_img=white_floor_img,
+            aligned_img=scene_img,
         )
         self.assertFalse(bool(st_orange_res.flags & VIS_FLAG_DROP_CONFIRMED))
         self.assertEqual(st_orange_res.target_type, TARGET_ORANGE_CASUALTY)
         self.assertEqual(st_orange_res.target_err_x_mrad, proc.bearing_mrad(orange_outside.cx))
 
-        # 3. Once the green block IS pushed inside the red mat (mat pixels right below y2), and only far-right
-        #    green (#4 at -399 mrad, outside +/-385 mrad sector) remains outside -> VIS_FLAG_DROP_CONFIRMED=1!
+        # 3. Once the green block IS pushed onto the red mat (and only far-right green outside +/-385 mrad remains)
+        #    -> VIS_FLAG_DROP_CONFIRMED=1!
         green_in_mat = Blob("green", 140, 75, 28, 30, 840, 1.0, from_yolo=True, score=0.88)
         st_ok = proc.process(
-            [red_zone, ramp, green_in_mat, orange_outside, green_far_right],
+            [red_zone, green_in_mat, orange_outside, green_far_right],
             camera_near_cmd=False,
             camera_settled=True,
             team=TEAM_RED,
             first_green_unlocked=False,
             carrying_casualty=False,
             mission_state=MISSION_DROP_BACKOUT_VERIFY,
-            aligned_img=white_floor_img,
+            aligned_img=scene_img,
         )
         self.assertTrue(bool(st_ok.flags & VIS_FLAG_DROP_CONFIRMED))
 
-        # 4. Block pushed just inside the inner front rim of the mat (purple ramp below y2, red mat on its side)
-        #    also counts as inside safe zone -> VIS_FLAG_DROP_CONFIRMED=1.
+        # 4. Block pushed just inside inner front rim (dark purple ramp directly below y2) -> inside -> CONFIRMED=1!
         green_inner_rim = Blob("green", 140, 92, 28, 30, 840, 1.0, from_yolo=True, score=0.88)
-        inner_rim_img = _FakeFootImg(
-            mat_rects=[(100, 70, 220, 122)],
-            purple_rects=[(100, 122, 220, 134)],
-        )
         st_rim = proc.process(
-            [red_zone, ramp, green_inner_rim],
+            [red_zone, green_inner_rim],
             camera_near_cmd=False,
             camera_settled=True,
             team=TEAM_RED,
             first_green_unlocked=False,
             carrying_casualty=False,
             mission_state=MISSION_DROP_BACKOUT_VERIFY,
-            aligned_img=inner_rim_img,
+            aligned_img=scene_img,
         )
         self.assertTrue(bool(st_rim.flags & VIS_FLAG_DROP_CONFIRMED))
 
-        # 5. FAR normal search (non-backout) must NOT set VIS_FLAG_DROP_CONFIRMED, and oblique white-floor
+        # 5. Foreground cyan block directly below an outside block is masked out via all_blocks so it NEVER
+        #    causes the outside block to be misclassified as "inside safe zone".
+        cyan_fg = Blob("cyan", 240, 128, 30, 26, 780, 1.0, from_yolo=True, score=0.85)
+        orange_above_cyan = Blob("orange", 242, 95, 26, 30, 780, 1.0, from_yolo=True, score=0.88)
+        cyan_img = _make_scene()
+        cyan_img.fill_rect(240, 128, 30, 26, (50, 155, 225))
+        self.assertFalse(
+            proc._is_block_inside_safe_zone(
+                orange_above_cyan, [red_zone], (), [orange_above_cyan, cyan_fg], cyan_img
+            )
+        )
+
+        # 6. White-balance shifts (warm tungsten, cool LED, dim shadow, yellow-tinted canvas) stay invariant!
+        lighting_cases = (
+            ("warm_wb", (245, 200, 155), (225, 42, 36), (110, 36, 92)),
+            ("cool_wb", (165, 200, 245), (150, 42, 60), (72, 36, 145)),
+            ("dim_0.45", (92, 92, 92), (82, 20, 22), (42, 18, 56)),
+            ("yellow_canvas", (215, 205, 172), (185, 42, 48), (88, 36, 118)),
+        )
+        for name, f_rgb, m_rgb, r_rgb in lighting_cases:
+            with self.subTest(lighting=name):
+                im_l = _make_scene(floor_rgb=f_rgb, mat_rgb=m_rgb, ramp_rgb=r_rgb)
+                self.assertTrue(proc._is_block_inside_safe_zone(green_in_mat, [red_zone], (), [green_in_mat], im_l))
+                self.assertTrue(proc._is_block_inside_safe_zone(green_inner_rim, [red_zone], (), [green_inner_rim], im_l))
+                self.assertFalse(proc._is_block_inside_safe_zone(orange_outside, [red_zone], (), [orange_outside], im_l))
+
+        # 7. zone_inside_sat_th=0.0 disables RGB sampling and falls back cleanly to pure-YOLO 2D inset.
+        proc_2d = RescueVisionProcessor(
+            RescueVisionConfig(frame_width=320, frame_height=224, zone_inside_sat_th=0.0)
+        )
+        # green_in_mat: y2=105 -> rel_bot=(152-105)/96=0.49 >= 0.35, rel_side=0.29 >= 0.08 -> True
+        self.assertTrue(proc_2d._is_block_inside_safe_zone(green_in_mat, [red_zone], (), [green_in_mat], scene_img))
+        # orange_outside: y2=151 -> rel_bot=1/96=0.01 < 0.35 -> False
+        self.assertFalse(proc_2d._is_block_inside_safe_zone(orange_outside, [red_zone], (), [orange_outside], scene_img))
+
+        # 8. FAR normal search (non-backout) must NOT set VIS_FLAG_DROP_CONFIRMED, and oblique white-floor
         #    #3 orange is eligible when unlocked instead of being falsely filtered out by red_zone AABB.
         st_search = proc.process(
-            [red_zone, ramp, green_stuck, orange_outside],
+            [red_zone, green_stuck, orange_outside],
             camera_near_cmd=False,
             camera_settled=True,
             team=TEAM_RED,
             first_green_unlocked=True,
             carrying_casualty=False,
-            aligned_img=white_floor_img,
+            aligned_img=scene_img,
         )
         self.assertFalse(bool(st_search.flags & VIS_FLAG_DROP_CONFIRMED))
         self.assertEqual(st_search.target_type, TARGET_ORANGE_CASUALTY)
