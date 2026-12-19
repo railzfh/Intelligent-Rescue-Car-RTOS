@@ -1,13 +1,14 @@
 """Vision decision pipeline for single-axis pitch MaixCAM on Intelligent Rescue Car.
 
-Separates pure geometric/rule processing and spatial motion estimation (fully testable
-on desktop Python) from the lightweight MaixPy C++ blob/binary extraction wrapper.
+Consumes canonical YOLO detections (``Blob``) plus optional RGB888 frame crops for
+same-frame white-floor adaptive safe-zone checks, and outputs compact ``VisionState``
+frames for DM-MC02. Fully testable on desktop Python with zero MaixPy/OpenCV deps.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .config import RescueVisionConfig
 from .protocol import (
@@ -40,9 +41,6 @@ from .protocol import (
     VisionState,
 )
 
-_SURFACE_LABELS = ("purple_ramp", "red_zone", "blue_zone")
-_OBJECT_LABELS = ("green", "black", "orange", "cyan")
-
 
 @dataclass(frozen=True)
 class Blob:
@@ -55,7 +53,7 @@ class Blob:
     density: float = 1.0  # pixels / (w * h)
     in_corral: Optional[bool] = None
     in_sweep: Optional[bool] = None
-    from_yolo: bool = False
+    from_yolo: bool = True
     score: Optional[float] = None
     divider_x: Optional[float] = None
 
@@ -92,238 +90,6 @@ def _rect_intersection(
     return (ix1, iy1, ix2, iy2)
 
 
-def _rect_union_area(rects: Sequence[Tuple[int, int, int, int]]) -> int:
-    """Exact area of the union of axis-aligned rectangles (x1, y1, x2, y2)."""
-    if not rects:
-        return 0
-    xs = sorted({x for r in rects for x in (r[0], r[2])})
-    total = 0
-    for i in range(len(xs) - 1):
-        x1, x2 = xs[i], xs[i + 1]
-        if x2 <= x1:
-            continue
-        intervals = sorted((r[1], r[3]) for r in rects if r[0] < x2 and r[2] > x1)
-        if not intervals:
-            continue
-        cur_y1, cur_y2 = intervals[0]
-        y_len = 0
-        for y1, y2 in intervals[1:]:
-            if y1 <= cur_y2:
-                if y2 > cur_y2:
-                    cur_y2 = y2
-            else:
-                y_len += cur_y2 - cur_y1
-                cur_y1, cur_y2 = y1, y2
-        y_len += cur_y2 - cur_y1
-        total += (x2 - x1) * y_len
-    return total
-
-
-def _lab_ranges_overlap(a: Sequence[int], b: Sequence[int]) -> bool:
-    return (
-        a[0] <= b[1]
-        and b[0] <= a[1]
-        and a[2] <= b[3]
-        and b[2] <= a[3]
-        and a[4] <= b[5]
-        and b[4] <= a[5]
-    )
-
-
-def _find_blobs_fast(img, thresholds, *, x_stride: int = 2, y_stride: int = 2, **kwargs):
-    """Call MaixPy/OpenMV find_blobs using fast strided scanning."""
-    try:
-        return img.find_blobs(thresholds, x_stride=x_stride, y_stride=y_stride, **kwargs)
-    except TypeError:
-        return img.find_blobs(thresholds, **kwargs)
-
-
-def _min_area_for_label(label: str, cfg: RescueVisionConfig) -> int:
-    if label.endswith("_zone"):
-        return cfg.min_zone_pixels
-    if label == "cyan":
-        return cfg.min_hazard_pixels
-    if label == "purple_ramp":
-        return cfg.min_ramp_pixels
-    if label == "opponent":
-        return cfg.min_opponent_pixels
-    return cfg.min_block_pixels
-
-
-def _is_verified_object_blob(blob: Blob, min_pixels: int, cfg: Optional[RescueVisionConfig] = None) -> bool:
-    if blob.label == "cyan":
-        if blob.from_yolo:
-            req = cfg.yolo_min_box_pixels if cfg is not None else min_pixels
-        else:
-            req = cfg.min_hazard_pixels if cfg is not None else min_pixels
-        return blob.pixels >= req
-    if blob.label not in ("green", "black", "orange"):
-        return False
-    if blob.from_yolo:
-        min_px = cfg.yolo_min_box_pixels if cfg is not None else min_pixels
-        max_px = cfg.yolo_max_box_pixels if cfg is not None else 24000
-        if blob.pixels < min_px or blob.pixels > max_px:
-            return False
-        aspect = max(blob.w, blob.h) / max(1, min(blob.w, blob.h))
-        return aspect <= 4.0
-    min_px = cfg.min_block_pixels if cfg is not None else min_pixels
-    max_px = cfg.max_block_pixels if cfg is not None else 9500
-    if blob.pixels < min_px or blob.pixels > max_px:
-        return False
-    if blob.label == "black":
-        min_density = cfg.min_black_density if cfg is not None else 0.42
-        aspect = max(blob.w, blob.h) / max(1, min(blob.w, blob.h))
-        if blob.density < min_density or aspect > 2.2:
-            return False
-    return True
-
-
-def _group_unique_pixels(items: Sequence[Tuple[Tuple[int, int, int, int], float, int]]) -> int:
-    """Estimate unique pixels using uniform density within each bounding box."""
-    if not items:
-        return 0
-    xs = sorted({x for r, _, _ in items for x in (r[0], r[2])})
-    ys = sorted({y for r, _, _ in items for y in (r[1], r[3])})
-    cell_sum = 0.0
-    for i in range(len(xs) - 1):
-        x1, x2 = xs[i], xs[i + 1]
-        if x2 <= x1:
-            continue
-        dx = x2 - x1
-        for j in range(len(ys) - 1):
-            y1, y2 = ys[j], ys[j + 1]
-            if y2 <= y1:
-                continue
-            max_d = 0.0
-            for r, d, _ in items:
-                if r[0] <= x1 and r[2] >= x2 and r[1] <= y1 and r[3] >= y2:
-                    if d > max_d:
-                        max_d = d
-            if max_d > 0.0:
-                cell_sum += dx * (y2 - y1) * max_d
-    cap_sum = sum(px for _, _, px in items)
-    return min(int(round(cell_sum)), cap_sum)
-
-
-def _unique_explained_pixels(
-    fg: Blob,
-    explaining_blobs: Sequence[Blob],
-    cfg: Optional[RescueVisionConfig] = None,
-) -> Tuple[int, int]:
-    """Return estimated explained pixels and exact bounding-box union area clipped to fg."""
-    clipped: List[Tuple[str, Tuple[int, int, int, int], float, int]] = []
-    for eb in explaining_blobs:
-        inter = _rect_intersection(fg.x, fg.y, fg.w, fg.h, eb.x, eb.y, eb.w, eb.h)
-        if inter is None:
-            continue
-        ia = (inter[2] - inter[0]) * (inter[3] - inter[1])
-        eff_d = min(1.0, max(0.0, eb.pixels / float(max(1, eb.w * eb.h))))
-        est_px = min(eb.pixels, ia, int(round(ia * eff_d)))
-        if est_px <= 0:
-            continue
-        clipped.append((eb.label, inter, eff_d, est_px))
-
-    if not clipped:
-        return 0, 0
-
-    union_area = _rect_union_area([r for _, r, _, _ in clipped])
-    if cfg is None:
-        unique_px = _group_unique_pixels([(r, d, px) for _, r, d, px in clipped])
-        return min(unique_px, union_area), union_area
-
-    n = len(clipped)
-    visited = [False] * n
-    total_px = 0
-    for i in range(n):
-        if visited[i]:
-            continue
-        stack = [i]
-        visited[i] = True
-        group_items: List[Tuple[Tuple[int, int, int, int], float, int]] = []
-        while stack:
-            idx = stack.pop()
-            lbl_a, rect_a, d_a, px_a = clipped[idx]
-            group_items.append((rect_a, d_a, px_a))
-            lab_a = cfg.lab_thresholds.get(lbl_a)
-            for j in range(n):
-                if visited[j]:
-                    continue
-                lbl_b = clipped[j][0]
-                lab_b = cfg.lab_thresholds.get(lbl_b)
-                if lbl_a == lbl_b or lab_a is None or lab_b is None or _lab_ranges_overlap(lab_a, lab_b):
-                    visited[j] = True
-                    stack.append(j)
-        total_px += _group_unique_pixels(group_items)
-
-    return min(total_px, union_area), union_area
-
-
-def classify_unknown_foreground(
-    fg_blobs: Iterable[Blob],
-    known_blobs: Iterable[Blob],
-    min_pixels: int,
-    coverage_threshold: float = 0.70,
-    cfg: Optional[RescueVisionConfig] = None,
-    surface_blobs: Iterable[Blob] = (),
-) -> List[Blob]:
-    """Flag foreground blobs not accounted for by unique verified pixels."""
-    verified_objects = [
-        b for b in known_blobs if b.label in _OBJECT_LABELS and _is_verified_object_blob(b, min_pixels, cfg)
-    ]
-    verified_surfaces = [b for b in surface_blobs if b.label in _SURFACE_LABELS and b.pixels > 0]
-    explaining = verified_objects + verified_surfaces
-
-    unknowns: List[Blob] = []
-    for fg in fg_blobs:
-        if fg.pixels < min_pixels:
-            continue
-        fg_area = max(1, fg.w * fg.h)
-        explained_px, union_area = _unique_explained_pixels(fg, explaining, cfg=cfg)
-        unexplained_px = max(0, fg.pixels - explained_px)
-        pixel_coverage = explained_px / float(max(1, fg.pixels))
-        area_coverage = union_area / float(fg_area)
-        if (
-            unexplained_px >= min_pixels
-            or pixel_coverage < coverage_threshold
-            or (area_coverage < coverage_threshold and explained_px < fg.pixels)
-        ):
-            unknowns.append(Blob("unknown", fg.x, fg.y, fg.w, fg.h, fg.pixels, fg.density))
-    return unknowns
-
-
-def _merge_adjacent_unknowns(cands: Sequence[Blob]) -> List[Blob]:
-    """Merge touching/1-px-adjacent unexplained blobs without merging distant regions."""
-    clusters = [[b.x, b.y, b.x2, b.y2, b.pixels] for b in cands if b.pixels > 0]
-    changed = True
-    while changed and len(clusters) > 1:
-        changed = False
-        next_clusters: List[List[int]] = []
-        while clusters:
-            ax1, ay1, ax2, ay2, apx = clusters.pop(0)
-            i = 0
-            while i < len(clusters):
-                bx1, by1, bx2, by2, bpx = clusters[i]
-                if ax1 <= bx2 and ax2 >= bx1 and ay1 <= by2 and ay2 >= by1:
-                    nx1 = min(ax1, bx1)
-                    ny1 = min(ay1, by1)
-                    nx2 = max(ax2, bx2)
-                    ny2 = max(ay2, by2)
-                    area = max(1, (nx2 - nx1) * (ny2 - ny1))
-                    ax1, ay1, ax2, ay2, apx = nx1, ny1, nx2, ny2, min(area, apx + bpx)
-                    clusters.pop(i)
-                    changed = True
-                else:
-                    i += 1
-            next_clusters.append([ax1, ay1, ax2, ay2, apx])
-        clusters = next_clusters
-    out: List[Blob] = []
-    for x1, y1, x2, y2, px in clusters:
-        w = max(1, x2 - x1)
-        h = max(1, y2 - y1)
-        out.append(Blob("unknown", x1, y1, w, h, px, min(1.0, px / float(w * h))))
-    return out
-
-
 def _blob_in_roi(blob: Blob, roi: Sequence[int]) -> bool:
     return _rects_intersect(blob.x, blob.y, blob.w, blob.h, roi[0], roi[1], roi[2], roi[3])
 
@@ -338,98 +104,37 @@ def _label_to_target_type(label: str) -> int:
     return mapping.get(label, TARGET_NONE)
 
 
-class SpatialMotionEstimator:
-    """Exposure-invariant 2D block-matching motion estimator on a small grayscale grid."""
+def _read_rgb888_crop(img, x: int, y: int, w: int, h: int) -> Optional[bytes]:
+    """Read an RGB888 byte buffer for ``(x, y, w, h)`` from a MaixPy Image (or test stub)."""
+    if img is None or w <= 0 or h <= 0:
+        return None
+    crop_fn = getattr(img, "crop", None)
+    if not callable(crop_fn):
+        return None
+    try:
+        sub = crop_fn(x, y, w, h)
+        to_bytes_fn = getattr(sub, "to_bytes", None)
+        if not callable(to_bytes_fn):
+            return None
+        raw = to_bytes_fn()
+    except Exception:
+        return None
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        return None
+    if len(raw) != w * h * 3:
+        return None
+    return raw if isinstance(raw, bytes) else bytes(raw)
 
-    def __init__(
-        self,
-        width: int = 16,
-        height: int = 12,
-        search_radius: int = 3,
-        min_texture_std: float = 6.0,
-        static_sad_max: float = 4.5,
-        min_cells_per_s: float = 3.0,
-    ) -> None:
-        self.width = width
-        self.height = height
-        self.search_radius = search_radius
-        self.min_texture_std = min_texture_std
-        self.static_sad_max = static_sad_max
-        self.min_cells_per_s = min_cells_per_s
-        self._prev_norm: Optional[List[float]] = None
-        self._prev_time_s: Optional[float] = None
 
-    def reset(self) -> None:
-        self._prev_norm = None
-        self._prev_time_s = None
-
-    def update(self, grid: Sequence[float], now_s: float, wheels_moving: bool) -> Tuple[bool, float]:
-        """Return (is_visually_stalled, estimated_speed_cells_per_s)."""
-        expected = self.width * self.height
-        if len(grid) != expected:
-            self.reset()
-            return False, 0.0
-
-        mean = sum(grid) / float(expected)
-        cur_norm = [float(v) - mean for v in grid]
-        variance = sum(v * v for v in cur_norm) / float(expected)
-        texture_std = math.sqrt(variance)
-
-        if self._prev_norm is None or self._prev_time_s is None:
-            self._prev_norm = cur_norm
-            self._prev_time_s = now_s
-            return False, 0.0
-
-        dt_s = now_s - self._prev_time_s
-        prev_norm = self._prev_norm
-        self._prev_norm = cur_norm
-        self._prev_time_s = now_s
-
-        # Skip expensive 2D block matching when wheels are stationary or texture is flat.
-        if not wheels_moving or dt_s < 0.01 or dt_s > 0.5 or texture_std < self.min_texture_std:
-            return False, 0.0
-
-        r = self.search_radius
-        w = self.width
-        h = self.height
-        best_dx = 0
-        best_dy = 0
-        best_sad = float("inf")
-        best_dist_sq = 0
-        sad_zero = float("inf")
-        inv_count = 1.0 / float(max(1, (h - 2 * r) * (w - 2 * r)))
-
-        for dy in range(-r, r + 1):
-            for dx in range(-r, r + 1):
-                total = 0.0
-                for y in range(r, h - r):
-                    row_prev = y * w
-                    row_cur = (y + dy) * w + dx
-                    for x in range(r, w - r):
-                        diff = cur_norm[row_cur + x] - prev_norm[row_prev + x]
-                        total += diff if diff >= 0.0 else -diff
-                sad = total * inv_count
-                dist_sq = dx * dx + dy * dy
-                if dx == 0 and dy == 0:
-                    sad_zero = sad
-                if (sad < best_sad - 1e-6) or (abs(sad - best_sad) <= 1e-6 and dist_sq < best_dist_sq):
-                    best_sad = sad
-                    best_dx = dx
-                    best_dy = dy
-                    best_dist_sq = dist_sq
-
-        if sad_zero <= self.static_sad_max and sad_zero <= best_sad + 0.5:
-            best_dx = 0
-            best_dy = 0
-
-        disp_cells = math.hypot(best_dx, best_dy)
-        speed_cells_per_s = disp_cells / dt_s
-        stalled = speed_cells_per_s < self.min_cells_per_s and sad_zero <= self.static_sad_max
-        return stalled, speed_cells_per_s
+def _point_in_any_rect(px: int, py: int, rects: Sequence[Tuple[int, int, int, int]]) -> bool:
+    for rx1, ry1, rx2, ry2 in rects:
+        if rx1 <= px < rx2 and ry1 <= py < ry2:
+            return True
+    return False
 
 
 class RescueVisionProcessor:
-    """Converts raw frame blobs + MC02 context into compact VisionState frames."""
+    """Converts YOLO frame blobs + MC02 context into compact VisionState frames."""
 
     def __init__(self, config: RescueVisionConfig) -> None:
         config.validate()
@@ -444,120 +149,211 @@ class RescueVisionProcessor:
         return int(round(norm * 0.5 * hfov_rad * 1000.0))
 
     def _is_valid_target_block(self, blob: Blob) -> bool:
-        return blob.label in ("green", "black", "orange") and _is_verified_object_blob(
-            blob, self.cfg.min_block_pixels, self.cfg
-        )
+        if blob.label not in ("green", "black", "orange"):
+            return False
+        if blob.pixels < self.cfg.yolo_min_box_pixels or blob.pixels > self.cfg.yolo_max_box_pixels:
+            return False
+        aspect = max(blob.w, blob.h) / max(1, min(blob.w, blob.h))
+        return aspect <= 4.0
 
-    def _collect_safe_zone_regions(
-        self, zones: List[Blob], ramps: List[Blob]
-    ) -> List[Tuple[int, int, int, int]]:
-        """Collect valid red/blue safe-zone and ramp boxes so FAR search ignores delivered blocks."""
-        min_yolo_zone_px = max(self.cfg.yolo_min_box_pixels, 200)
-        zone_blobs: List[Blob] = []
-        for label in ("red_zone", "blue_zone"):
-            same = [z for z in zones if z.label == label]
-            merged = self._select_own_home_blob(same)
-            if merged is not None:
-                zone_blobs.append(merged)
-            for z in same:
-                min_px = min_yolo_zone_px if z.from_yolo else self.cfg.min_zone_pixels
-                if z.pixels >= min_px:
-                    zone_blobs.append(z)
+    def _min_zone_pixels(self) -> int:
+        return max(self.cfg.yolo_min_box_pixels, 200)
 
-        regions: List[Tuple[int, int, int, int]] = [(z.x, z.y, z.x2, z.y2) for z in zone_blobs]
-        max_gap = max(0, int(self.cfg.ramp_home_max_gap_px))
-        for r in ramps:
-            regions.append((r.x, r.y, r.x2, r.y2))
-            for z in zone_blobs:
-                if r.x < z.x2 and r.x2 > z.x and r.y >= z.y2 - max(r.h, max_gap) and r.y <= z.y2 + max_gap:
-                    regions.append((min(z.x, r.x), min(z.y2, r.y), max(z.x2, r.x2), max(z.y2, r.y2)))
-        return regions
+    def _valid_safe_zones(self, zones: Sequence[Blob]) -> List[Blob]:
+        min_px = self._min_zone_pixels()
+        return [z for z in zones if z.label in ("red_zone", "blue_zone") and z.pixels >= min_px]
 
-    def _roi_lab_pixels(self, aligned_img, roi: Tuple[int, int, int, int], labels: Sequence[str]) -> int:
-        """Count LAB-matched pixels for the best matching surface label inside a tiny clipped ROI."""
-        rx, ry, rw, rh = roi
-        if rw < 2 or rh < 2:
-            return 0
-        best_px = 0
-        for lbl in labels:
-            thresh = self.cfg.lab_thresholds.get(lbl)
-            if not thresh:
-                continue
-            found = _find_blobs_fast(
-                aligned_img,
-                [tuple(thresh)],
-                x_stride=1,
-                y_stride=1,
-                roi=roi,
-                pixels_threshold=4,
-                area_threshold=4,
-                merge=True,
-            )
-            px = sum(int(item.pixels()) for item in found)
-            if px > best_px:
-                best_px = px
-        return best_px
+    def _estimate_zone_floor_wb(
+        self,
+        aligned_img,
+        zone: Blob,
+        all_block_excl: Sequence[Tuple[int, int, int, int]],
+        fw: int,
+        fh: int,
+    ) -> Tuple[float, float]:
+        """Estimate same-frame white-floor (R/G, B/G) gains from the arena strip adjacent to ``zone``."""
+        scale = fh / 224.0
+        gap = max(2, int(round(2.0 * scale)))
+        band = max(14, int(round(14.0 * scale)))
+        fy1 = min(fh - 1, int(zone.y2) + gap)
+        fy2 = min(fh, int(zone.y2) + band)
+        if fy2 - fy1 < 3:
+            fy1 = max(0, int(zone.y) - band)
+            fy2 = max(0, int(zone.y) - gap)
+        fx1 = max(0, min(fw, int(zone.x)))
+        fx2 = max(0, min(fw, int(zone.x2)))
+        sw = fx2 - fx1
+        sh = fy2 - fy1
+        if sw < 5 or sh < 2:
+            return 1.0, 1.0
+        raw = _read_rgb888_crop(aligned_img, fx1, fy1, sw, sh)
+        if raw is None:
+            return 1.0, 1.0
+
+        local_excl = [r for r in all_block_excl if r[0] < fx2 and r[2] > fx1 and r[1] < fy2 and r[3] > fy1]
+        x_step = max(1, sw // 48)
+        y_step = max(1, sh // 6)
+        rs: List[int] = []
+        gs: List[int] = []
+        bs: List[int] = []
+        for dy in range(0, sh, y_step):
+            py = fy1 + dy
+            row_off = dy * sw
+            for dx in range(0, sw, x_step):
+                if local_excl and _point_in_any_rect(fx1 + dx, py, local_excl):
+                    continue
+                off = (row_off + dx) * 3
+                rs.append(raw[off])
+                gs.append(raw[off + 1])
+                bs.append(raw[off + 2])
+        if len(rs) < 16:
+            return 1.0, 1.0
+        rs.sort()
+        gs.sort()
+        bs.sort()
+        mid = len(rs) // 2
+        med_g = gs[mid]
+        if med_g < 15:
+            return 1.0, 1.0
+        rg = max(0.70, min(1.45, rs[mid] / float(med_g)))
+        bg = max(0.70, min(1.45, bs[mid] / float(med_g)))
+        return rg, bg
+
+    @staticmethod
+    def _inside_zone_2d_inset(block: Blob, zone: Blob, bot_frac: float = 0.35, side_frac: float = 0.08) -> bool:
+        rel_bot = (zone.y2 - block.y2) / max(1.0, float(zone.h))
+        rel_side = min(block.cx - zone.x, zone.x2 - block.cx) / max(1.0, float(zone.w))
+        return rel_bot >= bot_frac and rel_side >= side_frac
 
     def _is_block_inside_safe_zone(
         self,
         block: Blob,
-        excluded_regions: Sequence[Tuple[int, int, int, int]],
+        zone_blobs: Sequence[Blob],
+        ramps: Sequence[Blob] = (),
+        all_blocks: Sequence[Blob] = (),
         aligned_img=None,
+        floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
     ) -> bool:
-        """Check whether a block rests inside a red/blue safe zone rather than on the outer white floor."""
-        if not any(rx1 <= block.cx <= rx2 and ry1 <= block.y2 <= ry2 for rx1, ry1, rx2, ry2 in excluded_regions):
-            return False
-        if aligned_img is None or not hasattr(aligned_img, "find_blobs"):
+        """Check whether a block rests inside a red/blue safe zone rather than on the outer white floor.
+
+        When RGB888 frame pixels are available and ``zone_inside_sat_th > 0``, samples a narrow
+        column directly below ``block.y2`` to ``zone.y2`` (masking out other detected blocks),
+        normalizes each pixel against the same-frame white floor adjacent to the safe zone, and
+        checks whether enough colored mat/purple-ramp pixels lie below the block's base. Falls back
+        to pure-YOLO 2D inset (``bot >= 35%`` and ``side >= 8%``) when ``zone_inside_sat_th == 0``
+        or no RGB888 image crop is available.
+        """
+        if any(r.x <= block.cx <= r.x2 and r.y <= block.y2 <= r.y2 for r in ramps):
             return True
+
+        hit_zones = [z for z in zone_blobs if z.x <= block.cx <= z.x2 and z.y <= block.y2 <= z.y2]
+        if not hit_zones:
+            return False
+
+        sat_th = float(self.cfg.zone_inside_sat_th)
+        if sat_th <= 0.0 or aligned_img is None or not callable(getattr(aligned_img, "crop", None)):
+            return any(self._inside_zone_2d_inset(block, z) for z in hit_zones)
 
         fw = int(self.cfg.frame_width)
         fh = int(self.cfg.frame_height)
-        bx1 = max(0, min(fw, int(block.x)))
-        bx2 = max(0, min(fw, int(block.x2)))
-        by1 = max(0, min(fh, int(block.y2)))
-        by2 = max(0, min(fh, int(block.y2) + 6))
-        bw = bx2 - bx1
-        bh = by2 - by1
-        if bw < 2 or bh < 2:
-            return False
+        scale = fh / 224.0
+        step = max(1, int(round(scale)))
+        pad = max(2, int(round(2.0 * scale)))
 
-        mat_labels = tuple(lbl for lbl in ("red_zone", "blue_zone") if lbl in self.cfg.lab_thresholds)
-        if not mat_labels:
-            return True
+        all_excl: List[Tuple[int, int, int, int]] = []
+        other_excl: List[Tuple[int, int, int, int]] = []
+        for ob in all_blocks:
+            rect = (
+                max(0, int(ob.x) - pad),
+                max(0, int(ob.y) - pad),
+                min(fw, int(ob.x2) + pad),
+                min(fh, int(ob.y2) + pad),
+            )
+            all_excl.append(rect)
+            if ob is not block:
+                other_excl.append(rect)
 
-        below_roi = (bx1, by1, bw, bh)
-        min_mat_px = max(8, (bw * bh) // 4)
-        if self._roi_lab_pixels(aligned_img, below_roi, mat_labels) >= min_mat_px:
-            return True
+        wb_cache = floor_wb_cache if floor_wb_cache is not None else {}
 
-        # A block pushed just inside the front inner rim of the mat may have purple ramp directly
-        # below y2, with red/blue mat immediately beside its lower corners outside the block box.
-        if "purple_ramp" in self.cfg.lab_thresholds and (
-            self._roi_lab_pixels(aligned_img, below_roi, ("purple_ramp",)) >= min_mat_px
-        ):
-            sy1 = max(0, min(fh, int(block.y2) - 6))
-            sy2 = max(0, min(fh, int(block.y2)))
-            sh = sy2 - sy1
-            if sh >= 2:
-                left_x1 = max(0, bx1 - 6)
-                left_roi = (left_x1, sy1, bx1 - left_x1, sh)
-                right_x2 = min(fw, bx2 + 6)
-                right_roi = (bx2, sy1, right_x2 - bx2, sh)
-                if (
-                    self._roi_lab_pixels(aligned_img, left_roi, mat_labels) >= 10
-                    or self._roi_lab_pixels(aligned_img, right_roi, mat_labels) >= 10
-                ):
+        for z in hit_zones:
+            half_w = max(2, int(round(0.35 * block.w)))
+            cx1 = max(0, max(int(z.x), int(round(block.cx)) - half_w))
+            cx2 = min(fw, min(int(z.x2), int(round(block.cx)) + half_w))
+            cy1 = max(0, min(fh, int(block.y2) + max(1, int(round(scale)))))
+            cy2 = min(fh, int(z.y2) + max(2, int(round(2.0 * scale))))
+            cw = cx2 - cx1
+            ch = cy2 - cy1
+            if cw <= 0 or ch <= 0:
+                continue
+
+            raw = _read_rgb888_crop(aligned_img, cx1, cy1, cw, ch)
+            if raw is None:
+                if self._inside_zone_2d_inset(block, z):
                     return True
+                continue
+
+            z_key = id(z)
+            wb = wb_cache.get(z_key)
+            if wb is None:
+                wb = self._estimate_zone_floor_wb(aligned_img, z, all_excl, fw, fh)
+                wb_cache[z_key] = wb
+            inv_rg = 1.0 / wb[0]
+            inv_bg = 1.0 / wb[1]
+
+            local_excl = [r for r in other_excl if r[0] < cx2 and r[2] > cx1 and r[1] < cy2 and r[3] > cy1]
+            n_valid = 0
+            hits = 0
+            for dy in range(0, ch, step):
+                py = cy1 + dy
+                row_off = dy * cw
+                for dx in range(0, cw, step):
+                    if local_excl and _point_in_any_rect(cx1 + dx, py, local_excl):
+                        continue
+                    n_valid += 1
+                    off = (row_off + dx) * 3
+                    rn = raw[off] * inv_rg
+                    gn = float(raw[off + 1])
+                    bn = raw[off + 2] * inv_bg
+                    pmax = rn if rn >= gn else gn
+                    if bn > pmax:
+                        pmax = bn
+                    if pmax < 18.0:
+                        continue
+                    pmin = rn if rn <= gn else gn
+                    if bn < pmin:
+                        pmin = bn
+                    denom = pmax if pmax > 20.0 else 20.0
+                    if (pmax - pmin) < sat_th * denom:
+                        continue
+                    if gn > rn * 1.18 and gn > bn * 1.18:
+                        continue
+                    hits += 1
+
+            sw_eff = (cw + step - 1) // step
+            min_valid = max(4, sw_eff)
+            if n_valid < min_valid:
+                # Fully occluded below by another block -> fallback to deep-inside 2D geometry.
+                if self._inside_zone_2d_inset(block, z, bot_frac=0.45, side_frac=0.12):
+                    return True
+                continue
+
+            min_hits = max(5, int(round(1.5 * sw_eff * (scale / float(step)))))
+            if hits >= min_hits:
+                return True
+
         return False
 
     def _collect_front_residual_blocks(
         self,
         blocks: List[Blob],
+        hazards: List[Blob],
         home: Optional[Blob],
-        excluded_regions: Sequence[Tuple[int, int, int, int]],
+        zone_blobs: Sequence[Blob],
+        ramps: Sequence[Blob],
         first_green_unlocked: bool,
         carrying_casualty: bool,
         aligned_img=None,
+        floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
     ) -> List[Blob]:
         """Collect un-pushed cargo-colored blocks still outside the safe zone ahead of the robot."""
         if not first_green_unlocked:
@@ -568,6 +364,7 @@ class RescueVisionProcessor:
             expected_labels = ("green", "black")
 
         min_y2 = max(115, int(home.y2) - 24) if home is not None else 120
+        all_blocks = blocks + hazards
         residuals: List[Blob] = []
         for b in blocks:
             if b.label not in expected_labels:
@@ -576,7 +373,7 @@ class RescueVisionProcessor:
                 continue
             if abs(self.bearing_mrad(b.cx)) > 385:
                 continue
-            if self._is_block_inside_safe_zone(b, excluded_regions, aligned_img):
+            if self._is_block_inside_safe_zone(b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache):
                 continue
             residuals.append(b)
         return residuals
@@ -586,20 +383,23 @@ class RescueVisionProcessor:
         blocks: List[Blob],
         first_green_unlocked: bool,
         hazards: List[Blob],
-        excluded_regions: Sequence[Tuple[int, int, int, int]] = (),
+        zone_blobs: Sequence[Blob] = (),
+        ramps: Sequence[Blob] = (),
         aligned_img=None,
+        floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
     ) -> Optional[Blob]:
         # Rule priority: before unlock ONLY green; after unlock orange (15) > black (10) > green (5).
         priority = {"orange": 3, "black": 2, "green": 1}
+        all_blocks = blocks + hazards
         candidates: List[Tuple[int, int, float, Blob]] = []
         for b in blocks:
             if b.label not in priority:
                 continue
             if not first_green_unlocked and b.label != "green":
                 continue
-            # Use bottom-center ground-contact point (refined with mat LAB pixels when available)
+            # Use bottom-center ground-contact point (refined via white-floor adaptive RGB column)
             # so foreground blocks standing in front of a safe zone aren't falsely excluded.
-            if self._is_block_inside_safe_zone(b, excluded_regions, aligned_img):
+            if self._is_block_inside_safe_zone(b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache):
                 continue
             hazard_penalty = 0
             for hz in hazards:
@@ -634,104 +434,12 @@ class RescueVisionProcessor:
         return divider_x + margin, float(home.x2), 0.5 * (divider_x + home.x2)
 
     def _select_own_home_blob(self, own_zones: List[Blob]) -> Optional[Blob]:
-        """Return the whole safe-zone blob, merging two LAB halves split by the 20 mm black divider."""
-        min_yolo_zone_px = max(self.cfg.yolo_min_box_pixels, 200)
-        yolo_zones = [z for z in own_zones if z.from_yolo and z.pixels >= min_yolo_zone_px]
-        if yolo_zones:
-            return max(yolo_zones, key=lambda z: (z.score or 0.0, z.pixels))
-
-        min_half_px = max(1, self.cfg.min_zone_pixels // 2)
-        lab_zones = sorted(
-            (z for z in own_zones if not z.from_yolo and z.pixels >= min_half_px),
-            key=lambda z: z.pixels,
-            reverse=True,
-        )
-        if len(lab_zones) >= 2:
-            a, b = sorted((lab_zones[0], lab_zones[1]), key=lambda z: z.cx)
-            v_overlap = min(a.y2, b.y2) - max(a.y, b.y)
-            min_h = max(1, min(a.h, b.h))
-            max_h = max(1, max(a.h, b.h))
-            gap_x = b.x - a.x2
-            max_div_gap = max(self.cfg.half_match_margin_px * 2, int(0.35 * max(a.w, b.w)))
-            area_ratio = min(a.pixels, b.pixels) / float(max(1, max(a.pixels, b.pixels)))
-            total_px = a.pixels + b.pixels
-            if (
-                total_px >= self.cfg.min_zone_pixels
-                and v_overlap >= 0.50 * min_h
-                and (min_h / float(max_h)) >= 0.55
-                and area_ratio >= 0.35
-                and 0 <= gap_x <= max_div_gap
-                and (b.cx - a.cx) > abs(b.cy - a.cy)
-            ):
-                ux1 = min(a.x, b.x)
-                uy1 = min(a.y, b.y)
-                ux2 = max(a.x2, b.x2)
-                uy2 = max(a.y2, b.y2)
-                uw = max(1, ux2 - ux1)
-                uh = max(1, uy2 - uy1)
-                return Blob(
-                    label=a.label,
-                    x=ux1,
-                    y=uy1,
-                    w=uw,
-                    h=uh,
-                    pixels=total_px,
-                    density=min(1.0, total_px / float(uw * uh)),
-                    from_yolo=False,
-                    divider_x=0.5 * (a.x2 + b.x),
-                )
-        full_lab = [z for z in lab_zones if z.pixels >= self.cfg.min_zone_pixels]
-        return full_lab[0] if full_lab else None
-
-    def _lab_frame_front_edge(self, img, home: Blob, frame: Blob) -> Optional[Blob]:
-        """Extract the lower front ramp strip from a 4-sided connected purple frame."""
-        threshold = [tuple(self.cfg.lab_thresholds["purple_ramp"])]
-        inset = home.w // 5
-        left, width = home.x + inset, home.w - 2 * inset
-        top = home.y2
-        if width < 2 or frame.y2 <= top:
+        """Select the highest-confidence valid YOLO safe-zone blob."""
+        min_px = self._min_zone_pixels()
+        valid = [z for z in own_zones if z.pixels >= min_px]
+        if not valid:
             return None
-        core_min = max(12, self.cfg.min_ramp_pixels // 6)
-        core = _find_blobs_fast(
-            img,
-            threshold,
-            x_stride=2,
-            y_stride=1,
-            roi=(left, top, width, frame.y2 - top),
-            pixels_threshold=core_min,
-            area_threshold=core_min,
-            merge=True,
-        )
-        candidates = [
-            b
-            for b in core
-            if b.y() <= top + self.cfg.ramp_home_max_gap_px and b.w() >= int(0.6 * width) and b.w() > b.h()
-        ]
-        if len(candidates) != 1:
-            return None
-        y, h = int(candidates[0].y()), int(candidates[0].h())
-        strip = _find_blobs_fast(
-            img,
-            threshold,
-            x_stride=2,
-            y_stride=1,
-            roi=(frame.x, y, frame.w, h),
-            pixels_threshold=self.cfg.min_ramp_pixels,
-            area_threshold=self.cfg.min_ramp_pixels,
-            merge=True,
-        )
-        for b in strip:
-            if b.x() <= left and b.x() + b.w() >= left + width:
-                return Blob(
-                    "purple_ramp",
-                    int(b.x()),
-                    y,
-                    int(b.w()),
-                    h,
-                    int(b.pixels()),
-                    min(1.0, b.pixels() / float(max(1, int(b.w()) * h))),
-                )
-        return None
+        return max(valid, key=lambda z: (z.score or 0.0, z.pixels))
 
     def _evaluate_home_zone(
         self,
@@ -739,19 +447,13 @@ class RescueVisionProcessor:
         ramps: List[Blob],
         team: int,
         carrying_casualty: bool,
-        aligned_img=None,
     ) -> Tuple[Optional[Blob], Optional[Blob], bool, bool, int, int]:
         own_label = "red_zone" if team == TEAM_RED else ("blue_zone" if team == TEAM_BLUE else "")
         opp_label = "blue_zone" if team == TEAM_RED else ("red_zone" if team == TEAM_BLUE else "")
 
-        min_yolo_zone_px = max(self.cfg.yolo_min_box_pixels, 200)
+        min_px = self._min_zone_pixels()
         own_zones = [z for z in zones if z.label == own_label]
-        opp_zones = [
-            z
-            for z in zones
-            if z.label == opp_label
-            and z.pixels >= (min_yolo_zone_px if z.from_yolo else self.cfg.min_zone_pixels)
-        ]
+        opp_zones = [z for z in zones if z.label == opp_label and z.pixels >= min_px]
         opp_near = any(z.y2 >= self.cfg.opponent_zone_near_y for z in opp_zones)
 
         home = self._select_own_home_blob(own_zones)
@@ -761,45 +463,17 @@ class RescueVisionProcessor:
         home_err_mrad = self.bearing_mrad(aim_x)
 
         max_gap = max(0, int(self.cfg.ramp_home_max_gap_px))
-        if home.from_yolo:
-            min_ramp_y = max(home.y + int(0.35 * home.h), home.y2 - max_gap)
-            assoc_ramps = [
-                r
-                for r in ramps
-                if r.x < home.x2
-                and r.x2 > home.x
-                and r.y > home.y + int(0.35 * home.h)
-                and r.y >= home.y2 - r.h - max_gap
-                and r.y <= home.y2 + max_gap
-                and r.y2 >= min_ramp_y
-            ]
-        else:
-            if aligned_img is not None:
-                candidates = []
-                for r in ramps:
-                    if (
-                        not r.from_yolo
-                        and r.x <= home.x
-                        and r.x2 >= home.x2
-                        and r.y < home.y
-                        and r.y2 > home.y2
-                    ):
-                        edge = self._lab_frame_front_edge(aligned_img, home, r)
-                        if edge is not None:
-                            candidates.append(edge)
-                    else:
-                        candidates.append(r)
-                ramps = candidates
-            assoc_ramps = [
-                r
-                for r in ramps
-                if r.x < home.x2
-                and r.x2 > home.x
-                and r.y > home.y
-                and r.y >= home.y2 - max(r.h, max_gap)
-                and r.y <= home.y2 + max_gap
-                and r.y2 >= home.y2 - max_gap
-            ]
+        min_ramp_y = max(home.y + int(0.35 * home.h), home.y2 - max_gap)
+        assoc_ramps = [
+            r
+            for r in ramps
+            if r.x < home.x2
+            and r.x2 > home.x
+            and r.y > home.y + int(0.35 * home.h)
+            and r.y >= home.y2 - r.h - max_gap
+            and r.y <= home.y2 + max_gap
+            and r.y2 >= min_ramp_y
+        ]
         assoc_ramp = assoc_ramps[0] if len(assoc_ramps) == 1 else None
         ramp_y = assoc_ramp.y2 if assoc_ramp is not None else home.y2
         home_bottom_y = max(0, min(int(self.cfg.frame_height), int(ramp_y)))
@@ -819,7 +493,6 @@ class RescueVisionProcessor:
         home: Optional[Blob],
         assoc_ramp: Optional[Blob],
         hazards: List[Blob],
-        unknowns: List[Blob],
     ) -> List[Blob]:
         # 冲坡前低头复核仅检查框前 near_drop_roi 及可见时的安全区/紫坡/衔接走廊无危险块，
         # 不因低头视角过近导致 home 或 assoc_ramp 出画/漏检而误将 VIS_FLAG_DROP_PATH_CLEAR 置 0。
@@ -837,12 +510,8 @@ class RescueVisionProcessor:
             else (assoc_ramp.y if assoc_ramp is not None else 0)
         )
         ramp_bot_y = assoc_ramp.y2 if assoc_ramp is not None else 0
-        include_unknowns = self.cfg.vision_backend == "lab" or (
-            self.cfg.vision_backend == "hybrid" and self.cfg.hybrid_lab_unknown_backup
-        )
-        check_blobs = (hazards + unknowns) if include_unknowns else hazards
         blocking: List[Blob] = []
-        for bad in check_blobs:
+        for bad in hazards:
             in_home = home is not None and _rects_intersect(bad.x, bad.y, bad.w, bad.h, home.x, home.y, home.w, home.h)
             on_ramp = assoc_ramp is not None and bad.y < ramp_bot_y and bad.y2 > ramp_inner_y
             if in_home or on_ramp or _blob_in_roi(bad, drop_roi) or _blob_in_roi(bad, corridor_roi):
@@ -851,12 +520,14 @@ class RescueVisionProcessor:
 
     def _collect_front_conflicting_blocks(
         self,
-        zones: List[Blob],
-        ramps: List[Blob],
+        zone_blobs: Sequence[Blob],
+        ramps: Sequence[Blob],
         blocks: List[Blob],
+        hazards: List[Blob],
         first_green_unlocked: bool,
         carrying_casualty: bool,
         aligned_img=None,
+        floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
     ) -> List[Blob]:
         """Collect conflicting blocks in near_drop_roi outside the corral and safe zones/ramps."""
         if not first_green_unlocked:
@@ -868,7 +539,7 @@ class RescueVisionProcessor:
 
         corral_roi = self.cfg.near_corral_roi
         drop_roi = self.cfg.near_drop_roi
-        excluded_regions = self._collect_safe_zone_regions(zones, ramps)
+        all_blocks = blocks + hazards
         blocking: List[Blob] = []
         for b in blocks:
             if b.label not in conflict_labels:
@@ -878,7 +549,7 @@ class RescueVisionProcessor:
                 continue
             # Use bottom-center ground contact so a block standing on the floor in front of
             # the ramp is still caught even when its upper edge overlaps the zone/ramp box.
-            if self._is_block_inside_safe_zone(b, excluded_regions, aligned_img):
+            if self._is_block_inside_safe_zone(b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache):
                 continue
             blocking.append(b)
         return blocking
@@ -916,30 +587,27 @@ class RescueVisionProcessor:
         ramps: List[Blob] = []
         opponent_near = False
         yolo_min_px = self.cfg.yolo_min_box_pixels
-        min_hz_lab = self.cfg.min_hazard_pixels
-        min_ramp_px = self.cfg.min_ramp_pixels
-        min_opp_lab = self.cfg.min_opponent_pixels
         opp_near_y = self.cfg.opponent_near_y
         for b in blobs:
             lbl = b.label
             if lbl == "cyan":
-                if b.pixels >= (yolo_min_px if b.from_yolo else min_hz_lab):
+                if b.pixels >= yolo_min_px:
                     hazards.append(b)
             elif lbl in ("green", "black", "orange"):
                 if self._is_valid_target_block(b):
                     blocks.append(b)
-                elif b.pixels >= (yolo_min_px if b.from_yolo else min_hz_lab):
+                elif b.pixels >= yolo_min_px:
                     unknowns.append(b)
             elif lbl == "unknown":
-                if b.pixels >= (yolo_min_px if b.from_yolo else min_hz_lab):
+                if b.pixels >= yolo_min_px:
                     unknowns.append(b)
             elif lbl in ("red_zone", "blue_zone"):
                 zones.append(b)
             elif lbl == "purple_ramp":
-                if b.pixels >= min_ramp_px:
+                if b.pixels >= yolo_min_px:
                     ramps.append(b)
             elif lbl == "opponent":
-                if b.pixels >= (yolo_min_px if b.from_yolo else min_opp_lab) and b.y2 >= opp_near_y:
+                if b.pixels >= yolo_min_px and b.y2 >= opp_near_y:
                     opponent_near = True
 
         flags = 0
@@ -955,7 +623,7 @@ class RescueVisionProcessor:
         state = VisionState(frame_seq=self._frame_seq, camera_view=view, confidence=0)
 
         home, assoc_ramp, half_match, opp_zone_near, home_err, home_bottom_y = self._evaluate_home_zone(
-            zones, ramps, team, carrying_casualty, aligned_img
+            zones, ramps, team, carrying_casualty
         )
         if opp_zone_near:
             flags |= VIS_FLAG_OPPONENT_ZONE_NEAR
@@ -965,29 +633,8 @@ class RescueVisionProcessor:
             state.home_bottom_y = home_bottom_y
             if half_match:
                 flags |= VIS_FLAG_HOME_HALF_MATCH
-            if not home.from_yolo and home.divider_x is not None and assoc_ramp is not None:
-                # Ignore the black divider bar separating two LAB-detected safe-zone halves.
-                halves = sorted(
-                    (z for z in zones if z.label == home.label and not z.from_yolo),
-                    key=lambda z: z.pixels,
-                    reverse=True,
-                )[:2]
-                if len(halves) == 2:
-                    left, right = sorted(halves, key=lambda z: z.cx)
-                    top, bottom = max(left.y, right.y), min(left.y2, right.y2)
-                    unknowns = [
-                        b
-                        for b in unknowns
-                        if not (
-                            b.label == "black"
-                            and not b.from_yolo
-                            and b.x >= left.x2 - 2
-                            and b.x2 <= right.x + 2
-                            and b.y >= top - 2
-                            and b.y2 <= bottom + 2
-                            and b.h > 2.2 * b.w
-                        )
-                    ]
+
+        floor_wb_cache: Dict[int, Tuple[float, float]] = {}
 
         if view == CAMERA_VIEW_FAR:
             if (
@@ -998,16 +645,19 @@ class RescueVisionProcessor:
                 and 1 <= pre_match_settle_gen <= 3
             ):
                 flags |= (pre_match_settle_gen & 0x3) << VIS_FLAG_PRE_MATCH_GEN_SHIFT
-            excluded_regions = self._collect_safe_zone_regions(zones, ramps)
+            zone_blobs = self._valid_safe_zones(zones)
             residuals: List[Blob] = []
             if mission_state == MISSION_DROP_BACKOUT_VERIFY:
                 residuals = self._collect_front_residual_blocks(
                     blocks=blocks,
+                    hazards=hazards,
                     home=home,
-                    excluded_regions=excluded_regions,
+                    zone_blobs=zone_blobs,
+                    ramps=ramps,
                     first_green_unlocked=first_green_unlocked,
                     carrying_casualty=carrying_casualty,
                     aligned_img=aligned_img,
+                    floor_wb_cache=floor_wb_cache,
                 )
                 if not residuals:
                     flags |= VIS_FLAG_DROP_CONFIRMED
@@ -1024,8 +674,10 @@ class RescueVisionProcessor:
                     blocks,
                     first_green_unlocked,
                     hazards,
-                    excluded_regions,
+                    zone_blobs,
+                    ramps,
                     aligned_img=aligned_img,
+                    floor_wb_cache=floor_wb_cache,
                 )
             if best is not None:
                 flags |= VIS_FLAG_TARGET_VALID
@@ -1086,20 +738,23 @@ class RescueVisionProcessor:
             if not sweep_occupied:
                 flags |= VIS_FLAG_SWEEP_CLEAR
 
-            blocking_hazards = self._collect_drop_path_hazards(home, assoc_ramp, hazards, unknowns)
+            blocking_hazards = self._collect_drop_path_hazards(home, assoc_ramp, hazards)
             blocking_conflicts: List[Blob] = []
             if (
                 gate_closed is True
                 and mission_state == MISSION_DROP_OPEN_AND_PUSH
                 and not drop_pushing
             ):
+                zone_blobs = self._valid_safe_zones(zones)
                 blocking_conflicts = self._collect_front_conflicting_blocks(
-                    zones=zones,
+                    zone_blobs=zone_blobs,
                     ramps=ramps,
                     blocks=blocks,
+                    hazards=hazards,
                     first_green_unlocked=first_green_unlocked,
                     carrying_casualty=carrying_casualty,
                     aligned_img=aligned_img,
+                    floor_wb_cache=floor_wb_cache,
                 )
             if not blocking_hazards and not blocking_conflicts:
                 flags |= VIS_FLAG_DROP_PATH_CLEAR
@@ -1115,159 +770,3 @@ class RescueVisionProcessor:
 
         state.flags = flags
         return state
-
-
-def extract_blobs_from_maix_image(img, cfg: RescueVisionConfig, scan_unknown_near: bool = False) -> List[Blob]:
-    """Fast C++ LAB blob detection on MaixPy image with lightweight near-view unknown scan."""
-    blobs: List[Blob] = []
-    verified_objects: List[Blob] = []
-    verified_surfaces: List[Blob] = []
-    verified_surface_labels: set[str] = set()
-    fw, fh = cfg.frame_width, cfg.frame_height
-
-    ordered_labels = [lbl for lbl in (_SURFACE_LABELS + _OBJECT_LABELS) if lbl in cfg.lab_thresholds]
-    for lbl in cfg.lab_thresholds:
-        if lbl not in ordered_labels:
-            ordered_labels.append(lbl)
-
-    for label in ordered_labels:
-        thresh = cfg.lab_thresholds[label]
-        min_area = _min_area_for_label(label, cfg)
-        found = _find_blobs_fast(
-            img,
-            [tuple(thresh)],
-            x_stride=2,
-            y_stride=2,
-            pixels_threshold=min_area,
-            area_threshold=min_area,
-            merge=(label == "opponent"),
-        )
-        for item in found:
-            bx = int(item.x())
-            by = int(item.y())
-            bw = max(1, int(item.w()))
-            bh = max(1, int(item.h()))
-            px = int(item.pixels())
-            if px < min_area:
-                continue
-            blob = Blob(label, bx, by, bw, bh, px, min(1.0, px / float(bw * bh)))
-            blobs.append(blob)
-            if label in _SURFACE_LABELS:
-                verified_surfaces.append(blob)
-                verified_surface_labels.add(label)
-            elif label in _OBJECT_LABELS and _is_verified_object_blob(blob, cfg.min_hazard_pixels, cfg):
-                verified_objects.append(blob)
-
-    if not scan_unknown_near:
-        return blobs
-
-    def _clip_roi(r: Sequence[int]) -> Optional[Tuple[int, int, int, int]]:
-        x1 = max(0, int(r[0]))
-        y1 = max(0, int(r[1]))
-        x2 = min(fw, int(r[0]) + int(r[2]))
-        y2 = min(fh, int(r[1]) + int(r[3]))
-        return (x1, y1, x2 - x1, y2 - y1) if (x2 > x1 and y2 > y1) else None
-
-    scan_rois: List[Tuple[int, int, int, int]] = []
-    for raw_roi in (cfg.near_corral_roi, cfg.near_sweep_roi, cfg.near_drop_roi):
-        clipped = _clip_roi(raw_roi)
-        if clipped is not None and clipped not in scan_rois:
-            scan_rois.append(clipped)
-
-    corral_roi = cfg.near_corral_roi
-    sweep_roi = cfg.near_sweep_roi
-
-    if hasattr(img, "crop") and hasattr(img, "binary"):
-        # Fast C++ binary mask: anything matching neither floor, blocks, nor active surfaces is unknown.
-        known_thresholds = [list(cfg.arena_floor_lab)]
-        for lbl in _OBJECT_LABELS:
-            if lbl in cfg.lab_thresholds:
-                known_thresholds.append(list(cfg.lab_thresholds[lbl]))
-        for lbl in verified_surface_labels:
-            if lbl in cfg.lab_thresholds:
-                known_thresholds.append(list(cfg.lab_thresholds[lbl]))
-        black = [(0, 40, -128, 127, -128, 127)]
-        seen_rects: set[Tuple[int, int, int, int]] = set()
-        for rx, ry, rw, rh in scan_rois:
-            mask = img.crop(rx, ry, rw, rh).binary(known_thresholds, invert=False, copy=True)
-            found_unk = _find_blobs_fast(
-                mask,
-                black,
-                x_stride=2,
-                y_stride=2,
-                pixels_threshold=cfg.min_hazard_pixels,
-                area_threshold=cfg.min_hazard_pixels,
-                merge=False,
-            )
-            for item in found_unk:
-                ux = rx + int(item.x())
-                uy = ry + int(item.y())
-                uw = max(1, int(item.w()))
-                uh = max(1, int(item.h()))
-                upx = int(item.pixels())
-                if upx < cfg.min_hazard_pixels:
-                    continue
-                rect = (ux, uy, uw, uh)
-                if rect in seen_rects:
-                    continue
-                seen_rects.add(rect)
-                blobs.append(
-                    Blob(
-                        "unknown",
-                        ux,
-                        uy,
-                        uw,
-                        uh,
-                        upx,
-                        min(1.0, upx / float(uw * uh)),
-                        in_corral=_rects_intersect(ux, uy, uw, uh, *corral_roi),
-                        in_sweep=_rects_intersect(ux, uy, uw, uh, *sweep_roi),
-                    )
-                )
-        return blobs
-
-    # Lightweight fallback for images exposing only find_blobs() (e.g. desktop unit test mocks).
-    raw_fg: List[Blob] = []
-    for rx, ry, rw, rh in scan_rois:
-        fg_found = _find_blobs_fast(
-            img,
-            [tuple(cfg.arena_floor_lab)],
-            x_stride=2,
-            y_stride=2,
-            roi=(rx, ry, rw, rh),
-            pixels_threshold=cfg.min_hazard_pixels,
-            area_threshold=cfg.min_hazard_pixels,
-            invert=True,
-            merge=False,
-        )
-        for item in fg_found:
-            fx = int(item.x())
-            fy = int(item.y())
-            fw_b = max(1, int(item.w()))
-            fh_b = max(1, int(item.h()))
-            fpx = int(item.pixels())
-            if fpx >= cfg.min_hazard_pixels:
-                raw_fg.append(Blob("unknown", fx, fy, fw_b, fh_b, fpx, min(1.0, fpx / float(fw_b * fh_b))))
-    if raw_fg:
-        unknowns = classify_unknown_foreground(
-            fg_blobs=raw_fg,
-            known_blobs=verified_objects,
-            min_pixels=cfg.min_hazard_pixels,
-            cfg=cfg,
-            surface_blobs=verified_surfaces,
-        )
-        for unk in _merge_adjacent_unknowns(unknowns):
-            blobs.append(
-                Blob(
-                    "unknown",
-                    unk.x,
-                    unk.y,
-                    unk.w,
-                    unk.h,
-                    unk.pixels,
-                    unk.density,
-                    in_corral=_rects_intersect(unk.x, unk.y, unk.w, unk.h, *corral_roi),
-                    in_sweep=_rects_intersect(unk.x, unk.y, unk.w, unk.h, *sweep_roi),
-                )
-            )
-    return blobs

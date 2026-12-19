@@ -206,22 +206,17 @@ TUNABLE_CONFIG_KEYS = frozenset(
         "half_match_margin_px",
         "corral_align_half_w_px",
         "ramp_home_max_gap_px",
+        "zone_inside_sat_th",
         "near_corral_roi",
         "near_sweep_roi",
         "near_drop_roi",
-        "near_ramp_band_y",
         "yolo_conf_th",
         "yolo_hazard_conf_th",
         "yolo_opponent_conf_th",
         "yolo_surface_conf_th",
         "yolo_blackbar_conf_th",
         "yolo_iou_th",
-        "hybrid_lab_cyan_backup",
-        "hybrid_lab_unknown_backup",
         "fill_light_on_near",
-        "enable_motion_stall_estimator",
-        "lab_thresholds",
-        "arena_floor_lab",
     }
 )
 
@@ -348,7 +343,7 @@ def serialize_frame_meta(
             "near_corral_roi": list(cfg.near_corral_roi),
             "near_sweep_roi": list(cfg.near_sweep_roi),
             "near_drop_roi": list(cfg.near_drop_roi),
-            "near_ramp_band_y": list(cfg.near_ramp_band_y),
+            "zone_inside_sat_th": float(cfg.zone_inside_sat_th),
             "material_half_on_left_red": bool(cfg.material_half_on_left_red),
             "material_half_on_left_blue": bool(cfg.material_half_on_left_blue),
         },
@@ -424,6 +419,7 @@ def serialize_frame_meta(
 
 _FLOAT_CONFIG_KEYS = frozenset(
     {
+        "zone_inside_sat_th",
         "yolo_conf_th",
         "yolo_hazard_conf_th",
         "yolo_opponent_conf_th",
@@ -449,18 +445,7 @@ def apply_config_updates(
 
     candidate = RescueVisionConfig(**asdict(cfg))
     for key, value in updates.items():
-        if key == "lab_thresholds":
-            if not isinstance(value, dict) or not value:
-                raise ValueError("lab_thresholds update must be a non-empty JSON object")
-            bad_labels = [str(k) for k in value if not isinstance(k, str) or k not in candidate.lab_thresholds]
-            if bad_labels:
-                raise ValueError(f"unsupported lab_thresholds keys: {', '.join(sorted(bad_labels))}")
-            merged = dict(candidate.lab_thresholds)
-            for lbl, band in value.items():
-                merged[lbl] = list(band) if isinstance(band, tuple) else band
-            candidate.lab_thresholds = merged
-        else:
-            setattr(candidate, key, list(value) if isinstance(value, tuple) else value)
+        setattr(candidate, key, list(value) if isinstance(value, tuple) else value)
     candidate.validate()
     for key in updates:
         if key in _FLOAT_CONFIG_KEYS:

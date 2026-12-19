@@ -1,4 +1,4 @@
-# MaixCAM 触屏版视觉与选边程序（支持 YOLO11n + 轻量 LAB 混合模式）
+# MaixCAM 触屏版视觉与选边程序（纯 YOLO11n NPU + 白地自适应安全区判内）
 
 本目录为运行在 **MaixCAM 触屏版（SG2002 / MaixPy v4）** 上的视觉识别、触屏选边/出发区设置与双串口通信程序（同时保留 **USB-C CDC `/dev/ttyACM*`** 与 **`UART1` `/dev/ttyS1`**），与 DM-MC02 STM32 固件共用二进制协议（`ver=0x02`）。
 
@@ -23,30 +23,13 @@
 - **控制引脚**：`B3` 复用为 `GPIOB3`（高电平点亮、低电平熄灭），通过 `maixcam/config.json` 中 `fill_light_on_near`（默认 `true`）、`fill_light_pin`（`"B3"`）与 `fill_light_gpio`（`"GPIOB3"`）配置。
 - **触发逻辑**：`maixcam/main.py` 在收到 DM-MC02 遥测的 `TEL_FLAG_CAMERA_NEAR`（低头状态，包括自主围框核验 `INSPECT_CORRAL` 与 `BENCH 1M` 触屏 `PITCH -> CAM:NEAR`）时立即点亮补光灯，以便在舵机到位与排空帧缓冲期间让自动曝光提前收敛；离开低头状态、遥测静默超过 `1.5 s` 或程序退出时自动关灯。非 Pro 板或 `maix.gpio` 不可用时自动静默降级，不影响视觉主流程。
 
-## 2. 视觉后端模式（混合 YOLO 优先，一键回退 LAB）
+## 2. 纯 YOLO11n 视觉流水线（已移除旧 LAB 与光流冗余）
 
-在 `maixcam/config.json` 或赛前触屏右下角 `VIS:*` 按钮中可切换 3 种模式（发车锁定后禁止修改）：
+当前统一使用 **7 类 `v4` YOLO11n INT8 模型**（`maixcam/config.json` 默认指向 `/root/models/model_13000.mud`，缺失时启动即报错退出，不再静默回退纯 LAB）：
 
-| 模式 | 职责分工 | 适用场景 |
-| --- | --- | --- |
-| `hybrid`（默认推荐） | **YOLO NPU** 检绿/黑/橘/浅蓝块（`v4` 7 类模型中 `cyan` 覆盖天蓝与靛蓝两种块）、红/蓝安全区、`blackbar` 20 mm 中线分隔条与对手车；**轻量 LAB** 在 `blackbar` 漏检或切回旧 6 类模型时回退精修 20 mm 黑色分隔条，提取前缘紫坡条，并在低头近视 ROI 内保留 **LAB 浅蓝危险块兜底**（`hybrid_lab_unknown_backup` 默认 `false` 可按需开启） | 陌生赛场光照、黑块阴影干扰、同色物块贴合计数 |
-| `yolo` | YOLO 主检 + LAB 红/蓝区与紫坡（关闭近视 LAB 浅蓝/未知兜底） | 赛场地板反光严重、LAB 浅蓝/地板误报偏高时 |
-| `lab` | 原始纯 LAB 流程（`extract_blobs_from_maix_image`） | 未部署模型或比赛现场物块外观与训练集偏差较大时的 3 分钟紧急回退 |
-
-> 若未找到 `yolo_model_path`（默认 `/root/models/rescue_yolo11n.mud`，当前 `config.json` 指向 `/root/models/model_13000.mud`）且 `yolo_fallback_to_lab=true`，程序会自动安全回退至 `LAB(FB)` 并在触屏 HUD 琥珀色提示。
-
-### 2.1 5 类与 6/7 类（含安全区 / `blackbar`）YOLO 表面模式
-
-`config.json` 中的 `yolo_use_lab_surfaces` 控制红/蓝安全区与紫色斜坡的提取方式：
-
-- **`yolo_use_lab_surfaces: true`（5 类纯物块/对手模型）**：YOLO 负责绿/黑/橘/浅蓝块与对手车，红/蓝安全区与紫坡全部由整帧 LAB 提取。
-- **`yolo_use_lab_surfaces: false`（当前 `config.json` 默认，适配 7 类 `v4` 含 `red_zone` / `blue_zone` / `blackbar` 模型，向后兼容旧 6 类 `model_12344.mud`）**：
-  - 保留 YOLO 输出的整框安全区，通过 `refine_yolo_zone_with_lab()` 定位 `20 mm` 黑色分隔条 `divider_x`（**优先**取中心落在安全区内、面积包含率 `>= 0.7` 且置信度最高的 YOLO `blackbar` 框中心并裁剪至 `[8%, 92%]`，阈值 `yolo_blackbar_conf_th` 默认 `0.35` 且不参与物块跨类冲突；未检出或使用旧 6 类模型时回退 LAB 找左右色块间隙/中部竖直黑条，再回退 `home.cx`），并继续在区域底缘 `20%~80%` 宽度内提取前向紫色斜坡条。
-  - **绝不对已由 YOLO 模型覆盖的安全区类别回退到整帧 LAB**，避免场地外红墙、蓝凳等误触发虚假安全区；仅对模型未包含的表面类别（例如 6/7 类模型中未训练的 `purple_ramp`）按需调用 LAB。
-  - **远视安全区物块屏蔽**：`_collect_safe_zone_regions()` 收集红/蓝安全区及关联紫坡区域，`_select_best_target()` 按物块底边接地点 `(cx, y2)` 过滤已送达安全区内的物块，防止卸货后回头复抓；安全区前方的场中物块不会被误过滤。
-  - 近视围框/扫杆保留轻量检查（当前 `config.json` 开启 `hybrid_lab_cyan_backup: true`、关闭 `hybrid_lab_unknown_backup: false`）。
-
-纯 LAB 或模型缺失回退时，如果四边紫框连成一块，只有垫子下缘实测到连续紫色横条才认作前坡。仅剩左右侧边不会授权卸货；两块垫子间形状完整的黑色分隔条不算货物，超出分隔条的附着物仍按障碍处理。
+- **检测类别**：`green`、`black`、`orange`、`cyan`（覆盖天蓝与靛蓝危险块）、`red_zone`、`blue_zone`、`blackbar`（20 mm 黑色中线分隔条；模型若含 `opponent` / `purple_ramp` 同样自动映射）。
+- **20 mm 中线定位**：`attach_zone_blackbar_dividers()` 选取中心落在安全区内、面积包含率 `>= 0.7` 且置信度最高的 YOLO `blackbar` 框中心（裁剪至 `[8%, 92%]`，阈值 `yolo_blackbar_conf_th = 0.35`，不参与物块跨类冲突）；未检出 `blackbar` 时由 `vision.py` 自动回退至 `home.cx`。
+- **安全区内外精准判定（免调 LAB）**：`_is_block_inside_safe_zone()` 采用**同帧白地自适应 RGB 窄列核验**（`zone_inside_sat_th = 0.25`）——读取安全区下方（或上方兜底）相邻白地条带的中位 RGB 估算本帧冷暖白平衡增益，再扫描候选物块底边 `block.y2` 至 `zone.y2` 的窄列（自动扣除其他物块外框防遮挡串色），只认高饱和度的红/蓝垫面或紫色斜坡像素，既抗阴影/反光/偏色又不误吞斜视角外框套住的坡外白地物块；若将 `zone_inside_sat_th` 设为 `0.0`（或无 RGB 图），自动退回纯 YOLO 2D 内缩（底边内缩 `>= 35%`、左右内缩 `>= 8%`）。
 
 ## 3. 部署与启动
 
@@ -65,13 +48,12 @@ python3 /maixapp/apps/<app_name>/main.py
 
 > 若通过 MaixVision 打包 App，请以 [app.yaml](app.yaml) 中的文件清单为准，确保同目录下包含 `main.py`、`config.py`、`config.json`、`debug_server.py`、`protocol.py`、`serial_link.py`、`ui.py`、`vision.py`、`yolo.py`（以及可选采图脚本，不能只上传单个 `main.py`）。
 
-右侧触屏按钮：
+右侧触屏按钮（5 行大按钮）：
 - `RED` / `BLUE`：选择本轮红/蓝方（DM-MC02 板载 WS2812 同步回显队色）。
-- `Z1`~`Z4`：选择抽签出发区。
+- `Z1`~`Z4`：选择抽签出发区（再次点击已选区号可切回 `Z0` 纯视觉模式）。
 - `MODE`（`MATCH` / `BENCH 1M`）：切换正式比赛模式与原版 1 m 直行台架测试模式。
 - `LOAD:1..3`：首单解锁后每趟物资混运上限（默认 `1`，稳定后再开 `2` 或 `3`）。
 - `GATE` / `PITCH`：仅在 `BENCH 1M` 未发车时生效，用于台架核验前杆开合和相机远/近俯仰端点。
-- `VIS:HYB` / `VIS:YOLO` / `VIS:LAB`：赛前切换视觉后端（若模型缺失会显示 `VIS:LAB(FB)`）。
 
 裁判发令后按下 DM-MC02 实体按键 `PA15`，MC02 锁定配置并启动比赛，触屏按钮随之自动锁定。完整通信协议与故障码排查见 [docs/protocol-v1.md](../docs/protocol-v1.md) 与 [docs/calibration-and-bringup.md](../docs/calibration-and-bringup.md)。
 
@@ -86,19 +68,15 @@ python tools/maixcam_gui.py
 功能要点：
 - **自动获取 IP 与连接方式**：打开后自动向局域网广播发现 MaixCAM 并填入 IP（也可直接在界面输入框手动填写 IP 或 `IP:端口`）；支持局域网 / 热点 / USB 虚拟网卡直连 `IP:8765`，或切至 **SSH 隧道**（经 SSH `22` 端口将远端 `8765` 转发到本地 `127.0.0.1:8765`，支持后台免密或弹出终端输一次密码 `root`，并自动绕过 Windows 系统代理）。
 - **帧对齐抓图与策略分析**：单帧抓拍 / `0.5~5 Hz` 连拍同步拉取与检测框严格对齐的 `raw.jpg` 与完整 `meta.json`（含 `blobs`、`vision_state`、`telemetry`、围框计数、安全区中线与解码后的全部标志位），鼠标悬停实时显示像素 `(x, y)` 对应水平偏角，支持保存至 `build/maixcam_snaps/` 并离线重新加载复盘。
-- **远程赛前/台架控制**：不改 STM32 固件即可远程切队色/出发区/模式/`LOAD:1~3`/`VIS` 后端，在 `BENCH 1M` 下远程控制前杆开合、相机俯仰、手动测试补光灯（`AUTO/ON/OFF`）及在线微调 `config.json` 关键参数。
+- **远程赛前/台架控制**：不改 STM32 固件即可远程切队色/出发区/模式/`LOAD:1~3`，在 `BENCH 1M` 下远程控制前杆开合、相机俯仰、手动测试补光灯（`AUTO/ON/OFF`）及在线微调 `config.json` 关键参数（含 `zone_inside_sat_th`）。
 
 ## 4. YOLO11n 数据采集、训练与 INT8 量化部署流程
 
 ### 4.1 在 MaixCAM 上采集实景数据
 
-仓库提供两种等价启动方式：
+使用单文件零依赖采图脚本（可直接上传至 MaixVision 单独运行，无需拷贝其他 `.py` 文件）：
 
 ```bash
-# 方式 A：项目内启动（读取 config.json 分辨率作为近视尺寸，转调 capture_standalone.py）
-python3 -m maixcam.capture_dataset
-
-# 方式 B：单文件零依赖启动（可直接上传至 MaixVision 单独运行，无需拷贝其他 .py 文件）
 python3 maixcam/capture_standalone.py
 ```
 
@@ -142,12 +120,12 @@ yolo export \
 - 将生成的 `rescue_yolo11n.mud` 与对应 `.cvimodel` 一并上传至 MaixCAM `/root/models/`。
 - 在 `maixcam/config.json` 中确认：
   - `"frame_width": 320, "frame_height": 224`
-  - `"vision_backend": "hybrid"`, `"yolo_arch": "yolo11"`, `"yolo_model_path": "/root/models/model_13000.mud"`（按实际部署文件名填写）
-  - `"yolo_dual_buff": true`（当前实机默认开启以提升帧率，`main.py` 自动将俯仰/开合杆到位排空深度 `+1` 并用上一帧图像对齐 LAB 与光流；如需严格单帧延迟可改为 `false`）。
+  - `"yolo_arch": "yolo11"`, `"yolo_model_path": "/root/models/model_13000.mud"`（按实际部署文件名填写）
+  - `"yolo_dual_buff": true`（当前实机默认开启以提升帧率，`main.py` 自动将俯仰/开合杆到位排空深度 `+1` 并用上一帧图像对齐 RGB 判内与调试抓图；如需严格单帧延迟可改为 `false`）。
 
 ## 5. 赛场 3 分钟调试标定
 
 在 `maixcam/config.json`（若不存在可调用 `RescueVisionConfig().save(Path("maixcam/config.json"))` 生成）中快速核对：
-1. `lab_thresholds`：混合模式下重点只需核对 **`red_zone`、`blue_zone`、`purple_ramp`**（以及近视兜底的 `cyan` 与 `arena_floor_lab`）；纯 `lab` 回退时才需全量标定。
-2. `near_drop_roi`（杆前防浅蓝区，实拍校准 `[24, 0, 256, 66]`）与 `near_corral_roi`（围框内腔区，实拍校准 `[30, 108, 236, 116]`）：在低头 `1000 µs` 视角下以白色前横杆及杆底缝隙为界分为上下两段；触屏预览与 PC 控制台在低头态下仅显示这两个功能框（隐藏废弃 `SWEEP` 与截断区中线）。
-3. `material_half_on_left_red` / `material_half_on_left_blue`：核对本场红蓝安全区中“物资区/伤员区”的左右分布。
+1. `near_drop_roi`（杆前防浅蓝/冲突块区，实拍校准 `[24, 0, 256, 66]`）与 `near_corral_roi`（围框内腔区，实拍校准 `[30, 108, 236, 116]`）：在低头 `1000 µs` 视角下以白色前横杆及杆底缝隙为界分为上下两段；触屏预览与 PC 控制台在低头态下仅显示这两个功能框（隐藏废弃 `SWEEP` 与截断区中线）。
+2. `material_half_on_left_red` / `material_half_on_left_blue`：核对本场红蓝安全区中“物资区/伤员区”的左右分布。
+3. `zone_inside_sat_th`（默认 `0.25`）：同帧白地自适应 RGB 安全区判内饱和度阈值，通常无需现场标定；若场地白布严重反光/偏色，可通过 PC 控制台在 `0.15..0.35` 间微调或设为 `0.0` 退回纯 YOLO 2D 内缩。
