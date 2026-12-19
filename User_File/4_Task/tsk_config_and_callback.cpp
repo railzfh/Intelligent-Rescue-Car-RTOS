@@ -1328,6 +1328,26 @@ static void Drive_Publish_Telemetry_And_Led_Locked(const Struct_Drive_Commit_Con
     tel.drop_repush_count = Rescue_Mission.Get_Drop_Repush_Count();
     tel.drop_recovery_mode = Rescue_Mission.Get_Drop_Recovery_Mode();
     tel.pitch_target_us = pub_pitch_us;
+    const float cmd_lin_mm_s = Chassis_Drive.Get_Target_Linear_Mps() * 1000.0f;
+    const float cmd_ang_mrad_s = Chassis_Drive.Get_Target_Angular_Rad_S() * 1000.0f;
+    tel.cmd_vx_mm_s = std::isfinite(cmd_lin_mm_s)
+                          ? static_cast<int16_t>(std::clamp(std::lround(cmd_lin_mm_s), -32000L, 32000L))
+                          : 0;
+    tel.cmd_omega_mrad_s = std::isfinite(cmd_ang_mrad_s)
+                               ? static_cast<int16_t>(std::clamp(std::lround(cmd_ang_mrad_s), -32000L, 32000L))
+                               : 0;
+    const float imu_rate_mrad_s = (snap.attitude_fresh && std::isfinite(snap.yaw_rate))
+                                      ? (snap.yaw_rate * 1000.0f)
+                                      : 0.0f;
+    tel.imu_yaw_rate_mrad_s =
+        static_cast<int16_t>(std::clamp(std::lround(imu_rate_mrad_s), -32000L, 32000L));
+    const float peak_torque_nm = std::max(
+        std::isfinite(ctx.torque[0]) ? std::fabs(ctx.torque[0]) : 0.0f,
+        std::isfinite(ctx.torque[1]) ? std::fabs(ctx.torque[1]) : 0.0f);
+    const long peak_torque_mnm = std::lround(peak_torque_nm * 1000.0f);
+    tel.max_motor_torque_mNm = static_cast<uint16_t>(std::clamp(peak_torque_mnm, 0L, 65535L));
+    tel.stall_counter_ms =
+        static_cast<uint16_t>(std::min<uint32_t>(Chassis_Drive.Get_Stall_Counter_Ms(), 65535U));
 
     Status_LED_Color =
         Compute_Status_LED(ctx.battery_ready, ctx.ready && (ctx.is_bench_mode || pub_rx_ok), snap.now_ms);

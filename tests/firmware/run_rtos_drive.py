@@ -484,6 +484,16 @@ void Drive_Until_Pre_Stall(uint32_t &tm, uint16_t &fseq) {
     }
     assert(Chassis_Drive.Is_Stalled());
     assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+    assert(Telemetry_Snapshot.cmd_vx_mm_s < 0);
+    assert(Telemetry_Snapshot.max_motor_torque_mNm >= 900U);
+    assert(Telemetry_Snapshot.stall_counter_ms >= 1200U);
+    assert(Telemetry_Service_Tx());
+    const Struct_Rescue_Telemetry stall_tel = Decode_Last_Telemetry();
+    assert(stall_tel.cmd_vx_mm_s == Telemetry_Snapshot.cmd_vx_mm_s);
+    assert(stall_tel.max_motor_torque_mNm == Telemetry_Snapshot.max_motor_torque_mNm);
+    assert(stall_tel.stall_counter_ms == Telemetry_Snapshot.stall_counter_ms);
+    huart1.complete_tx();
+    usb_mock.complete_tx();
 }
 int main(int argc, char **argv) {
     // Match Task_Init(): configure timers with PWM stopped until first valid battery ADC sample.

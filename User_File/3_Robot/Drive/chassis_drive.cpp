@@ -257,6 +257,38 @@ float Class_Chassis_Drive::Get_Angular_Speed_Rad_S(const std::array<float, 2> &s
     return Config.wheel_radius_m * (speed[0] - speed[1]) / Config.track_width_m;
 }
 
+float Class_Chassis_Drive::Get_Target_Linear_Mps() const
+{
+    switch (Mode)
+    {
+    case CHASSIS_MODE_VELOCITY:
+        return Cmd_Linear_Mps;
+    case CHASSIS_MODE_DISTANCE:
+    case CHASSIS_MODE_STOPPING:
+        return Get_Linear_Speed_Mps(Wheel_Target_Rad_S);
+    case CHASSIS_MODE_TURN:
+    case CHASSIS_MODE_IDLE:
+    default:
+        return 0.0f;
+    }
+}
+
+float Class_Chassis_Drive::Get_Target_Angular_Rad_S() const
+{
+    switch (Mode)
+    {
+    case CHASSIS_MODE_VELOCITY:
+        return Cmd_Angular_Rad_S;
+    case CHASSIS_MODE_DISTANCE:
+    case CHASSIS_MODE_TURN:
+    case CHASSIS_MODE_STOPPING:
+        return Get_Angular_Speed_Rad_S(Wheel_Target_Rad_S);
+    case CHASSIS_MODE_IDLE:
+    default:
+        return 0.0f;
+    }
+}
+
 std::array<float, 2> Class_Chassis_Drive::Update(const std::array<float, 2> &angle,
                                                  const std::array<float, 2> &speed,
                                                  float heading_rad, float yaw_rate_rad_s, uint32_t now_ms,

@@ -115,7 +115,8 @@ static constexpr uint8_t RESCUE_PAYLOAD_LEN_SET_CONFIG = 4U;
 static constexpr uint8_t RESCUE_PAYLOAD_LEN_VISION_STATE = 20U;
 static constexpr uint8_t RESCUE_PAYLOAD_LEN_BENCH_ACTUATOR = 4U;
 static constexpr uint8_t RESCUE_PAYLOAD_LEN_TELEMETRY_V2_LEGACY = 28U;
-static constexpr uint8_t RESCUE_PAYLOAD_LEN_TELEMETRY = 36U;
+static constexpr uint8_t RESCUE_PAYLOAD_LEN_TELEMETRY_V2_STEP = 36U;
+static constexpr uint8_t RESCUE_PAYLOAD_LEN_TELEMETRY = 46U;
 
 // Semantic execution step inside Class_Rescue_Mission::Update() for live telemetry & timeline diagnostics.
 enum Enum_Mission_Step_Code : uint8_t
@@ -247,6 +248,11 @@ struct Struct_Rescue_Telemetry
     uint8_t drop_repush_count = 0U;
     uint8_t drop_recovery_mode = 0U;
     uint16_t pitch_target_us = 0U;
+    int16_t cmd_vx_mm_s = 0;
+    int16_t cmd_omega_mrad_s = 0;
+    int16_t imu_yaw_rate_mrad_s = 0;
+    uint16_t max_motor_torque_mNm = 0U;
+    uint16_t stall_counter_ms = 0U;
 };
 
 uint16_t Rescue_CRC16_CCITT(const uint8_t *data, size_t length);

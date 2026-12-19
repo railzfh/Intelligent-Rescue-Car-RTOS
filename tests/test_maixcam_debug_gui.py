@@ -40,6 +40,8 @@ from maixcam.protocol import (
     TEL_FLAG_CONFIG_LOCKED,
     TEL_FLAG_GATE_SETTLED,
     Telemetry,
+    VIS_FLAG_HOME_PLANNED,
+    VIS_FLAG_HOME_VALID,
     VisionState,
     encode_telemetry,
 )
@@ -848,6 +850,127 @@ print("GUI_SMOKE_OK")
 
             self.assertEqual(cmd_err.status_code, 500)
             self.assertEqual(cfg.opponent_near_y, before_fail_opp)
+
+    def test_blackbox_20hz_ring_vision_trigger_and_event_snapshots(self) -> None:
+        srv = MaixDebugServer(host="127.0.0.1", port=_find_free_port(), discovery_enabled=False)
+        self.assertTrue(srv.start())
+        try:
+            client = MaixDebugClient(f"http://127.0.0.1:{srv.bound_port}", timeout_s=2.0)
+
+            class _FakeProc:
+                last_ground_plan = {"mode": "detour_left", "raw_home_err_mrad": -125}
+
+            vis_far = VisionState(
+                frame_seq=41,
+                camera_view=1,
+                flags=VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED,
+                home_err_x_mrad=110,
+                home_bottom_y=152,
+                target_err_x_mrad=-20,
+                target_bottom_y=118,
+                corral_green_cnt=1,
+                corral_cyan_cnt=0,
+            )
+            srv.observe_vision_summary(vis_far, processor=_FakeProc())
+
+            tel1 = Telemetry(
+                uptime_ms=1000,
+                match_elapsed_ms=500,
+                mission_state=9,
+                status_flags=TEL_FLAG_CONFIG_LOCKED,
+                yaw_cdeg=-1234,
+                vx_mm_s=130,
+                omega_mrad_s=-42,
+                mission_step_code=29,
+                pitch_target_us=1310,
+                cmd_vx_mm_s=150,
+                cmd_omega_mrad_s=-55,
+                imu_yaw_rate_mrad_s=-48,
+                max_motor_torque_mNm=840,
+                stall_counter_ms=120,
+            )
+            tel2 = Telemetry(
+                uptime_ms=1050,
+                match_elapsed_ms=550,
+                mission_state=6,
+                status_flags=TEL_FLAG_CONFIG_LOCKED,
+                yaw_cdeg=-1250,
+                vx_mm_s=-20,
+                omega_mrad_s=10,
+                mission_step_code=20,
+                pitch_target_us=1000,
+                cmd_vx_mm_s=-260,
+                cmd_omega_mrad_s=0,
+                imu_yaw_rate_mrad_s=8,
+                max_motor_torque_mNm=1120,
+                stall_counter_ms=450,
+            )
+            srv.observe_telemetry(tel1)
+            srv.observe_telemetry(tel2)
+
+            # Default get_status omits 20Hz samples to stay light; explicit since_tel_seq returns full batch.
+            st_light = client.get_status(since_seq=0)
+            self.assertEqual(st_light["telemetry_samples"], [])
+            self.assertEqual(st_light["telemetry_seq"], 2)
+            self.assertEqual(len(st_light["step_history"]), 2)
+            last_step = st_light["step_history"][-1]
+            self.assertEqual(last_step["cmd_vx_mm_s"], -260)
+            self.assertEqual(last_step["max_motor_torque_mNm"], 1120)
+            self.assertEqual(last_step["stall_counter_ms"], 450)
+            self.assertEqual(last_step["vis_seq"], 41)
+            self.assertEqual(last_step["raw_home_err_mrad"], -125)
+            self.assertEqual(last_step["home_err_mrad"], 110)
+            self.assertEqual(last_step["plan_mode"], "detour_left")
+            self.assertEqual(last_step["corral_g"], 1)
+
+            st_batch = client.get_status(since_seq=2, since_tel_seq=0)
+            self.assertEqual(len(st_batch["telemetry_samples"]), 2)
+            self.assertEqual(st_batch["telemetry_samples"][0]["imu_yaw_rate_mrad_s"], -48)
+            self.assertEqual(st_batch["telemetry_samples"][1]["stall_counter_ms"], 450)
+            st_delta = client.get_status(since_seq=2, since_tel_seq=2)
+            self.assertEqual(st_delta["telemetry_samples"], [])
+
+            # Event raw-JPEG ring captures anomaly with per-reason 1.5s cooldown & zero disk I/O.
+            class _FakeEvtImg:
+                def __init__(self) -> None:
+                    self.to_jpeg_calls = 0
+
+                def to_jpeg(self, quality: int = 80) -> bytes:
+                    _ = quality
+                    self.to_jpeg_calls += 1
+                    return _FAKE_JPEG
+
+            fake_img = _FakeEvtImg()
+            vis_cyan = VisionState(frame_seq=42, camera_view=2, corral_cyan_cnt=1, corral_green_cnt=1)
+            s1 = srv.capture_event_snapshot_if_needed(
+                fake_img, telemetry=tel2, vision_state=vis_cyan, processor=_FakeProc(), now_monotonic=10.0
+            )
+            self.assertEqual(s1, 1)
+            self.assertEqual(fake_img.to_jpeg_calls, 1)
+            # Immediate repeat within 1.5 s cooldown is suppressed!
+            s2 = srv.capture_event_snapshot_if_needed(
+                fake_img, telemetry=tel2, vision_state=vis_cyan, processor=_FakeProc(), now_monotonic=10.4
+            )
+            self.assertIsNone(s2)
+            self.assertEqual(fake_img.to_jpeg_calls, 1)
+            # After cooldown elapses, captures again.
+            s3 = srv.capture_event_snapshot_if_needed(
+                fake_img, telemetry=tel2, vision_state=vis_cyan, processor=_FakeProc(), now_monotonic=12.0
+            )
+            self.assertEqual(s3, 2)
+            self.assertEqual(fake_img.to_jpeg_calls, 2)
+
+            ev_resp = client.get_event_snapshots(since_event_seq=0, limit=4)
+            self.assertTrue(ev_resp["ok"])
+            self.assertEqual(ev_resp["event_snap_seq"], 2)
+            self.assertEqual(len(ev_resp["events"]), 2)
+            self.assertEqual(ev_resp["events"][0]["reason"], "corral_cyan")
+            self.assertEqual(ev_resp["events"][0]["image_bytes"], _FAKE_JPEG)
+            self.assertEqual(ev_resp["events"][0]["vision"]["corral_c"], 1)
+            ev_delta = client.get_event_snapshots(since_event_seq=2, limit=4)
+            self.assertEqual(ev_delta["events"], [])
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":

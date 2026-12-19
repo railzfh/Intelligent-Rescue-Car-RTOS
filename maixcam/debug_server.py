@@ -83,7 +83,13 @@ _VIEW_NAMES = {0: "TR", 1: "FAR", 2: "NEAR"}
 _TARGET_NAMES = {0: "NONE", 1: "GREEN", 2: "BLACK", 3: "ORANGE", 4: "CYAN"}
 _TEAM_NAMES = {0: "UNSET", TEAM_RED: "RED", TEAM_BLUE: "BLUE"}
 _MAX_POST_BYTES = 65536
-_STEP_HISTORY_CAPACITY = 200
+_STEP_HISTORY_CAPACITY = 1000
+_TEL_RING_CAPACITY = 400
+_EVENT_SNAP_CAPACITY = 24
+_EVENT_SNAP_COOLDOWN_S = 1.5
+_EVENT_SNAP_MAX_RETURN = 4
+_ACTIVE_MATCH_STATES = frozenset(range(2, 13))
+_DROP_PRECHECK_ACTIVE_STEPS = frozenset({32, 33, 34, 35})
 
 DRIVE_ACTION_NAMES: Dict[int, str] = {
     0: "IDLE",
@@ -350,6 +356,113 @@ def encode_image_jpeg(img: Any, quality: int = 82) -> bytes:
     return b""
 
 
+def _empty_vision_summary() -> Dict[str, Any]:
+    return {
+        "vis_seq": 0,
+        "vis_view": "TR",
+        "corral_g": 0,
+        "corral_b": 0,
+        "corral_o": 0,
+        "corral_c": 0,
+        "corral_u": 0,
+        "home_err_mrad": 0,
+        "raw_home_err_mrad": 0,
+        "home_bottom_y": 0,
+        "target_err_mrad": 0,
+        "target_bottom_y": 0,
+        "vis_flags": 0,
+        "plan_mode": "",
+    }
+
+
+def build_vision_summary(
+    vision_state: Any,
+    ground_plan: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a compact dict summarizing vision decision context for step/telemetry logs."""
+    if vision_state is None:
+        return _empty_vision_summary()
+    if isinstance(vision_state, dict):
+        vis_seq = int(vision_state.get("frame_seq", 0) or 0)
+        cam_view = int(vision_state.get("camera_view", 0) or 0)
+        vis_view = str(vision_state.get("camera_view_name") or _VIEW_NAMES.get(cam_view, str(cam_view)))
+        corral_g = int(vision_state.get("corral_green_cnt", 0) or 0)
+        corral_b = int(vision_state.get("corral_black_cnt", 0) or 0)
+        corral_o = int(vision_state.get("corral_orange_cnt", 0) or 0)
+        corral_c = int(vision_state.get("corral_cyan_cnt", 0) or 0)
+        corral_u = int(vision_state.get("corral_unknown_cnt", 0) or 0)
+        home_err = int(vision_state.get("home_err_x_mrad", 0) or 0)
+        home_y2 = int(vision_state.get("home_bottom_y", 0) or 0)
+        target_err = int(vision_state.get("target_err_x_mrad", 0) or 0)
+        target_y2 = int(vision_state.get("target_bottom_y", 0) or 0)
+        vis_flags = int(vision_state.get("flags", 0) or 0)
+    else:
+        vis_seq = int(vision_state.frame_seq)
+        vis_view = _VIEW_NAMES.get(int(vision_state.camera_view), str(vision_state.camera_view))
+        corral_g = int(vision_state.corral_green_cnt)
+        corral_b = int(vision_state.corral_black_cnt)
+        corral_o = int(vision_state.corral_orange_cnt)
+        corral_c = int(vision_state.corral_cyan_cnt)
+        corral_u = int(vision_state.corral_unknown_cnt)
+        home_err = int(vision_state.home_err_x_mrad)
+        home_y2 = int(vision_state.home_bottom_y)
+        target_err = int(vision_state.target_err_x_mrad)
+        target_y2 = int(vision_state.target_bottom_y)
+        vis_flags = int(vision_state.flags)
+
+    raw_home_err = home_err
+    plan_mode = ""
+    if isinstance(ground_plan, dict):
+        if ground_plan.get("raw_home_err_mrad") is not None:
+            try:
+                raw_home_err = int(ground_plan["raw_home_err_mrad"])
+            except (TypeError, ValueError):
+                raw_home_err = home_err
+        plan_mode = str(ground_plan.get("mode") or "")
+
+    return {
+        "vis_seq": vis_seq,
+        "vis_view": vis_view,
+        "corral_g": corral_g,
+        "corral_b": corral_b,
+        "corral_o": corral_o,
+        "corral_c": corral_c,
+        "corral_u": corral_u,
+        "home_err_mrad": home_err,
+        "raw_home_err_mrad": raw_home_err,
+        "home_bottom_y": home_y2,
+        "target_err_mrad": target_err,
+        "target_bottom_y": target_y2,
+        "vis_flags": vis_flags,
+        "plan_mode": plan_mode,
+    }
+
+
+def detect_anomaly_event_reason(
+    *,
+    config_locked: bool,
+    mission_state: int,
+    step_code: int,
+    corral_cyan_cnt: int,
+    prev_state: int,
+    prev_step_code: int,
+) -> Optional[str]:
+    """Return a short event tag when an active match hits an anomaly worth preserving as raw JPEG."""
+    if not config_locked or int(mission_state) not in _ACTIVE_MATCH_STATES:
+        return None
+    if int(corral_cyan_cnt) > 0:
+        return "corral_cyan"
+    if int(mission_state) == 6 and int(prev_state) != 6:
+        return "enter_separate"
+    if int(mission_state) == 12 and int(prev_state) != 12:
+        return "enter_escape"
+    if int(step_code) in _DROP_PRECHECK_ACTIVE_STEPS and int(prev_step_code) not in _DROP_PRECHECK_ACTIVE_STEPS:
+        return "drop_precheck"
+    if int(step_code) == 41 and int(prev_step_code) != 41:
+        return "drop_residual"
+    return None
+
+
 def serialize_frame_meta(
     *,
     uptime_ms: int,
@@ -366,6 +479,9 @@ def serialize_frame_meta(
     light_on: bool,
     light_available: bool,
     processor: Any = None,
+    infer_ms: Optional[float] = None,
+    loop_ms: Optional[float] = None,
+    tel_age_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build a JSON-serializable snapshot of detections, vision output, telemetry, and UI."""
     blob_items: List[Dict[str, Any]] = []
@@ -416,6 +532,11 @@ def serialize_frame_meta(
         "timestamp_s": round(time.time(), 3),
         "uptime_ms": int(uptime_ms),
         "fps": round(float(fps), 2),
+        "timing": {
+            "infer_ms": round(float(infer_ms), 2) if infer_ms is not None else None,
+            "loop_ms": round(float(loop_ms), 2) if loop_ms is not None else None,
+            "tel_age_ms": int(tel_age_ms) if tel_age_ms is not None else None,
+        },
         "backend": backend_tag,
         "link": {
             "tag": link_tag,
@@ -480,6 +601,11 @@ def serialize_frame_meta(
             "yaw_deg": round(telemetry.yaw_cdeg / 100.0, 2),
             "vx_mm_s": int(telemetry.vx_mm_s),
             "omega_mrad_s": int(telemetry.omega_mrad_s),
+            "cmd_vx_mm_s": int(telemetry.cmd_vx_mm_s),
+            "cmd_omega_mrad_s": int(telemetry.cmd_omega_mrad_s),
+            "imu_yaw_rate_mrad_s": int(telemetry.imu_yaw_rate_mrad_s),
+            "max_motor_torque_mNm": int(telemetry.max_motor_torque_mNm),
+            "stall_counter_ms": int(telemetry.stall_counter_ms),
             "delivered_green": int(telemetry.delivered_green),
             "delivered_black": int(telemetry.delivered_black),
             "delivered_orange": int(telemetry.delivered_orange),
@@ -630,9 +756,17 @@ class MaixDebugServer:
         self._request_timeout_s = max(0.2, float(request_timeout_s))
         self._lock = threading.Lock()
         self._latest_meta: Optional[Dict[str, Any]] = None
+        self._latest_vision_summary: Dict[str, Any] = _empty_vision_summary()
         self._step_history: List[Dict[str, Any]] = []
         self._step_seq: int = 0
         self._last_step_key: Optional[Tuple[int, int, int, int, int, int]] = None
+        self._tel_ring: List[Dict[str, Any]] = []
+        self._tel_seq: int = 0
+        self._event_snaps: List[Dict[str, Any]] = []
+        self._event_seq: int = 0
+        self._event_last_ts: Dict[str, float] = {}
+        self._event_prev_state: int = 0
+        self._event_prev_step_code: int = 0
         self._snap_waiters: List[_PendingSnapshot] = []
         self._cmd_queue: List[PendingCommand] = []
         self._httpd: Optional[_QuietThreadingHTTPServer] = None
@@ -754,7 +888,19 @@ class MaixDebugServer:
                         since_seq = max(0, int(qs.get("since_seq", ["0"])[0]))
                     except ValueError:
                         since_seq = 0
+                    since_tel_seq: Optional[int] = None
+                    if "since_tel_seq" in qs:
+                        try:
+                            since_tel_seq = max(0, int(qs["since_tel_seq"][0]))
+                        except ValueError:
+                            since_tel_seq = 0
                     meta, step_history, latest_seq = server_ref.get_status_snapshot(since_seq=since_seq)
+                    if since_tel_seq is not None:
+                        tel_samples, latest_tel_seq = server_ref.get_telemetry_samples(since_tel_seq=since_tel_seq)
+                    else:
+                        tel_samples = []
+                        latest_tel_seq = server_ref.latest_telemetry_seq()
+                    latest_event_seq = server_ref.latest_event_snap_seq()
                     self._send_json(
                         200,
                         {
@@ -763,6 +909,33 @@ class MaixDebugServer:
                             "meta": meta,
                             "step_history": step_history,
                             "step_history_seq": latest_seq,
+                            "telemetry_samples": tel_samples,
+                            "telemetry_seq": latest_tel_seq,
+                            "event_snap_seq": latest_event_seq,
+                        },
+                    )
+                    return
+
+                if parsed.path == "/api/event_snapshots":
+                    qs = parse_qs(parsed.query)
+                    since_event_seq = 0
+                    try:
+                        since_event_seq = max(0, int(qs.get("since_event_seq", ["0"])[0]))
+                    except ValueError:
+                        since_event_seq = 0
+                    try:
+                        limit = max(1, min(12, int(qs.get("limit", [str(_EVENT_SNAP_MAX_RETURN)])[0])))
+                    except ValueError:
+                        limit = _EVENT_SNAP_MAX_RETURN
+                    events, latest_event_seq = server_ref.get_event_snapshots(
+                        since_event_seq=since_event_seq, limit=limit
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "event_snap_seq": latest_event_seq,
+                            "events": events,
                         },
                     )
                     return
@@ -890,6 +1063,121 @@ class MaixDebugServer:
                 hist = [item for item in self._step_history if item["seq"] > since_seq]
             return meta, hist, self._step_seq
 
+    def latest_telemetry_seq(self) -> int:
+        with self._lock:
+            return self._tel_seq
+
+    def latest_event_snap_seq(self) -> int:
+        with self._lock:
+            return self._event_seq
+
+    def get_telemetry_samples(self, *, since_tel_seq: int = 0) -> Tuple[List[Dict[str, Any]], int]:
+        with self._lock:
+            if since_tel_seq <= 0:
+                samples = list(self._tel_ring)
+            else:
+                samples = [item for item in self._tel_ring if item["seq"] > since_tel_seq]
+            return samples, self._tel_seq
+
+    def get_event_snapshots(
+        self, *, since_event_seq: int = 0, limit: int = _EVENT_SNAP_MAX_RETURN
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        lim = max(1, int(limit))
+        with self._lock:
+            if since_event_seq <= 0:
+                matched = list(self._event_snaps[-lim:])
+            else:
+                matched = [item for item in self._event_snaps if item["seq"] > since_event_seq][:lim]
+            latest_seq = self._event_seq
+        out: List[Dict[str, Any]] = []
+        for item in matched:
+            raw = item.get("jpeg_bytes") or b""
+            copy = {k: v for k, v in item.items() if k != "jpeg_bytes"}
+            copy["image_jpeg_b64"] = base64.b64encode(raw).decode("ascii")
+            copy["image_bytes"] = len(raw)
+            out.append(copy)
+        return out, latest_seq
+
+    def observe_vision_summary(self, vision_state: VisionState, *, processor: Any = None) -> None:
+        """Keep latest vision trigger context fresh at full vision FPS (< 10 us)."""
+        ground_plan = getattr(processor, "last_ground_plan", None) if processor is not None else None
+        summary = build_vision_summary(vision_state, ground_plan=ground_plan)
+        with self._lock:
+            self._latest_vision_summary = summary
+
+    def capture_event_snapshot_if_needed(
+        self,
+        aligned_img: Any,
+        *,
+        telemetry: Telemetry,
+        vision_state: VisionState,
+        processor: Any = None,
+        quality: int = 82,
+        now_monotonic: Optional[float] = None,
+    ) -> Optional[int]:
+        """In-memory raw-JPEG capture for rare match anomalies (zero flash I/O, per-reason cooldown)."""
+        now_m = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        config_locked = bool(int(telemetry.status_flags) & TEL_FLAG_CONFIG_LOCKED)
+        m_state = int(telemetry.mission_state)
+        step_code = int(telemetry.mission_step_code)
+        cyan_cnt = int(vision_state.corral_cyan_cnt)
+
+        with self._lock:
+            reason = detect_anomaly_event_reason(
+                config_locked=config_locked,
+                mission_state=m_state,
+                step_code=step_code,
+                corral_cyan_cnt=cyan_cnt,
+                prev_state=self._event_prev_state,
+                prev_step_code=self._event_prev_step_code,
+            )
+            self._event_prev_state = m_state
+            self._event_prev_step_code = step_code
+            if reason is None:
+                return None
+            last_t = self._event_last_ts.get(reason, -1e9)
+            if (now_m - last_t) < _EVENT_SNAP_COOLDOWN_S:
+                return None
+            self._event_last_ts[reason] = now_m
+
+        if aligned_img is None:
+            return None
+        jpeg_bytes = encode_image_jpeg(aligned_img, quality=max(20, min(95, int(quality))))
+        if not jpeg_bytes:
+            return None
+
+        ground_plan = getattr(processor, "last_ground_plan", None) if processor is not None else None
+        vis_summary = build_vision_summary(vision_state, ground_plan=ground_plan)
+        step_name, step_func, _ = describe_mission_step(step_code, m_state, int(telemetry.mission_sub_phase))
+        with self._lock:
+            self._event_seq += 1
+            self.jpeg_encode_count += 1
+            seq = self._event_seq
+            self._event_snaps.append(
+                {
+                    "seq": seq,
+                    "reason": reason,
+                    "timestamp_s": round(time.time(), 3),
+                    "uptime_ms": int(telemetry.uptime_ms),
+                    "match_elapsed_ms": int(telemetry.match_elapsed_ms),
+                    "mission_state": m_state,
+                    "mission_state_name": MISSION_STATE_NAMES.get(m_state, f"S{m_state}"),
+                    "mission_sub_phase": int(telemetry.mission_sub_phase),
+                    "mission_step_code": step_code,
+                    "mission_step_name": step_name,
+                    "mission_step_func": step_func,
+                    "yaw_deg": round(float(telemetry.yaw_cdeg) / 100.0, 2),
+                    "pitch_target_us": int(telemetry.pitch_target_us),
+                    "vx_mm_s": int(telemetry.vx_mm_s),
+                    "omega_mrad_s": int(telemetry.omega_mrad_s),
+                    "vision": vis_summary,
+                    "jpeg_bytes": jpeg_bytes,
+                }
+            )
+            if len(self._event_snaps) > _EVENT_SNAP_CAPACITY:
+                del self._event_snaps[:-_EVENT_SNAP_CAPACITY]
+            return seq
+
     def _record_step_locked(
         self,
         *,
@@ -907,6 +1195,11 @@ class MaixDebugServer:
         omega_mrad_s: int,
         yaw_deg: float,
         pitch_target_us: int,
+        cmd_vx_mm_s: int = 0,
+        cmd_omega_mrad_s: int = 0,
+        imu_yaw_rate_mrad_s: int = 0,
+        max_motor_torque_mNm: int = 0,
+        stall_counter_ms: int = 0,
     ) -> None:
         key = (mission_state, sub_phase, step_code, drop_recovery_mode, fault_flags, drop_repush_count)
         if key == self._last_step_key:
@@ -931,6 +1224,7 @@ class MaixDebugServer:
                 prev_copy = dict(prev)
                 prev_copy["duration_ms"] = dt
                 self._step_history[-1] = prev_copy
+        vis = self._latest_vision_summary
         entry = {
             "seq": self._step_seq,
             "timestamp_s": round(time.time(), 3),
@@ -952,8 +1246,27 @@ class MaixDebugServer:
             "fault_flags": int(fault_flags),
             "vx_mm_s": int(vx_mm_s),
             "omega_mrad_s": int(omega_mrad_s),
-            "yaw_deg": round(float(yaw_deg), 1),
+            "cmd_vx_mm_s": int(cmd_vx_mm_s),
+            "cmd_omega_mrad_s": int(cmd_omega_mrad_s),
+            "imu_yaw_rate_mrad_s": int(imu_yaw_rate_mrad_s),
+            "max_motor_torque_mNm": int(max_motor_torque_mNm),
+            "stall_counter_ms": int(stall_counter_ms),
+            "yaw_deg": round(float(yaw_deg), 2),
             "pitch_target_us": int(pitch_target_us),
+            "vis_seq": int(vis["vis_seq"]),
+            "vis_view": str(vis["vis_view"]),
+            "corral_g": int(vis["corral_g"]),
+            "corral_b": int(vis["corral_b"]),
+            "corral_o": int(vis["corral_o"]),
+            "corral_c": int(vis["corral_c"]),
+            "corral_u": int(vis["corral_u"]),
+            "home_err_mrad": int(vis["home_err_mrad"]),
+            "raw_home_err_mrad": int(vis["raw_home_err_mrad"]),
+            "home_bottom_y": int(vis["home_bottom_y"]),
+            "target_err_mrad": int(vis["target_err_mrad"]),
+            "target_bottom_y": int(vis["target_bottom_y"]),
+            "vis_flags": int(vis["vis_flags"]),
+            "plan_mode": str(vis["plan_mode"]),
             "duration_ms": None,
         }
         self._step_history.append(entry)
@@ -961,7 +1274,8 @@ class MaixDebugServer:
             del self._step_history[:-_STEP_HISTORY_CAPACITY]
 
     def observe_telemetry(self, tel: Telemetry) -> None:
-        """Record 20 Hz telemetry step transitions immediately upon UART/USB receipt."""
+        """Record 20 Hz telemetry transitions and ring-buffered continuous samples upon UART/USB receipt."""
+        yaw_deg = round(float(tel.yaw_cdeg) / 100.0, 2)
         with self._lock:
             self._record_step_locked(
                 uptime_ms=int(tel.uptime_ms),
@@ -976,9 +1290,50 @@ class MaixDebugServer:
                 fault_flags=int(tel.fault_flags),
                 vx_mm_s=int(tel.vx_mm_s),
                 omega_mrad_s=int(tel.omega_mrad_s),
-                yaw_deg=float(tel.yaw_cdeg) / 100.0,
+                yaw_deg=yaw_deg,
                 pitch_target_us=int(tel.pitch_target_us),
+                cmd_vx_mm_s=int(tel.cmd_vx_mm_s),
+                cmd_omega_mrad_s=int(tel.cmd_omega_mrad_s),
+                imu_yaw_rate_mrad_s=int(tel.imu_yaw_rate_mrad_s),
+                max_motor_torque_mNm=int(tel.max_motor_torque_mNm),
+                stall_counter_ms=int(tel.stall_counter_ms),
             )
+            self._tel_seq += 1
+            vis = self._latest_vision_summary
+            self._tel_ring.append(
+                {
+                    "seq": self._tel_seq,
+                    "timestamp_s": round(time.time(), 3),
+                    "uptime_ms": int(tel.uptime_ms),
+                    "match_elapsed_ms": int(tel.match_elapsed_ms),
+                    "mission_state": int(tel.mission_state),
+                    "mission_step_code": int(tel.mission_step_code),
+                    "vx_mm_s": int(tel.vx_mm_s),
+                    "omega_mrad_s": int(tel.omega_mrad_s),
+                    "cmd_vx_mm_s": int(tel.cmd_vx_mm_s),
+                    "cmd_omega_mrad_s": int(tel.cmd_omega_mrad_s),
+                    "imu_yaw_rate_mrad_s": int(tel.imu_yaw_rate_mrad_s),
+                    "max_motor_torque_mNm": int(tel.max_motor_torque_mNm),
+                    "stall_counter_ms": int(tel.stall_counter_ms),
+                    "yaw_deg": yaw_deg,
+                    "pitch_target_us": int(tel.pitch_target_us),
+                    "status_flags": int(tel.status_flags),
+                    "fault_flags": int(tel.fault_flags),
+                    "vis_seq": int(vis["vis_seq"]),
+                    "vis_view": str(vis["vis_view"]),
+                    "raw_home_err_mrad": int(vis["raw_home_err_mrad"]),
+                    "home_err_mrad": int(vis["home_err_mrad"]),
+                    "home_bottom_y": int(vis["home_bottom_y"]),
+                    "target_err_mrad": int(vis["target_err_mrad"]),
+                    "target_bottom_y": int(vis["target_bottom_y"]),
+                    "corral_g": int(vis["corral_g"]),
+                    "corral_c": int(vis["corral_c"]),
+                    "plan_mode": str(vis["plan_mode"]),
+                    "vis_flags": int(vis["vis_flags"]),
+                }
+            )
+            if len(self._tel_ring) > _TEL_RING_CAPACITY:
+                del self._tel_ring[:-_TEL_RING_CAPACITY]
 
     @property
     def has_snapshot_waiters(self) -> bool:
@@ -1037,6 +1392,13 @@ class MaixDebugServer:
     def publish_frame(self, aligned_img: Any, meta: Dict[str, Any]) -> None:
         with self._lock:
             self._latest_meta = meta
+            if isinstance(meta, dict):
+                vis_dict = meta.get("vision_state")
+                if isinstance(vis_dict, dict):
+                    self._latest_vision_summary = build_vision_summary(
+                        vis_dict,
+                        ground_plan=meta.get("ground_plan") if isinstance(meta.get("ground_plan"), dict) else None,
+                    )
             tel_dict = meta.get("telemetry") if isinstance(meta, dict) else None
             if isinstance(tel_dict, dict):
                 self._record_step_locked(
@@ -1054,6 +1416,11 @@ class MaixDebugServer:
                     omega_mrad_s=int(tel_dict.get("omega_mrad_s", 0)),
                     yaw_deg=float(tel_dict.get("yaw_deg", 0.0)),
                     pitch_target_us=int(tel_dict.get("pitch_target_us", 0)),
+                    cmd_vx_mm_s=int(tel_dict.get("cmd_vx_mm_s", 0)),
+                    cmd_omega_mrad_s=int(tel_dict.get("cmd_omega_mrad_s", 0)),
+                    imu_yaw_rate_mrad_s=int(tel_dict.get("imu_yaw_rate_mrad_s", 0)),
+                    max_motor_torque_mNm=int(tel_dict.get("max_motor_torque_mNm", 0)),
+                    stall_counter_ms=int(tel_dict.get("stall_counter_ms", 0)),
                 )
             if not self._snap_waiters:
                 return
