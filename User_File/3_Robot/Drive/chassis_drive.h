@@ -62,9 +62,12 @@ public:
     bool Is_Motion_Done() const { return Motion_Done; }
     bool Is_Motion_Aborted() const { return Motion_Aborted; }
     bool Is_Stalled() const { return Stalled; }
+    uint32_t Get_Stall_Counter_Ms() const { return Stall_Counter_Ms; }
     float Get_Travelled_M() const { return Travelled_M; }
     float Get_Linear_Speed_Mps(const std::array<float, 2> &speed) const;
     float Get_Angular_Speed_Rad_S(const std::array<float, 2> &speed) const;
+    float Get_Target_Linear_Mps() const;
+    float Get_Target_Angular_Rad_S() const;
 
 private:
     bool Config_Valid() const;

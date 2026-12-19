@@ -234,6 +234,11 @@ size_t Rescue_Encode_Telemetry(uint8_t seq, const Struct_Rescue_Telemetry &msg,
     payload[32] = msg.drop_repush_count;
     payload[33] = msg.drop_recovery_mode;
     Write_U16_LE(payload + 34, msg.pitch_target_us);
+    Write_I16_LE(payload + 36, msg.cmd_vx_mm_s);
+    Write_I16_LE(payload + 38, msg.cmd_omega_mrad_s);
+    Write_I16_LE(payload + 40, msg.imu_yaw_rate_mrad_s);
+    Write_U16_LE(payload + 42, msg.max_motor_torque_mNm);
+    Write_U16_LE(payload + 44, msg.stall_counter_ms);
     return Rescue_Build_Frame(RESCUE_MSG_TELEMETRY, seq, payload, sizeof(payload), out_buf, out_capacity);
 }
 
@@ -241,6 +246,7 @@ bool Rescue_Decode_Telemetry(const Struct_Rescue_Frame &frame, Struct_Rescue_Tel
 {
     if (frame.msg_type != RESCUE_MSG_TELEMETRY ||
         (frame.payload_len != RESCUE_PAYLOAD_LEN_TELEMETRY &&
+         frame.payload_len != RESCUE_PAYLOAD_LEN_TELEMETRY_V2_STEP &&
          frame.payload_len != RESCUE_PAYLOAD_LEN_TELEMETRY_V2_LEGACY))
     {
         return false;
@@ -262,7 +268,7 @@ bool Rescue_Decode_Telemetry(const Struct_Rescue_Frame &frame, Struct_Rescue_Tel
     out.delivered_black = p[25];
     out.delivered_orange = p[26];
     out.max_materials_per_trip = p[27];
-    if (frame.payload_len == RESCUE_PAYLOAD_LEN_TELEMETRY)
+    if (frame.payload_len >= RESCUE_PAYLOAD_LEN_TELEMETRY_V2_STEP)
     {
         out.mission_sub_phase = p[28];
         out.mission_step_code = p[29];
@@ -281,6 +287,22 @@ bool Rescue_Decode_Telemetry(const Struct_Rescue_Frame &frame, Struct_Rescue_Tel
         out.drop_repush_count = 0U;
         out.drop_recovery_mode = 0U;
         out.pitch_target_us = 0U;
+    }
+    if (frame.payload_len == RESCUE_PAYLOAD_LEN_TELEMETRY)
+    {
+        out.cmd_vx_mm_s = Read_I16_LE(p + 36);
+        out.cmd_omega_mrad_s = Read_I16_LE(p + 38);
+        out.imu_yaw_rate_mrad_s = Read_I16_LE(p + 40);
+        out.max_motor_torque_mNm = Read_U16_LE(p + 42);
+        out.stall_counter_ms = Read_U16_LE(p + 44);
+    }
+    else
+    {
+        out.cmd_vx_mm_s = 0;
+        out.cmd_omega_mrad_s = 0;
+        out.imu_yaw_rate_mrad_s = 0;
+        out.max_motor_torque_mNm = 0U;
+        out.stall_counter_ms = 0U;
     }
     return true;
 }

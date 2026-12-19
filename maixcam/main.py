@@ -695,13 +695,22 @@ def run_maixcam(config_path: Path | None = None) -> None:
             else:
                 effective_gate_settle_gen = 0
 
+            perf_fn = getattr(time, "perf_counter", None)
+            infer_t0 = perf_fn() if perf_fn is not None else None
             blobs, aligned_img, frame_ready = extractor.extract(img)
+            infer_ms = (
+                (perf_fn() - infer_t0) * 1000.0
+                if (perf_fn is not None and infer_t0 is not None)
+                else None
+            )
             if not frame_ready:
                 # Cold-start priming frame under YOLO dual_buff=True; wait for aligned frame.
                 continue
 
             loop_dt = max(1e-3, now_s - last_loop_s)
             last_loop_s = now_s
+            loop_ms = loop_dt * 1000.0
+            tel_age_ms = max(0, int((now_s - last_tel_s) * 1000.0)) if last_tel_s > 0.0 else None
             inst_fps = 1.0 / loop_dt
             fps_ema = inst_fps if fps_ema <= 0.0 else (0.85 * fps_ema + 0.15 * inst_fps)
 
@@ -728,6 +737,16 @@ def run_maixcam(config_path: Path | None = None) -> None:
                 now_ms=uptime_ms,
             )
 
+            if debug_server is not None:
+                debug_server.observe_vision_summary(vision_state, processor=processor)
+                debug_server.capture_event_snapshot_if_needed(
+                    aligned_img,
+                    telemetry=telemetry,
+                    vision_state=vision_state,
+                    processor=processor,
+                    now_monotonic=now_s,
+                )
+
             # 3. Poll touchscreen (locked automatically once MC02 confirms launch).
             tx, ty, pressed = ts.read()
             touch_evt = ui.handle_touch(tx, ty, bool(pressed), telemetry)
@@ -750,6 +769,9 @@ def run_maixcam(config_path: Path | None = None) -> None:
                         light_on=fill_light.is_on,
                         light_available=fill_light.available,
                         processor=processor,
+                        infer_ms=infer_ms,
+                        loop_ms=loop_ms,
+                        tel_age_ms=tel_age_ms,
                     )
                     debug_server.publish_frame(aligned_img, debug_meta)
 

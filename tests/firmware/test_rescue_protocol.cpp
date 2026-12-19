@@ -67,13 +67,14 @@ static void Test_Roundtrip_All_Messages()
         assert(rx.corral_green_cnt == 1U && rx.confidence == 92U);
     }
 
-    // 4. Telemetry (full 36 B extended payload + 28 B legacy decode compatibility)
+    // 4. Telemetry (full 46 B extended payload + 36 B & 28 B legacy decode compatibility)
     {
         const Struct_Rescue_Telemetry tx{
             50000U, 12345U, 10U, RESCUE_TEAM_RED, 2U, RESCUE_MODE_COMPETITION,
             static_cast<uint16_t>(TEL_FLAG_CONFIG_LOCKED | TEL_FLAG_BATTERY_OK | TEL_FLAG_FIRST_GREEN_UNLOCKED),
             0U, 24120U, -12345, -120, 450, 2U, 1U, 1U, 3U,
-            2U, MISSION_STEP_DROP_PUSHING, 3U, 2U, 1U, 1U, 1310U};
+            2U, MISSION_STEP_DROP_PUSHING, 3U, 2U, 1U, 1U, 1310U,
+            -135, 520, 488, 1185U, 340U};
         const size_t n = Rescue_Encode_Telemetry(42U, tx, buf, sizeof(buf));
         assert(n == RESCUE_PROTO_HEADER_LEN + RESCUE_PAYLOAD_LEN_TELEMETRY + RESCUE_PROTO_CRC_LEN);
         bool got = false;
@@ -90,17 +91,33 @@ static void Test_Roundtrip_All_Messages()
         assert(rx.mission_sub_phase == 2U && rx.mission_step_code == MISSION_STEP_DROP_PUSHING);
         assert(rx.drive_action == 3U && rx.step_progress == 2U);
         assert(rx.drop_repush_count == 1U && rx.drop_recovery_mode == 1U && rx.pitch_target_us == 1310U);
+        assert(rx.cmd_vx_mm_s == -135 && rx.cmd_omega_mrad_s == 520 && rx.imu_yaw_rate_mrad_s == 488);
+        assert(rx.max_motor_torque_mNm == 1185U && rx.stall_counter_ms == 340U);
 
-        // Legacy 28 B telemetry payload (prefix of 36 B) still decodes cleanly with zeroed step fields.
+        // 36 B intermediate telemetry payload decodes step fields and zeroes the 5 chassis diag fields.
+        Struct_Rescue_Frame step_frame = frame;
+        step_frame.payload_len = RESCUE_PAYLOAD_LEN_TELEMETRY_V2_STEP;
+        Struct_Rescue_Telemetry rx_step{};
+        rx_step.cmd_vx_mm_s = 999;
+        rx_step.max_motor_torque_mNm = 999U;
+        rx_step.stall_counter_ms = 999U;
+        assert(Rescue_Decode_Telemetry(step_frame, rx_step));
+        assert(rx_step.mission_step_code == MISSION_STEP_DROP_PUSHING && rx_step.pitch_target_us == 1310U);
+        assert(rx_step.cmd_vx_mm_s == 0 && rx_step.cmd_omega_mrad_s == 0 && rx_step.imu_yaw_rate_mrad_s == 0);
+        assert(rx_step.max_motor_torque_mNm == 0U && rx_step.stall_counter_ms == 0U);
+
+        // Legacy 28 B telemetry payload (prefix of 46 B) still decodes cleanly with zeroed extended fields.
         Struct_Rescue_Frame legacy_frame = frame;
         legacy_frame.payload_len = RESCUE_PAYLOAD_LEN_TELEMETRY_V2_LEGACY;
         Struct_Rescue_Telemetry rx_legacy{};
         rx_legacy.mission_step_code = MISSION_STEP_FAULT_STOP;
         rx_legacy.pitch_target_us = 1999U;
+        rx_legacy.stall_counter_ms = 555U;
         assert(Rescue_Decode_Telemetry(legacy_frame, rx_legacy));
         assert(rx_legacy.uptime_ms == 50000U && rx_legacy.max_materials_per_trip == 3U);
         assert(rx_legacy.mission_sub_phase == 0U && rx_legacy.mission_step_code == MISSION_STEP_NONE);
         assert(rx_legacy.drive_action == 0U && rx_legacy.step_progress == 0U && rx_legacy.pitch_target_us == 0U);
+        assert(rx_legacy.cmd_vx_mm_s == 0 && rx_legacy.max_motor_torque_mNm == 0U && rx_legacy.stall_counter_ms == 0U);
     }
 }
 
