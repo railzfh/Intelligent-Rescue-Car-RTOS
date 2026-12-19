@@ -550,7 +550,35 @@ loaded = load_snapshot_bundle(saved)
 assert len(loaded["meta"]["blobs"]) == 3
 
 snap_far = dict(snap)
-snap_far["meta"] = dict(snap["meta"], telemetry=dict(snap["meta"]["telemetry"], camera_near=False))
+snap_far["meta"] = dict(
+    snap["meta"],
+    telemetry=dict(snap["meta"]["telemetry"], camera_near=False),
+    ground_plan={{
+        "mode": "detour_left",
+        "raw_home_err_mrad": 30,
+        "planned_home_err_mrad": 142,
+        "entry_normal_deg": -15.0,
+        "hard_clear": True,
+        "soft_clear": True,
+        "home_px": [150.0, 90.0],
+        "standoff_px": [132.0, 130.0],
+        "lookahead_px": [125.0, 152.0],
+        "path_px": [[154.0, 220.0], [125.0, 152.0], [132.0, 130.0], [150.0, 90.0]],
+        "obstacles": [
+            {{
+                "dx": 52.0, "dy": 0.0, "r_cm": 22.0, "kind": "cyan", "hard": True,
+                "px": [151.0, 120.0],
+                "edge_px": [[120.0, 118.0], [151.0, 102.0], [182.0, 118.0], [151.0, 145.0]],
+            }},
+            {{
+                "dx": 65.0, "dy": -18.0, "r_cm": 18.0, "kind": "green", "hard": False,
+                "px": [196.0, 100.0],
+                "edge_px": [[175.0, 98.0], [196.0, 88.0], [218.0, 98.0], [196.0, 112.0]],
+            }},
+        ],
+    }},
+)
+assert win.chk_ground_plan.isChecked()
 win.apply_snapshot(snap_far)
 qimg = win.canvas.render_overlay_qimage(scale=2)
 assert not qimg.isNull() and qimg.width() == 640 and qimg.height() == 448
@@ -558,6 +586,9 @@ assert win.canvas.render_overlay_png_bytes().startswith(b"\\x89PNG")
 assert win.chk_auto_record.isChecked()
 assert win._video_dir.is_relative_to(Path({tmp!r}))
 assert not win._recorder.is_recording
+win.chk_ground_plan.setChecked(False)
+assert win.canvas.render_overlay_png_bytes().startswith(b"\\x89PNG")
+win.chk_ground_plan.setChecked(True)
 
 snap["meta"]["telemetry"]["config_locked"] = True
 win.apply_snapshot(snap)

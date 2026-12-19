@@ -1242,6 +1242,23 @@ static void Test_Home_Runway_Alignment_With_BMI088_Heading()
             const float expect_mv = 0.08f + 1.60f * (0.12f - 0.07f);
             assert(std::fabs(out_mv.angular_rad_s - expect_mv) < 1e-3f);
         }
+        // 4. VIS_FLAG_HOME_PLANNED zeroes out STM32's old runway bias; clearing it restores the bias.
+        {
+            Mission_Harness hp;
+            setup_at_find_home(hp, RESCUE_TEAM_RED, 1U, -half_pi);
+            hp.in.heading_rad = half_pi + 0.785398f; // +45 deg oblique: old runway bias would be +0.30 rad
+            assert(hp.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 83U, 0));
+            (void)hp.tick(40U); // FIND_HOME -> APPROACH_HOME
+            assert(hp.m.Get_State() == MISSION_APPROACH_HOME);
+            const auto out_planned = hp.tick(40U);
+            assert(out_planned.drive_action == DRIVE_ACTION_VELOCITY);
+            assert(out_planned.angular_rad_s == 0.0f && out_planned.linear_mps > 0.14f);
+
+            // Clearing VIS_FLAG_HOME_PLANNED restores STM32's old runway alignment bias immediately.
+            assert(hp.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 0));
+            const auto out_unplanned = hp.tick(40U);
+            assert(out_unplanned.drive_action == DRIVE_ACTION_VELOCITY && out_unplanned.angular_rad_s > 0.20f);
+        }
     }
 
     // 3. Closed-loop 2D kinematic approach simulation: oblique 45 deg approaches converge toward perpendicular

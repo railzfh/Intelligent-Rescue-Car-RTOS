@@ -38,7 +38,7 @@ from tools.match_recorder import (
 )
 
 from PyQt6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -172,13 +172,23 @@ class VisionCanvasWidget(QWidget):
         self._show_rois = True
         self._show_divider = True
         self._show_guides = True
+        self._show_ground_plan = True
         self._last_draw_rect = QRectF()
 
-    def set_layers(self, *, boxes: bool, rois: bool, divider: bool, guides: bool) -> None:
+    def set_layers(
+        self,
+        *,
+        boxes: bool,
+        rois: bool,
+        divider: bool,
+        guides: bool,
+        ground_plan: bool = True,
+    ) -> None:
         self._show_boxes = boxes
         self._show_rois = rois
         self._show_divider = divider
         self._show_guides = guides
+        self._show_ground_plan = ground_plan
         self.update()
 
     def set_selected_blob(self, index: int) -> None:
@@ -330,6 +340,84 @@ class VisionCanvasWidget(QWidget):
                 painter.setPen(QColor(255, 255, 255))
                 painter.drawText(QPointF(0.5 * (r.left() + div_px) - 12.0, mid_y), left_lbl)
                 painter.drawText(QPointF(0.5 * (div_px + r.right()) - 12.0, mid_y), right_lbl)
+
+        # 4. FAR-view ground-plane homography local path plan overlay
+        ground_plan = self._meta.get("ground_plan")
+        if self._show_ground_plan and (not near_active) and isinstance(ground_plan, dict):
+            painter.save()
+            painter.setClipRect(rect)
+
+            # 4a. Inflated ground obstacle rings (hard: cyan/red dashed; soft: amber dashed)
+            for obs in ground_plan.get("obstacles") or []:
+                edge_px = obs.get("edge_px") or []
+                if len(edge_px) < 3:
+                    continue
+                kind = str(obs.get("kind", ""))
+                is_hard = bool(obs.get("hard", kind in ("cyan", "opponent")))
+                if kind == "cyan":
+                    ring_pen = QPen(QColor(0, 229, 255, 225), 1.8, Qt.PenStyle.DashLine)
+                    ring_fill = QColor(255, 71, 87, 38)
+                elif is_hard:
+                    ring_pen = QPen(QColor(255, 71, 87, 225), 1.8, Qt.PenStyle.DashLine)
+                    ring_fill = QColor(255, 71, 87, 42)
+                else:
+                    ring_pen = QPen(QColor(245, 158, 11, 210), 1.5, Qt.PenStyle.DashLine)
+                    ring_fill = QColor(245, 158, 11, 30)
+                poly = QPolygonF([QPointF(map_x(float(pt[0])), map_y(float(pt[1]))) for pt in edge_px])
+                painter.setPen(ring_pen)
+                painter.setBrush(ring_fill)
+                painter.drawPolygon(poly)
+
+            # 4b. Planned ground polyline curve (bright lime-green thick line)
+            path_px = ground_plan.get("path_px") or []
+            if len(path_px) >= 2:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor(132, 255, 0, 235), 2.8, Qt.PenStyle.SolidLine))
+                path_poly = QPolygonF([QPointF(map_x(float(pt[0])), map_y(float(pt[1]))) for pt in path_px])
+                painter.drawPolyline(path_poly)
+
+            # 4c. Stand-off point marker (magenta diamond)
+            so_px = ground_plan.get("standoff_px")
+            if isinstance(so_px, (list, tuple)) and len(so_px) == 2:
+                sx_pt = map_x(float(so_px[0]))
+                sy_pt = map_y(float(so_px[1]))
+                d_rad = 6.0
+                diamond = QPolygonF(
+                    [
+                        QPointF(sx_pt, sy_pt - d_rad),
+                        QPointF(sx_pt + d_rad, sy_pt),
+                        QPointF(sx_pt, sy_pt + d_rad),
+                        QPointF(sx_pt - d_rad, sy_pt),
+                    ]
+                )
+                painter.setPen(QPen(QColor(255, 255, 255, 230), 1.4))
+                painter.setBrush(QColor(232, 121, 249, 230))
+                painter.drawPolygon(diamond)
+
+            # 4d. Pure Pursuit lookahead target dot (yellow circle)
+            la_px = ground_plan.get("lookahead_px")
+            if isinstance(la_px, (list, tuple)) and len(la_px) == 2:
+                lx_pt = map_x(float(la_px[0]))
+                ly_pt = map_y(float(la_px[1]))
+                painter.setPen(QPen(QColor(15, 23, 42, 230), 1.5))
+                painter.setBrush(QColor(250, 204, 21, 245))
+                painter.drawEllipse(QPointF(lx_pt, ly_pt), 5.0, 5.0)
+
+            # 4e. Compact top-left status badge
+            mode = str(ground_plan.get("mode", "direct"))
+            plan_err = int(ground_plan.get("planned_home_err_mrad", 0) or 0)
+            raw_err = int(ground_plan.get("raw_home_err_mrad", 0) or 0)
+            hard_clear = bool(ground_plan.get("hard_clear", True))
+            badge = f"PLAN: {mode} | err {plan_err:+d}mrad (raw {raw_err:+d})"
+            badge_font = QFont("Consolas", 9, QFont.Weight.Bold)
+            painter.setFont(badge_font)
+            badge_w = max(140.0, float(painter.fontMetrics().horizontalAdvance(badge)) + 12.0)
+            badge_rect = QRectF(ox + 6.0, oy + 6.0, badge_w, 18.0)
+            painter.fillRect(badge_rect, QColor(12, 16, 24, 205))
+            badge_col = QColor(132, 255, 0) if hard_clear else QColor(248, 113, 113)
+            painter.setPen(badge_col)
+            painter.drawText(QPointF(ox + 12.0, oy + 19.0), badge)
+            painter.restore()
 
     def paintEvent(self, event) -> None:
         _ = event
@@ -687,7 +775,9 @@ class MaixCamGuiWindow(QMainWindow):
         self.chk_divider.setChecked(True)
         self.chk_guides = QCheckBox("中心准星")
         self.chk_guides.setChecked(True)
-        for chk in (self.chk_boxes, self.chk_rois, self.chk_divider, self.chk_guides):
+        self.chk_ground_plan = QCheckBox("地面规划")
+        self.chk_ground_plan.setChecked(True)
+        for chk in (self.chk_boxes, self.chk_rois, self.chk_divider, self.chk_guides, self.chk_ground_plan):
             chk.toggled.connect(self._sync_canvas_layers)
             tb2.addWidget(chk)
         tb2.addStretch(1)
@@ -1389,6 +1479,7 @@ class MaixCamGuiWindow(QMainWindow):
             rois=self.chk_rois.isChecked(),
             divider=self.chk_divider.isChecked(),
             guides=self.chk_guides.isChecked(),
+            ground_plan=self.chk_ground_plan.isChecked(),
         )
 
     def _on_cursor_moved(self, px_x: float, px_y: float, bearing_mrad: int) -> None:

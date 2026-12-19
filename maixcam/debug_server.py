@@ -63,8 +63,8 @@ from .protocol import (
     VIS_FLAG_DROP_BASELINE_READY,
     VIS_FLAG_DROP_CONFIRMED,
     VIS_FLAG_DROP_PATH_CLEAR,
-    VIS_FLAG_GATE_OPEN_SETTLED_ACK,
     VIS_FLAG_HOME_HALF_MATCH,
+    VIS_FLAG_HOME_PLANNED,
     VIS_FLAG_HOME_VALID,
     VIS_FLAG_MOTION_STALLED,
     VIS_FLAG_OPPONENT_NEAR,
@@ -249,7 +249,7 @@ _VIS_FLAG_BITS = (
     (VIS_FLAG_REAR_CLEAR, "REAR_CLEAR"),
     (VIS_FLAG_MOTION_STALLED, "MOTION_STALLED"),
     (VIS_FLAG_DROP_PATH_CLEAR, "DROP_PATH_CLEAR"),
-    (VIS_FLAG_GATE_OPEN_SETTLED_ACK, "GATE_OPEN_SETTLED_ACK"),
+    (VIS_FLAG_HOME_PLANNED, "HOME_PLANNED"),
     (VIS_FLAG_DROP_BASELINE_READY, "DROP_BASELINE_READY"),
 )
 
@@ -290,6 +290,11 @@ TUNABLE_CONFIG_KEYS = frozenset(
         "corral_align_half_w_px",
         "ramp_home_max_gap_px",
         "zone_inside_sat_th",
+        "ground_planner_enabled",
+        "ground_hazard_inflate_cm",
+        "ground_block_inflate_cm",
+        "ground_standoff_cm",
+        "ground_lookahead_cm",
         "near_corral_roi",
         "near_sweep_roi",
         "near_drop_roi",
@@ -514,12 +519,17 @@ def serialize_frame_meta(
             "bench_camera_near": bool(ui.bench_camera_near),
         },
         "blobs": blob_items,
+        "ground_plan": getattr(processor, "last_ground_plan", None),
     }
 
 
 _FLOAT_CONFIG_KEYS = frozenset(
     {
         "zone_inside_sat_th",
+        "ground_hazard_inflate_cm",
+        "ground_block_inflate_cm",
+        "ground_standoff_cm",
+        "ground_lookahead_cm",
         "yolo_conf_th",
         "yolo_hazard_conf_th",
         "yolo_opponent_conf_th",
