@@ -112,7 +112,7 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 
 > 仅在 `MISSION_PRE_MATCH` 且 `run_mode == RESCUE_MODE_BENCH_STRAIGHT` 时接收；正式比赛模式下会被直接忽略。
 
-### 4.5 `0x81 MSG_TELEMETRY`（36 B，`<IIBBBBHHHhhhBBBBBBBBBBH`；向后兼容解码 28 B 旧帧）
+### 4.5 `0x81 MSG_TELEMETRY`（46 B，`<IIBBBBHHHhhhBBBBBBBBBBHhhhHH`；向后兼容解码 36 B / 28 B 旧帧）
 
 | 偏移 | 类型 | 字段 | 说明 |
 | --- | --- | --- | --- |
@@ -139,8 +139,13 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `32` | `uint8` | `drop_repush_count` | 本趟卸货残留累计复推次数 |
 | `33` | `uint8` | `drop_recovery_mode` | 卸货残留分级恢复模式（`0=NORMAL, 1=REPUSH, 2=REPOSITION, 3=RELOCATE`） |
 | `34..35` | `uint16` | `pitch_target_us` | 当前俯仰舵机目标脉宽（µs，如 `1310 / 1145 / 1000`） |
+| `36..37` | `int16` | `cmd_vx_mm_s` | 底盘当前期望线速度指令（mm/s，夹紧 `[-32000, 32000]`；速度模式为 `Cmd_Linear_Mps`，定距/停稳为轮目标等效线速） |
+| `38..39` | `int16` | `cmd_omega_mrad_s` | 底盘当前期望角速度指令（mrad/s，夹紧 `[-32000, 32000]`；速度模式为 `Cmd_Angular_Rad_S`，定距/转向/停稳为轮目标等效角速） |
+| `40..41` | `int16` | `imu_yaw_rate_mrad_s` | BMI088 实测 Z 轴角速度（mrad/s，左转为正；姿态无效时置 `0`） |
+| `42..43` | `uint16` | `max_motor_torque_mNm` | 左右 M2006 当前周期峰值输出扭矩（mNm，例如 `1200` 对应 `1.2 Nm` 上限；与堵转检测一致） |
+| `44..45` | `uint16` | `stall_counter_ms` | 底盘机械堵转累计时长（ms，上限夹紧 `65535`，对应 `1200 ms` 堵转阈值） |
 
-> 扩展字段（偏移 `28..35`）严格追加在原 `28 B` 载荷之后；C++ 与 Python 解码器均兼容旧版 `28 B` 帧（缺省补 `0`），防止单端临时未升级时遥测断链。
+> 扩展字段严格按代数向后追加（`28 B → 36 B → 46 B`，仍在 `RESCUE_PROTO_MAX_PAYLOAD = 64 B` 内）；C++ 与 Python 解码器均兼容三代载荷长度（缺省补 `0`），防止单端临时未升级时遥测断链。
 
 ---
 

@@ -143,6 +143,11 @@ class MaixcamProtocolTest(unittest.TestCase):
             drop_repush_count=1,
             drop_recovery_mode=1,
             pitch_target_us=1000,
+            cmd_vx_mm_s=-95,
+            cmd_omega_mrad_s=500,
+            imu_yaw_rate_mrad_s=465,
+            max_motor_torque_mNm=980,
+            stall_counter_ms=245,
         )
         valid = encode_telemetry(77, tel)
         bad = bytearray(valid)
@@ -158,6 +163,17 @@ class MaixcamProtocolTest(unittest.TestCase):
         decoded = decode_telemetry(frames[0])
         self.assertEqual(decoded, tel)
 
+        # 36-byte step-only payload prefix decodes cleanly with zeroed chassis diag fields.
+        step_frame = type(frames[0])(msg_type=frames[0].msg_type, seq=frames[0].seq, payload=frames[0].payload[:36])
+        decoded_step = decode_telemetry(step_frame)
+        self.assertIsNotNone(decoded_step)
+        assert decoded_step is not None
+        self.assertEqual(decoded_step.mission_step_code, 19)
+        self.assertEqual(decoded_step.pitch_target_us, 1000)
+        self.assertEqual(decoded_step.cmd_vx_mm_s, 0)
+        self.assertEqual(decoded_step.max_motor_torque_mNm, 0)
+        self.assertEqual(decoded_step.stall_counter_ms, 0)
+
         # Legacy 28-byte telemetry payload prefix still decodes cleanly with zero defaults.
         legacy_frame = type(frames[0])(msg_type=frames[0].msg_type, seq=frames[0].seq, payload=frames[0].payload[:28])
         decoded_legacy = decode_telemetry(legacy_frame)
@@ -166,6 +182,7 @@ class MaixcamProtocolTest(unittest.TestCase):
         self.assertEqual(decoded_legacy.uptime_ms, 123456)
         self.assertEqual(decoded_legacy.mission_step_code, 0)
         self.assertEqual(decoded_legacy.pitch_target_us, 0)
+        self.assertEqual(decoded_legacy.stall_counter_ms, 0)
 
     def test_cross_language_cpp_python_frame_compatibility(self) -> None:
         if shutil.which("g++") is None:
@@ -228,6 +245,11 @@ int main() {
     tel.drop_repush_count = 2;
     tel.drop_recovery_mode = 2;
     tel.pitch_target_us = 1310;
+    tel.cmd_vx_mm_s = 140;
+    tel.cmd_omega_mrad_s = -500;
+    tel.imu_yaw_rate_mrad_s = -472;
+    tel.max_motor_torque_mNm = 1120;
+    tel.stall_counter_ms = 615;
     PrintHex(buf, Rescue_Encode_Telemetry(88, tel, buf, sizeof(buf)));
     return 0;
 }
@@ -295,6 +317,11 @@ int main() {
                 drop_repush_count=2,
                 drop_recovery_mode=2,
                 pitch_target_us=1310,
+                cmd_vx_mm_s=140,
+                cmd_omega_mrad_s=-500,
+                imu_yaw_rate_mrad_s=-472,
+                max_motor_torque_mNm=1120,
+                stall_counter_ms=615,
             ),
         )
         self.assertEqual(cpp_vis_bytes, py_vis_bytes)
@@ -306,7 +333,13 @@ int main() {
         self.assertEqual(decode_vision_state(decoded_frames[0]).target_err_x_mrad, -245)
         self.assertEqual(decode_vision_state(decoded_frames[0]).target_bottom_y, 212)
         self.assertEqual(decode_vision_state(decoded_frames[0]).home_bottom_y, 198)
-        self.assertEqual(decode_telemetry(decoded_frames[1]).yaw_cdeg, -9050)
+        dec_tel = decode_telemetry(decoded_frames[1])
+        self.assertEqual(dec_tel.yaw_cdeg, -9050)
+        self.assertEqual(dec_tel.cmd_vx_mm_s, 140)
+        self.assertEqual(dec_tel.cmd_omega_mrad_s, -500)
+        self.assertEqual(dec_tel.imu_yaw_rate_mrad_s, -472)
+        self.assertEqual(dec_tel.max_motor_torque_mNm, 1120)
+        self.assertEqual(dec_tel.stall_counter_ms, 615)
 
         # Legacy v1 (0x01) frame carrying valid CRC16 must be rejected so mm/pixel frames never mix.
         legacy = bytearray(py_vis_bytes)

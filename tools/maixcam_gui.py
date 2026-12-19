@@ -7,7 +7,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import csv
 from datetime import datetime
 import json
 import os
@@ -34,6 +33,8 @@ from tools.match_recorder import (
     DEFAULT_VIDEO_DIR,
     MatchVideoRecorder,
     compose_video_frame_bgr,
+    detect_meta_anomaly_reason,
+    export_step_timeline_csv,
     is_match_active,
 )
 
@@ -517,6 +518,7 @@ class MaixCamGuiWindow(QMainWindow):
             self._video_dir = DEFAULT_VIDEO_DIR
         self._recorder = MatchVideoRecorder(self._video_dir, max_videos=10, fps=5.0, frame_size=(640, 512))
         self._rec_start_failed = False
+        self._cached_device_config: Optional[Dict[str, Any]] = None
         self._last_meta: Dict[str, Any] = {}
         self._latest_snapshot: Optional[Dict[str, Any]] = None
         self._inflight: set[str] = set()
@@ -528,6 +530,14 @@ class MaixCamGuiWindow(QMainWindow):
         self._timeline_last_seq: int = 0
         self._timeline_last_fallback_key: Optional[Tuple[Any, ...]] = None
         self._timeline_local_seq: int = 0
+        self._tel_ring_last_seq: int = 0
+        self._last_seen_tel_seq: int = 0
+        self._event_snap_last_seq: int = 0
+        self._last_seen_event_seq: int = 0
+        self._rec_timeline_start_seq: int = 0
+        self._rec_prev_state: int = 0
+        self._rec_prev_step_code: int = 0
+        self._auto_tel_started_for_match: bool = False
 
         self._live_timer = QTimer(self)
         self._live_timer.timeout.connect(self._on_live_tick)
@@ -1079,12 +1089,28 @@ class MaixCamGuiWindow(QMainWindow):
         threading.Thread(target=_worker, daemon=True).start()
 
     def request_status(self, *, silent: bool = False) -> None:
-        url = self._base_url()
+        url = self._base_url(silent=silent)
         if url is None:
             return
         since_seq = self._timeline_last_seq
+        since_tel_seq: Optional[int] = self._tel_ring_last_seq if self._recorder.is_recording else None
         tag = "status_poll" if silent else "status"
-        self._run_async(tag, lambda: MaixDebugClient(url, timeout_s=2.0).get_status(since_seq=since_seq))
+        self._run_async(
+            tag,
+            lambda: MaixDebugClient(url, timeout_s=2.0).get_status(
+                since_seq=since_seq, since_tel_seq=since_tel_seq
+            ),
+        )
+
+    def request_event_snapshots(self, *, silent: bool = True) -> None:
+        url = self._base_url(silent=silent)
+        if url is None:
+            return
+        since_evt = self._event_snap_last_seq
+        self._run_async(
+            "event_snaps",
+            lambda: MaixDebugClient(url, timeout_s=2.5).get_event_snapshots(since_event_seq=since_evt, limit=4),
+        )
 
     def request_snapshot(self, *, quality: int = 84, silent: bool = False) -> None:
         if "snapshot" in self._inflight or "snapshot_poll" in self._inflight:
@@ -1096,11 +1122,12 @@ class MaixCamGuiWindow(QMainWindow):
         tag = "snapshot_poll" if silent else "snapshot"
         self._run_async(tag, lambda: MaixDebugClient(url, timeout_s=3.5).get_snapshot(quality=q))
 
-    def request_config(self) -> None:
-        url = self._base_url()
+    def request_config(self, *, silent: bool = False) -> None:
+        url = self._base_url(silent=silent)
         if url is None:
             return
-        self._run_async("config_get", lambda: MaixDebugClient(url, timeout_s=2.5).get_config())
+        tag = "config_get_silent" if silent else "config_get"
+        self._run_async(tag, lambda: MaixDebugClient(url, timeout_s=2.5).get_config())
 
     def send_control(self, payload: Dict[str, Any]) -> None:
         url = self._base_url()
@@ -1174,6 +1201,8 @@ class MaixCamGuiWindow(QMainWindow):
             return
 
         if not ok:
+            if tag in ("event_snaps", "config_get_silent"):
+                return
             self.lbl_conn_status.setText("连接异常")
             self.lbl_conn_status.setStyleSheet("color: #ef4444; font-weight: 700; padding: 0 6px;")
             if tag == "status_poll":
@@ -1201,6 +1230,28 @@ class MaixCamGuiWindow(QMainWindow):
             meta = payload.get("meta")
             hist = payload.get("step_history")
             hist_seq = payload.get("step_history_seq")
+            tel_seq_raw = payload.get("telemetry_seq")
+            if tel_seq_raw is not None:
+                tel_seq = max(0, int(tel_seq_raw))
+                if tel_seq < self._last_seen_tel_seq:
+                    self._tel_ring_last_seq = 0
+                self._last_seen_tel_seq = tel_seq
+            evt_seq_raw = payload.get("event_snap_seq")
+            evt_seq = self._last_seen_event_seq
+            if evt_seq_raw is not None:
+                evt_seq = max(0, int(evt_seq_raw))
+                if evt_seq < self._last_seen_event_seq:
+                    self._event_snap_last_seq = 0
+                self._last_seen_event_seq = evt_seq
+            tel_samples = payload.get("telemetry_samples")
+            if isinstance(tel_samples, list) and tel_samples:
+                for sample in tel_samples:
+                    if isinstance(sample, dict):
+                        s_seq = int(sample.get("seq", 0) or 0)
+                        if s_seq > self._tel_ring_last_seq:
+                            self._tel_ring_last_seq = s_seq
+                if self._recorder.is_recording:
+                    self._recorder.write_telemetry_samples(tel_samples)
             if isinstance(hist, list):
                 self.ingest_step_history(hist, latest_seq=hist_seq)
             if meta:
@@ -1209,6 +1260,30 @@ class MaixCamGuiWindow(QMainWindow):
                     self._log("状态同步成功。")
             elif tag == "status":
                 self._log("服务在线，等待首帧视觉输出...")
+            if self._recorder.is_recording and evt_seq > self._event_snap_last_seq:
+                self.request_event_snapshots(silent=True)
+            return
+
+        if tag == "event_snaps":
+            events = payload.get("events")
+            if isinstance(events, list):
+                for item in events:
+                    if not isinstance(item, dict):
+                        continue
+                    e_seq = int(item.get("seq", 0) or 0)
+                    if e_seq > self._event_snap_last_seq:
+                        self._event_snap_last_seq = e_seq
+                    if self._recorder.is_recording:
+                        img_bytes = item.get("image_bytes") or b""
+                        meta_copy = {k: v for k, v in item.items() if k not in ("image_bytes", "image_jpeg_b64")}
+                        self._recorder.save_event_image(
+                            reason=str(item.get("reason") or "event"),
+                            image_bytes=img_bytes,
+                            meta_summary=meta_copy,
+                            match_elapsed_ms=int(item.get("match_elapsed_ms", 0) or 0),
+                            source="device",
+                            event_seq=e_seq if e_seq > 0 else None,
+                        )
             return
 
         if tag in ("snapshot", "snapshot_poll"):
@@ -1219,13 +1294,21 @@ class MaixCamGuiWindow(QMainWindow):
             )
             return
 
-        if tag == "config_get":
+        if tag in ("config_get", "config_get_silent"):
             cfg = payload.get("config") or {}
-            self._populate_config_form(cfg)
-            self._log("已拉取设备 config.json 配置。")
+            if isinstance(cfg, dict) and cfg:
+                self._cached_device_config = dict(cfg)
+                if self._recorder.is_recording:
+                    self._recorder.write_config_snapshot(cfg)
+            if tag == "config_get":
+                self._populate_config_form(cfg)
+                self._log("已拉取设备 config.json 配置。")
             return
 
         if tag == "config_set":
+            applied = payload.get("applied")
+            if isinstance(applied, dict) and isinstance(self._cached_device_config, dict):
+                self._cached_device_config.update(applied)
             saved = payload.get("saved", False)
             self._log(f"配置已应用{'并写入 config.json' if saved else '（仅内存生效）'}。")
             self.request_snapshot()
@@ -1256,7 +1339,7 @@ class MaixCamGuiWindow(QMainWindow):
             has_fresh_frame=True,
         )
         if allow_auto_record and self._recorder.is_recording:
-            self._record_current_canvas_frame(meta)
+            self._record_current_canvas_frame(meta, raw_image_bytes=image_bytes)
         if auto_save:
             self.save_current_snapshot(silent=True)
 
@@ -1388,6 +1471,30 @@ class MaixCamGuiWindow(QMainWindow):
                         "fault_flags": faults,
                         "vx_mm_s": int(tel.get("vx_mm_s", 0) or 0),
                         "omega_mrad_s": int(tel.get("omega_mrad_s", 0) or 0),
+                        "cmd_vx_mm_s": int(tel.get("cmd_vx_mm_s", 0) or 0),
+                        "cmd_omega_mrad_s": int(tel.get("cmd_omega_mrad_s", 0) or 0),
+                        "imu_yaw_rate_mrad_s": int(tel.get("imu_yaw_rate_mrad_s", 0) or 0),
+                        "max_motor_torque_mNm": int(tel.get("max_motor_torque_mNm", 0) or 0),
+                        "stall_counter_ms": int(tel.get("stall_counter_ms", 0) or 0),
+                        "yaw_deg": float(tel.get("yaw_deg", 0.0) or 0.0),
+                        "pitch_target_us": pitch_us,
+                        "vis_seq": int(vis.get("frame_seq", 0) or 0),
+                        "vis_view": str(vis.get("camera_view_name") or ""),
+                        "corral_g": int(vis.get("corral_green_cnt", 0) or 0),
+                        "corral_b": int(vis.get("corral_black_cnt", 0) or 0),
+                        "corral_o": int(vis.get("corral_orange_cnt", 0) or 0),
+                        "corral_c": int(vis.get("corral_cyan_cnt", 0) or 0),
+                        "corral_u": int(vis.get("corral_unknown_cnt", 0) or 0),
+                        "home_err_mrad": int(vis.get("home_err_x_mrad", 0) or 0),
+                        "raw_home_err_mrad": int(
+                            (meta.get("ground_plan") or {}).get("raw_home_err_mrad", vis.get("home_err_x_mrad", 0))
+                            or 0
+                        ),
+                        "home_bottom_y": int(vis.get("home_bottom_y", 0) or 0),
+                        "target_err_mrad": int(vis.get("target_err_x_mrad", 0) or 0),
+                        "target_bottom_y": int(vis.get("target_bottom_y", 0) or 0),
+                        "vis_flags": int(vis.get("flags", 0) or 0),
+                        "plan_mode": str((meta.get("ground_plan") or {}).get("mode") or ""),
                         "duration_ms": None,
                     }
                 )
@@ -1433,18 +1540,26 @@ class MaixCamGuiWindow(QMainWindow):
         self.tbl_blobs.blockSignals(False)
 
         # Structured VisionState + Telemetry summary
+        timing = meta.get("timing") or {}
+        timing_txt = (
+            f"infer={timing.get('infer_ms')}ms | loop={timing.get('loop_ms')}ms | tel_age={timing.get('tel_age_ms')}ms"
+            if any(timing.get(k) is not None for k in ("infer_ms", "loop_ms", "tel_age_ms"))
+            else "--"
+        )
         lines = [
             f"=== VisionState (seq={vis.get('frame_seq')}, view={vis.get('camera_view_name')}, conf={vis.get('confidence')}) ===",
             f"  Target : {vis.get('target_type_name')} | err_x={vis.get('target_err_x_mrad')} mrad | y2={vis.get('target_bottom_y', '-')}",
             f"  Home   : err_x={vis.get('home_err_x_mrad')} mrad | y2={vis.get('home_bottom_y', '-')}",
             f"  Corral : G={vis.get('corral_green_cnt')} B={vis.get('corral_black_cnt')} O={vis.get('corral_orange_cnt')} C={vis.get('corral_cyan_cnt')} U={vis.get('corral_unknown_cnt')}",
             f"  Front  : cyan={vis.get('front_cyan_cnt', 0)} ({'CLEAR' if vis.get('front_path_cyan_clear', True) else 'HAZARD!'})",
+            f"  Timing : {timing_txt}",
             f"  VIS Flags (0x{vis.get('flags', 0):04x}, gen={vis.get('settle_gen', 0)}): {', '.join(vis.get('flag_names') or ['NONE'])}",
             "",
             f"=== Telemetry (state={tel.get('mission_state_name')}, sub={sub_phase}, mode={tel.get('run_mode_name')}, match={tel.get('match_elapsed_ms', 0)/1000.0:.1f}s) ===",
             f"  Step   : {step_func} | {step_name or '-'} ({step_code}) — {step_desc or '-'}",
             f"  Action : {drive_act} | progress={step_prog} | repush={repush_cnt} ({rec_mode_name}) | pitch={pitch_txt}",
-            f"  Chassis: vx={tel.get('vx_mm_s')} mm/s | omega={tel.get('omega_mrad_s')} mrad/s | yaw={tel.get('yaw_deg')} deg",
+            f"  Chassis: vx={tel.get('vx_mm_s')} (cmd={tel.get('cmd_vx_mm_s', 0)}) mm/s | omega={tel.get('omega_mrad_s')} (cmd={tel.get('cmd_omega_mrad_s', 0)}, imu={tel.get('imu_yaw_rate_mrad_s', 0)}) mrad/s | yaw={tel.get('yaw_deg')} deg",
+            f"  Load   : peak_torque={tel.get('max_motor_torque_mNm', 0)} mNm | stall_cnt={tel.get('stall_counter_ms', 0)} ms",
             f"  Score  : G={tel.get('delivered_green')} B={tel.get('delivered_black')} O={tel.get('delivered_orange')} | max_mat={tel.get('max_materials_per_trip')}",
             f"  Battery: {tel.get('battery_v')} V ({tel.get('battery_mv')} mV)",
             f"  TEL Flags (0x{tel.get('status_flags', 0):04x}, gen={tel.get('settle_gen', 0)}): {', '.join(tel.get('status_flag_names') or ['NONE'])}",
@@ -1570,16 +1685,26 @@ class MaixCamGuiWindow(QMainWindow):
         if want_record:
             if not self._recorder.is_recording and not self._rec_start_failed:
                 try:
-                    out_path = self._recorder.start(meta)
+                    out_path = self._recorder.start(meta, config_snapshot=self._cached_device_config)
                 except (RuntimeError, OSError) as exc:
                     self._rec_start_failed = True
                     self.lbl_rec_status.setText("录屏: 不可用")
                     self.lbl_rec_status.setStyleSheet("color: #fbbf24; font-weight: 700; padding: 0 4px;")
                     self._log(f"自动录屏启动失败: {exc}")
                     return
+                self._tel_ring_last_seq = max(0, self._last_seen_tel_seq - 20)
+                self._event_snap_last_seq = self._last_seen_event_seq
+                self._rec_timeline_start_seq = max(0, self._timeline_last_seq - 1)
+                self._rec_prev_state = 0
+                self._rec_prev_step_code = 0
                 self._rec_timer.start(200)
+                if not self._tel_timer.isActive() and self._base_url(silent=True) is not None:
+                    self._tel_timer.start(200)
+                    self._auto_tel_started_for_match = True
+                if self._cached_device_config is None and self._base_url(silent=True) is not None:
+                    self.request_config(silent=True)
                 self._refresh_rec_status_label()
-                self._log(f"比赛开始，已启动自动录屏: {out_path}")
+                self._log(f"比赛开始，已启动自动录屏与黑匣子落盘: {out_path}")
                 if not has_fresh_frame and not self._live_timer.isActive() and self._base_url(silent=True) is not None:
                     self.request_snapshot(quality=75, silent=True)
         else:
@@ -1590,29 +1715,71 @@ class MaixCamGuiWindow(QMainWindow):
 
     def _stop_match_recording(self, *, reason: str = "比赛结束") -> Optional[Dict[str, Any]]:
         self._rec_timer.stop()
-        summary = self._recorder.stop()
+        if self._auto_tel_started_for_match:
+            self._auto_tel_started_for_match = False
+            if not self.btn_tel_live.isChecked():
+                self._tel_timer.stop()
+        if self._rec_timeline_start_seq > 0:
+            match_rows = [
+                r for r in self._timeline_rows if int(r.get("seq", 0) or 0) >= self._rec_timeline_start_seq
+            ]
+        else:
+            match_rows = list(self._timeline_rows)
+        summary = self._recorder.stop(timeline_rows=match_rows)
         self._refresh_rec_status_label()
         if summary is None:
             return None
         saved_path = summary.get("path")
         if saved_path is not None:
             pruned_n = int(summary.get("pruned_count") or 0)
-            prune_note = f"，已清理 {pruned_n} 个旧录像" if pruned_n > 0 else ""
+            extras: List[str] = []
+            if summary.get("jsonl_path") is not None:
+                extras.append(f"JSONL:{summary.get('jsonl_frames', 0)}帧")
+            if summary.get("tel20hz_rows", 0) > 0:
+                extras.append(f"20Hz:{summary['tel20hz_rows']}行")
+            if summary.get("timeline_rows", 0) > 0:
+                extras.append(f"时间线:{summary['timeline_rows']}步")
+            if summary.get("events_saved", 0) > 0:
+                extras.append(f"异常原图:{summary['events_saved']}张")
+            if pruned_n > 0:
+                extras.append(f"已清理{pruned_n}场旧档")
+            extra_note = (" | " + ", ".join(extras)) if extras else ""
             self._log(
                 f"{reason}，已保存视频 ({summary['written_frames']}帧 / {summary['unique_frames']}张, "
-                f"{summary['duration_s']:.1f}s{prune_note}): {saved_path}"
+                f"{summary['duration_s']:.1f}s{extra_note}): {saved_path}"
             )
         else:
             self._log(f"{reason}，未收到有效画面帧，已清理空录像。")
         return summary
 
-    def _record_current_canvas_frame(self, meta: Dict[str, Any]) -> None:
+    def _record_current_canvas_frame(self, meta: Dict[str, Any], *, raw_image_bytes: bytes = b"") -> None:
         if not self._recorder.is_recording:
             return
         try:
             canvas_qimg = self.canvas.render_overlay_qimage(scale=2)
             bgr = compose_video_frame_bgr(canvas_qimg, meta, size=self._recorder.frame_size)
-            self._recorder.write_bgr_frame(bgr)
+            self._recorder.write_bgr_frame(bgr, meta=meta)
+            tel = (meta or {}).get("telemetry") or {}
+            reason = detect_meta_anomaly_reason(
+                meta, prev_state=self._rec_prev_state, prev_step_code=self._rec_prev_step_code
+            )
+            try:
+                self._rec_prev_state = int(tel.get("mission_state", 0) or 0)
+                self._rec_prev_step_code = int(tel.get("mission_step_code", 0) or 0)
+            except (TypeError, ValueError):
+                pass
+            if reason is not None and raw_image_bytes:
+                self._recorder.save_event_image(
+                    reason=reason,
+                    image_bytes=raw_image_bytes,
+                    meta_summary={
+                        "telemetry": tel,
+                        "vision_state": (meta or {}).get("vision_state") or {},
+                        "ground_plan": (meta or {}).get("ground_plan"),
+                    },
+                    match_elapsed_ms=int(tel.get("match_elapsed_ms", 0) or 0),
+                    source="pc_snapshot",
+                )
             self._refresh_rec_status_label()
         except Exception as exc:
             self._log(f"录屏写帧失败: {exc}")
@@ -1683,7 +1850,7 @@ class MaixCamGuiWindow(QMainWindow):
                     self._render_timeline_row(len(self._timeline_rows) - 1, prev)
 
         self._timeline_rows.append(entry)
-        max_rows = 500
+        max_rows = 1000
         if len(self._timeline_rows) > max_rows:
             drop_n = len(self._timeline_rows) - max_rows
             del self._timeline_rows[:drop_n]
@@ -1761,31 +1928,8 @@ class MaixCamGuiWindow(QMainWindow):
         )
         if not out_path:
             return
-        fields = [
-            "seq",
-            "uptime_ms",
-            "match_elapsed_ms",
-            "mission_state_name",
-            "mission_sub_phase",
-            "mission_step_code",
-            "mission_step_name",
-            "mission_step_func",
-            "mission_step_desc",
-            "drive_action_name",
-            "step_progress",
-            "drop_repush_count",
-            "drop_recovery_mode_name",
-            "fault_flags",
-            "vx_mm_s",
-            "omega_mrad_s",
-            "duration_ms",
-        ]
         try:
-            with open(out_path, "w", encoding="utf-8-sig", newline="") as fp:
-                writer = csv.DictWriter(fp, fieldnames=fields, extrasaction="ignore")
-                writer.writeheader()
-                for row in self._timeline_rows:
-                    writer.writerow(row)
+            export_step_timeline_csv(Path(out_path), self._timeline_rows)
         except OSError as exc:
             QMessageBox.warning(self, "导出失败", f"无法写入 CSV 文件（可能被占用）:\n{exc}")
             return

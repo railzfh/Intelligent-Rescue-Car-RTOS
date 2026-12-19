@@ -187,7 +187,8 @@ _SET_CONFIG_STRUCT = struct.Struct("<BBBB")
 _VISION_STATE_STRUCT = struct.Struct("<HBBHhHhHBBBBBB")
 _BENCH_ACTUATOR_STRUCT = struct.Struct("<BBH")
 _TELEMETRY_LEGACY_STRUCT = struct.Struct("<IIBBBBHHHhhhBBBB")
-_TELEMETRY_STRUCT = struct.Struct("<IIBBBBHHHhhhBBBBBBBBBBH")
+_TELEMETRY_STEP_STRUCT = struct.Struct("<IIBBBBHHHhhhBBBBBBBBBBH")
+_TELEMETRY_STRUCT = struct.Struct("<IIBBBBHHHhhhBBBBBBBBBBHhhhHH")
 
 
 @dataclass
@@ -263,6 +264,11 @@ class Telemetry:
     drop_repush_count: int = 0
     drop_recovery_mode: int = DROP_RECOVERY_NONE
     pitch_target_us: int = 0
+    cmd_vx_mm_s: int = 0
+    cmd_omega_mrad_s: int = 0
+    imu_yaw_rate_mrad_s: int = 0
+    max_motor_torque_mNm: int = 0
+    stall_counter_ms: int = 0
 
 
 def crc16_ccitt(data: bytes) -> int:
@@ -359,6 +365,11 @@ def encode_telemetry(seq: int, msg: Telemetry) -> bytes:
         msg.drop_repush_count & 0xFF,
         msg.drop_recovery_mode & 0xFF,
         max(0, min(65535, int(msg.pitch_target_us))),
+        max(-32768, min(32767, int(msg.cmd_vx_mm_s))),
+        max(-32768, min(32767, int(msg.cmd_omega_mrad_s))),
+        max(-32768, min(32767, int(msg.imu_yaw_rate_mrad_s))),
+        max(0, min(65535, int(msg.max_motor_torque_mNm))),
+        max(0, min(65535, int(msg.stall_counter_ms))),
     )
     return build_frame(MSG_TELEMETRY, seq, payload)
 
@@ -368,6 +379,8 @@ def decode_telemetry(frame: Frame) -> Telemetry | None:
         return None
     if len(frame.payload) == _TELEMETRY_STRUCT.size:
         return Telemetry(*_TELEMETRY_STRUCT.unpack(frame.payload))
+    if len(frame.payload) == _TELEMETRY_STEP_STRUCT.size:
+        return Telemetry(*_TELEMETRY_STEP_STRUCT.unpack(frame.payload))
     if len(frame.payload) == _TELEMETRY_LEGACY_STRUCT.size:
         return Telemetry(*_TELEMETRY_LEGACY_STRUCT.unpack(frame.payload))
     return None

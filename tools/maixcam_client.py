@@ -65,10 +65,32 @@ class MaixDebugClient:
         except OSError as exc:
             raise MaixClientError(f"网络错误 ({url}): {exc}") from exc
 
-    def get_status(self, *, since_seq: int = 0) -> Dict[str, Any]:
+    def get_status(
+        self,
+        *,
+        since_seq: int = 0,
+        since_tel_seq: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        params: List[str] = []
         if since_seq > 0:
-            return self._request_json("GET", f"/api/status?since_seq={int(since_seq)}")
+            params.append(f"since_seq={int(since_seq)}")
+        if since_tel_seq is not None and int(since_tel_seq) >= 0:
+            params.append(f"since_tel_seq={int(since_tel_seq)}")
+        if params:
+            return self._request_json("GET", f"/api/status?{'&'.join(params)}")
         return self._request_json("GET", "/api/status")
+
+    def get_event_snapshots(self, *, since_event_seq: int = 0, limit: int = 4) -> Dict[str, Any]:
+        seq = max(0, int(since_event_seq))
+        lim = max(1, min(12, int(limit)))
+        resp = self._request_json("GET", f"/api/event_snapshots?since_event_seq={seq}&limit={lim}")
+        events = resp.get("events")
+        if isinstance(events, list):
+            for item in events:
+                if isinstance(item, dict):
+                    b64 = item.get("image_jpeg_b64") or ""
+                    item["image_bytes"] = base64.b64decode(b64) if b64 else b""
+        return resp
 
     def get_config(self) -> Dict[str, Any]:
         return self._request_json("GET", "/api/config")

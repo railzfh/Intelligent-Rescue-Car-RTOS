@@ -410,6 +410,151 @@ print("GUI_REC_LIFECYCLE_OK")
             self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
             self.assertIn("GUI_REC_LIFECYCLE_OK", res.stdout)
 
+    def test_blackbox_companions_jsonl_20hz_timeline_events_and_cascade_prune(self) -> None:
+        if importlib.util.find_spec("cv2") is None:
+            self.skipTest("cv2 not installed")
+        import csv
+        import json
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp)
+            rec = MatchVideoRecorder(vdir, max_videos=2, fps=5.0, frame_size=(160, 128))
+            frame_bgr = np.zeros((128, 160, 3), dtype=np.uint8)
+            frame_bgr[:, :] = (40, 120, 80)
+
+            meta1 = {
+                "telemetry": {
+                    "team": 2,
+                    "team_name": "BLUE",
+                    "start_zone": 4,
+                    "config_locked": True,
+                    "mission_state": 9,
+                    "mission_step_code": 29,
+                    "match_elapsed_ms": 12000,
+                    "cmd_vx_mm_s": 150,
+                    "max_motor_torque_mNm": 910,
+                },
+                "vision_state": {"frame_seq": 55, "corral_cyan_cnt": 0},
+                "timing": {"infer_ms": 21.4, "loop_ms": 48.2, "tel_age_ms": 14},
+            }
+
+            created_mp4s: list[Path] = []
+            for run_idx in range(3):
+                mp4 = rec.start(
+                    meta1,
+                    config_snapshot={"ground_block_inflate_cm": 13.5, "run_idx": run_idx},
+                    now_monotonic=100.0 + run_idx * 10.0,
+                )
+                created_mp4s.append(mp4)
+                rec.write_bgr_frame(frame_bgr, meta=meta1, now_monotonic=100.0 + run_idx * 10.0)
+                rec.write_telemetry_samples(
+                    [
+                        {
+                            "seq": run_idx * 10 + 1,
+                            "timestamp_s": 1.0,
+                            "uptime_ms": 5000,
+                            "match_elapsed_ms": 12000,
+                            "mission_state": 9,
+                            "mission_step_code": 29,
+                            "vx_mm_s": 140,
+                            "omega_mrad_s": -30,
+                            "cmd_vx_mm_s": 150,
+                            "cmd_omega_mrad_s": -40,
+                            "imu_yaw_rate_mrad_s": -36,
+                            "max_motor_torque_mNm": 910,
+                            "stall_counter_ms": 0,
+                            "yaw_deg": -89.5,
+                            "pitch_target_us": 1310,
+                            "plan_mode": "direct",
+                        },
+                        # Duplicate seq must be ignored
+                        {"seq": run_idx * 10 + 1, "vx_mm_s": 999},
+                    ]
+                )
+                ev1 = rec.save_event_image(
+                    reason="corral_cyan",
+                    image_bytes=_FAKE_JPEG,
+                    meta_summary={"corral_c": 1},
+                    match_elapsed_ms=12500,
+                    source="device",
+                    event_seq=1,
+                )
+                self.assertIsNotNone(ev1)
+                # Duplicate within 1 s is deduplicated
+                ev_dup = rec.save_event_image(
+                    reason="corral_cyan",
+                    image_bytes=_FAKE_JPEG,
+                    meta_summary={"corral_c": 1},
+                    match_elapsed_ms=12800,
+                    source="pc_snapshot",
+                )
+                self.assertIsNone(ev_dup)
+
+                summary = rec.stop(
+                    timeline_rows=[
+                        {
+                            "seq": 1,
+                            "uptime_ms": 5000,
+                            "match_elapsed_ms": 12000,
+                            "mission_state_name": "GO_HOME",
+                            "yaw_deg": -89.5,
+                            "pitch_target_us": 1310,
+                            "cmd_vx_mm_s": 150,
+                            "max_motor_torque_mNm": 910,
+                            "vis_seq": 55,
+                            "raw_home_err_mrad": -120,
+                            "plan_mode": "direct",
+                        }
+                    ],
+                    now_monotonic=102.0 + run_idx * 10.0,
+                )
+                self.assertIsNotNone(summary)
+                assert summary is not None
+                self.assertEqual(summary["jsonl_frames"], 1)
+                self.assertEqual(summary["tel20hz_rows"], 1)
+                self.assertEqual(summary["timeline_rows"], 1)
+                self.assertEqual(summary["events_saved"], 1)
+
+            # Oldest (run 0) MP4 and ALL its companion files must be cascade-pruned when max_videos=2!
+            oldest = created_mp4s[0]
+            self.assertFalse(oldest.exists())
+            self.assertFalse((vdir / f"{oldest.stem}.jsonl").exists())
+            self.assertFalse((vdir / f"{oldest.stem}_timeline.csv").exists())
+            self.assertFalse((vdir / f"{oldest.stem}_telemetry20hz.csv").exists())
+            self.assertFalse((vdir / f"{oldest.stem}_events").exists())
+
+            # Latest (run 2) companion files exist and parse cleanly with all new fields.
+            newest = created_mp4s[2]
+            jsonl_lines = (vdir / f"{newest.stem}.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(jsonl_lines), 2)
+            cfg_rec = json.loads(jsonl_lines[0])
+            frm_rec = json.loads(jsonl_lines[1])
+            self.assertEqual(cfg_rec["record_type"], "config")
+            self.assertAlmostEqual(cfg_rec["config"]["ground_block_inflate_cm"], 13.5)
+            self.assertEqual(frm_rec["record_type"], "frame")
+            self.assertEqual(frm_rec["meta"]["timing"]["infer_ms"], 21.4)
+
+            with open(vdir / f"{newest.stem}_timeline.csv", encoding="utf-8-sig") as fp:
+                t_rows = list(csv.DictReader(fp))
+            self.assertEqual(len(t_rows), 1)
+            self.assertEqual(t_rows[0]["yaw_deg"], "-89.5")
+            self.assertEqual(t_rows[0]["pitch_target_us"], "1310")
+            self.assertEqual(t_rows[0]["raw_home_err_mrad"], "-120")
+            self.assertEqual(t_rows[0]["max_motor_torque_mNm"], "910")
+
+            with open(vdir / f"{newest.stem}_telemetry20hz.csv", encoding="utf-8-sig") as fp:
+                tel_rows = list(csv.DictReader(fp))
+            self.assertEqual(len(tel_rows), 1)
+            self.assertEqual(tel_rows[0]["imu_yaw_rate_mrad_s"], "-36")
+            self.assertEqual(tel_rows[0]["cmd_vx_mm_s"], "150")
+
+            evt_dir = vdir / f"{newest.stem}_events"
+            self.assertTrue(evt_dir.is_dir())
+            jpgs = list(evt_dir.glob("evt_*.jpg"))
+            self.assertEqual(len(jpgs), 1)
+            self.assertEqual(jpgs[0].read_bytes(), _FAKE_JPEG)
+
 
 if __name__ == "__main__":
     unittest.main()
