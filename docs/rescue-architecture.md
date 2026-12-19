@@ -32,7 +32,7 @@
 | 后续单趟最多 **3 个** 物资（绿/黑），橘色伤员必须**单独 1 个** | `Validate_Corral()` 硬拦截 `orange > 0` 且总数 `> 1`、或物资总数超过 `max_materials_per_trip`（默认 `1`，上限 `3`） |
 | 危险目标（浅蓝）严禁进入安全区或出界 | 远视不选浅蓝块并惩罚紧邻浅蓝的候选块；近视 `INSPECT_CORRAL` 与冲坡前 `DROP_OPEN_AND_PUSH`（Sub 0 闭杆低头复核）中，`Validate_Corral()` 检出 `corral_cyan_cnt > 0` 立即开杆入 `BACK_OUT_SEPARATE`；冲坡前同时要求 `VIS_FLAG_DROP_PATH_CLEAR` 连续 3 帧为真（框前 `near_drop_roi` 无浅蓝块；在闭杆且处于冲坡前复核、`drop_pushing=false` 时，若框前围框外且不在安全区/紫坡内存在与当前货物冲突的普通块——首单未解锁拦 `green/black/orange`、解锁后运物资拦 `orange`、运伤员拦 `green/black`——亦将其置 `0`），若框前持续受阻则严禁冲坡并带货后退绕角重寻（`VIS_FLAG_CORRAL_SAFE` / `VIS_FLAG_SWEEP_CLEAR` / `corral_unknown_cnt` 当前在 `Validate_Corral()` 中未做硬拦截） |
 | 严禁抓取或托载目标 | 松散围框贴地推行；前推板无底托，前杆仅开合挡护、不夹紧 |
-| 严禁进入对方安全区 / 对手碰撞避让 | **当前仅局部生效**：`opponent_alert`（`VIS_FLAG_OPPONENT_NEAR` 或 `VIS_FLAG_OPPONENT_ZONE_NEAR`）会清空 `Proven_Rear_Clear_M` 统计、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车，并在倒车停稳阶段选择 `EMERGENCY_STOP`（`BACK_OUT_SEPARATE` / `DROP_BACKOUT_VERIFY` 主动倒车与**前向行驶状态**暂未开启对手触发中止/脱困，待 Phase 4 实车补齐） |
+| 严禁进入对方安全区 / 对手碰撞避让 | **当前仅局部生效**：`opponent_alert`（`VIS_FLAG_OPPONENT_NEAR` 或 `VIS_FLAG_OPPONENT_ZONE_NEAR`）会清空 `Proven_Rear_Clear_M` 统计、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车，并在倒车停稳阶段选择 `EMERGENCY_STOP`（`BACK_OUT_SEPARATE` / `DROP_BACKOUT_VERIFY` 主动倒车与**前向行驶状态**暂未开启对手触发中止/脱困，待路线图 Step 2.5 外观无关三层避让与 Step 4 双车对抗联调补齐） |
 | 每轮运行 **3 分钟**、堵转脱困 | 计时满 `180 s` 自动进入 `MISSION_MATCH_FINISHED` 停机；仅场中寻物/寻区/逼近阶段（`SEARCH_TARGET` / `APPROACH_TARGET` / `FIND_HOME` / `APPROACH_HOME`）的真实堵转（高扭矩低轮速 `>= 1200 ms`）进入 `ESCAPE_RECOVERY`（发车越减速带与推坡卸货已移出脱困触发）。**当前未启用连续脱困上限锁停**（`Start_Escape()` 仅统计 `Consecutive_Escapes`，视觉打滑与 10 s 无进展锁停亦已关闭，对应死配置字段已清理） |
 | 裁判发令后仅按一次键启动，之后禁止触碰车体或屏幕 | 赛前在 MaixCAM 触屏选红/蓝方、`Z1~Z4` 与 `LOAD:1..3`，DM-MC02 用 WS2812 回显；按一次 `PA15` 启动并锁定配置（运行中再按 `PA15` 安全停车完赛） |
 
