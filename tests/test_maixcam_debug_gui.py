@@ -537,6 +537,9 @@ win.ingest_step_history([
 ], latest_seq=2)
 assert win.tbl_timeline.rowCount() == 2
 assert "1350ms" in win.tbl_timeline.item(0, 7).text()
+# Live snapshot while server step_history is active must not append a duplicate synthetic row.
+win._handle_async_result("snapshot", True, snap)
+assert win.tbl_timeline.rowCount() == 2
 assert win.grp_prematch.isEnabled()
 assert win.grp_bench.isEnabled()
 saved = win.save_current_snapshot(silent=True)

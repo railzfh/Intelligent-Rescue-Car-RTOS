@@ -1067,7 +1067,11 @@ class MaixCamGuiWindow(QMainWindow):
             return
 
         if tag == "snapshot":
-            self.apply_snapshot(payload, auto_save=self.chk_auto_save.isChecked())
+            self.apply_snapshot(
+                payload,
+                auto_save=self.chk_auto_save.isChecked(),
+                allow_timeline_fallback=(self._timeline_last_seq == 0),
+            )
             return
 
         if tag == "config_get":
@@ -1088,12 +1092,18 @@ class MaixCamGuiWindow(QMainWindow):
 
     # ---- Snapshot rendering, selection & persistence ----
 
-    def apply_snapshot(self, snapshot: Dict[str, Any], *, auto_save: bool = False) -> None:
+    def apply_snapshot(
+        self,
+        snapshot: Dict[str, Any],
+        *,
+        auto_save: bool = False,
+        allow_timeline_fallback: bool = True,
+    ) -> None:
         self._latest_snapshot = snapshot
         meta = snapshot.get("meta") or {}
         image_bytes = snapshot.get("image_bytes") or b""
         self.canvas.set_snapshot(image_bytes, meta)
-        self._apply_meta_to_ui(meta)
+        self._apply_meta_to_ui(meta, allow_timeline_fallback=allow_timeline_fallback)
         if auto_save:
             self.save_current_snapshot(silent=True)
 
@@ -1512,11 +1522,15 @@ class MaixCamGuiWindow(QMainWindow):
             "omega_mrad_s",
             "duration_ms",
         ]
-        with open(out_path, "w", encoding="utf-8-sig", newline="") as fp:
-            writer = csv.DictWriter(fp, fieldnames=fields, extrasaction="ignore")
-            writer.writeheader()
-            for row in self._timeline_rows:
-                writer.writerow(row)
+        try:
+            with open(out_path, "w", encoding="utf-8-sig", newline="") as fp:
+                writer = csv.DictWriter(fp, fieldnames=fields, extrasaction="ignore")
+                writer.writeheader()
+                for row in self._timeline_rows:
+                    writer.writerow(row)
+        except OSError as exc:
+            QMessageBox.warning(self, "导出失败", f"无法写入 CSV 文件（可能被占用）:\n{exc}")
+            return
         self._log(f"已导出步骤时间线 CSV ({len(self._timeline_rows)} 条): {out_path}")
 
     def save_current_snapshot(self, *, silent: bool = False) -> Optional[Path]:
