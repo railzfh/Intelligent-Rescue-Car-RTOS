@@ -552,7 +552,12 @@ assert len(loaded["meta"]["blobs"]) == 3
 snap_far = dict(snap)
 snap_far["meta"] = dict(snap["meta"], telemetry=dict(snap["meta"]["telemetry"], camera_near=False))
 win.apply_snapshot(snap_far)
+qimg = win.canvas.render_overlay_qimage(scale=2)
+assert not qimg.isNull() and qimg.width() == 640 and qimg.height() == 448
 assert win.canvas.render_overlay_png_bytes().startswith(b"\\x89PNG")
+assert win.chk_auto_record.isChecked()
+assert win._video_dir.is_relative_to(Path({tmp!r}))
+assert not win._recorder.is_recording
 
 snap["meta"]["telemetry"]["config_locked"] = True
 win.apply_snapshot(snap)
@@ -560,7 +565,10 @@ assert not win.grp_prematch.isEnabled()
 assert not win.grp_bench.isEnabled()
 assert not win.grp_light.isEnabled()
 assert not win.grp_cfg.isEnabled()
+assert win._recorder.is_recording
 win.close()
+assert not win._recorder.is_recording
+assert not win._rec_timer.isActive()
 print("GUI_SMOKE_OK")
 """
             env = dict(os.environ, QT_QPA_PLATFORM="offscreen")

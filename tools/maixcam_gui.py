@@ -10,6 +10,7 @@ import argparse
 import csv
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -29,9 +30,15 @@ from tools.maixcam_client import (
     pixel_bearing_mrad,
     save_snapshot_bundle,
 )
+from tools.match_recorder import (
+    DEFAULT_VIDEO_DIR,
+    MatchVideoRecorder,
+    compose_video_frame_bgr,
+    is_match_active,
+)
 
-from PyQt6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap
+from PyQt6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -333,13 +340,17 @@ class VisionCanvasWidget(QWidget):
         self._draw_scene(painter, rect)
         painter.end()
 
-    def render_overlay_png_bytes(self, scale: int = 2) -> bytes:
+    def render_overlay_qimage(self, scale: int = 2) -> QImage:
         fw, fh = self._frame_dimensions()
         out_img = QImage(fw * scale, fh * scale, QImage.Format.Format_ARGB32)
         out_img.fill(QColor(11, 14, 20))
         painter = QPainter(out_img)
         self._draw_scene(painter, QRectF(0, 0, out_img.width(), out_img.height()))
         painter.end()
+        return out_img
+
+    def render_overlay_png_bytes(self, scale: int = 2) -> bytes:
+        out_img = self.render_overlay_qimage(scale=scale)
         buf = QBuffer()
         buf.open(QIODevice.OpenModeFlag.WriteOnly)
         out_img.save(buf, "PNG")
@@ -400,6 +411,7 @@ class MaixCamGuiWindow(QMainWindow):
         initial_host: str = "",
         initial_port: int = 8765,
         save_dir: Optional[Path] = None,
+        video_dir: Optional[Path] = None,
         auto_discover: bool = True,
     ) -> None:
         super().__init__()
@@ -409,11 +421,21 @@ class MaixCamGuiWindow(QMainWindow):
 
         self._tunnel = SshTunnelManager()
         self._save_dir = save_dir or (REPO_ROOT / "build" / "maixcam_snaps")
+        if video_dir is not None:
+            self._video_dir = Path(video_dir)
+        elif save_dir is not None:
+            self._video_dir = Path(save_dir) / "maixcam_videos"
+        else:
+            self._video_dir = DEFAULT_VIDEO_DIR
+        self._recorder = MatchVideoRecorder(self._video_dir, max_videos=10, fps=5.0, frame_size=(640, 512))
+        self._rec_start_failed = False
+        self._last_meta: Dict[str, Any] = {}
         self._latest_snapshot: Optional[Dict[str, Any]] = None
         self._inflight: set[str] = set()
         self._config_locked = False
         self._run_mode_is_bench = False
         self._status_poll_errored = False
+        self._snapshot_poll_errored = False
         self._timeline_rows: List[Dict[str, Any]] = []
         self._timeline_last_seq: int = 0
         self._timeline_last_fallback_key: Optional[Tuple[Any, ...]] = None
@@ -423,6 +445,8 @@ class MaixCamGuiWindow(QMainWindow):
         self._live_timer.timeout.connect(self._on_live_tick)
         self._tel_timer = QTimer(self)
         self._tel_timer.timeout.connect(self._on_tel_tick)
+        self._rec_timer = QTimer(self)
+        self._rec_timer.timeout.connect(self._on_rec_tick)
         self._async_result.connect(self._handle_async_result)
 
         self._build_ui(initial_host, initial_port)
@@ -605,7 +629,7 @@ class MaixCamGuiWindow(QMainWindow):
         tb1.setSpacing(6)
         self.btn_grab = QPushButton("单帧抓拍")
         self.btn_grab.setStyleSheet("background-color: #1f6feb; border-color: #388bfd;")
-        self.btn_grab.clicked.connect(self.request_snapshot)
+        self.btn_grab.clicked.connect(lambda _chk=False: self.request_snapshot())
 
         self.btn_live = QPushButton("开启连拍")
         self.btn_live.setCheckable(True)
@@ -624,6 +648,21 @@ class MaixCamGuiWindow(QMainWindow):
         self.btn_pick_dir = QPushButton("保存目录")
         self.btn_pick_dir.clicked.connect(self._pick_save_dir)
 
+        self.chk_auto_record = QCheckBox("比赛自动录屏(留10个)")
+        self.chk_auto_record.setChecked(True)
+        self.chk_auto_record.setToolTip(
+            "开启「遥测跟踪」或「连拍」后，检测到车上按 PA15 进入正式比赛自动开始录屏，"
+            "再次按 PA15 / 3 分钟到 / 故障停机自动保存 .mp4，最多保留最近 10 个"
+        )
+        self.chk_auto_record.toggled.connect(self._on_auto_record_toggled)
+
+        self.lbl_rec_status = QLabel("录屏: 待机")
+        self.lbl_rec_status.setStyleSheet("color: #94a3b8; font-weight: 600; padding: 0 4px;")
+
+        self.btn_open_videos = QPushButton("录像目录")
+        self.btn_open_videos.setToolTip("打开电脑端自动保存的比赛录像目录（最多保留最近 10 个 .mp4）")
+        self.btn_open_videos.clicked.connect(self._open_video_dir)
+
         tb1.addWidget(self.btn_grab)
         tb1.addWidget(self.btn_live)
         tb1.addWidget(self.cmb_live_rate)
@@ -631,6 +670,9 @@ class MaixCamGuiWindow(QMainWindow):
         tb1.addWidget(self.chk_auto_save)
         tb1.addWidget(self.btn_load)
         tb1.addWidget(self.btn_pick_dir)
+        tb1.addWidget(self.chk_auto_record)
+        tb1.addWidget(self.lbl_rec_status)
+        tb1.addWidget(self.btn_open_videos)
         tb1.addStretch(1)
         canvas_v.addLayout(tb1)
 
@@ -858,18 +900,20 @@ class MaixCamGuiWindow(QMainWindow):
         right_v.addWidget(grp_log, 1)
 
         self._log(f"默认抓拍保存目录: {self._save_dir}")
+        self._log(f"比赛录像保存目录: {self._video_dir} (最多保留 {self._recorder.max_videos} 个)")
 
     # ---- Connection & SSH helpers ----
 
     def _is_ssh_mode(self) -> bool:
         return self.cmb_conn_mode.currentIndex() == 1
 
-    def _base_url(self) -> Optional[str]:
+    def _base_url(self, *, silent: bool = False) -> Optional[str]:
         if self._is_ssh_mode():
             return f"http://127.0.0.1:{self.spn_local_port.value()}"
         raw = self.edt_host.text().strip()
         if not raw:
-            self._log("请先在 IP 框输入 MaixCAM IP，或点击「自动发现」。")
+            if not silent:
+                self._log("请先在 IP 框输入 MaixCAM IP，或点击「自动发现」。")
             return None
         if raw.startswith(("http://", "https://")):
             return raw.rstrip("/")
@@ -952,11 +996,15 @@ class MaixCamGuiWindow(QMainWindow):
         tag = "status_poll" if silent else "status"
         self._run_async(tag, lambda: MaixDebugClient(url, timeout_s=2.0).get_status(since_seq=since_seq))
 
-    def request_snapshot(self) -> None:
-        url = self._base_url()
+    def request_snapshot(self, *, quality: int = 84, silent: bool = False) -> None:
+        if "snapshot" in self._inflight or "snapshot_poll" in self._inflight:
+            return
+        url = self._base_url(silent=silent)
         if url is None:
             return
-        self._run_async("snapshot", lambda: MaixDebugClient(url, timeout_s=3.5).get_snapshot(quality=84))
+        q = max(20, min(95, int(quality)))
+        tag = "snapshot_poll" if silent else "snapshot"
+        self._run_async(tag, lambda: MaixDebugClient(url, timeout_s=3.5).get_snapshot(quality=q))
 
     def request_config(self) -> None:
         url = self._base_url()
@@ -1042,6 +1090,10 @@ class MaixCamGuiWindow(QMainWindow):
                 if not self._status_poll_errored:
                     self._status_poll_errored = True
                     self._log(f"[遥测跟踪] 连接中断: {payload}")
+            elif tag == "snapshot_poll":
+                if not self._snapshot_poll_errored:
+                    self._snapshot_poll_errored = True
+                    self._log(f"[比赛录屏] 抓帧中断: {payload}")
             else:
                 self._log(f"[{tag}] 失败: {payload}")
             return
@@ -1049,6 +1101,9 @@ class MaixCamGuiWindow(QMainWindow):
         if tag == "status_poll" and self._status_poll_errored:
             self._status_poll_errored = False
             self._log("[遥测跟踪] 已恢复连接。")
+        if tag == "snapshot_poll" and self._snapshot_poll_errored:
+            self._snapshot_poll_errored = False
+            self._log("[比赛录屏] 抓帧已恢复。")
         self.lbl_conn_status.setText(f"已连接 ({self._base_url()})")
         self.lbl_conn_status.setStyleSheet("color: #22c55e; font-weight: 700; padding: 0 6px;")
 
@@ -1066,10 +1121,10 @@ class MaixCamGuiWindow(QMainWindow):
                 self._log("服务在线，等待首帧视觉输出...")
             return
 
-        if tag == "snapshot":
+        if tag in ("snapshot", "snapshot_poll"):
             self.apply_snapshot(
                 payload,
-                auto_save=self.chk_auto_save.isChecked(),
+                auto_save=(self.chk_auto_save.isChecked() and tag == "snapshot"),
                 allow_timeline_fallback=(self._timeline_last_seq == 0),
             )
             return
@@ -1098,16 +1153,32 @@ class MaixCamGuiWindow(QMainWindow):
         *,
         auto_save: bool = False,
         allow_timeline_fallback: bool = True,
+        allow_auto_record: bool = True,
     ) -> None:
         self._latest_snapshot = snapshot
         meta = snapshot.get("meta") or {}
         image_bytes = snapshot.get("image_bytes") or b""
         self.canvas.set_snapshot(image_bytes, meta)
-        self._apply_meta_to_ui(meta, allow_timeline_fallback=allow_timeline_fallback)
+        self._apply_meta_to_ui(
+            meta,
+            allow_timeline_fallback=allow_timeline_fallback,
+            allow_auto_record=allow_auto_record,
+            has_fresh_frame=True,
+        )
+        if allow_auto_record and self._recorder.is_recording:
+            self._record_current_canvas_frame(meta)
         if auto_save:
             self.save_current_snapshot(silent=True)
 
-    def _apply_meta_to_ui(self, meta: Dict[str, Any], *, allow_timeline_fallback: bool = True) -> None:
+    def _apply_meta_to_ui(
+        self,
+        meta: Dict[str, Any],
+        *,
+        allow_timeline_fallback: bool = True,
+        allow_auto_record: bool = True,
+        has_fresh_frame: bool = False,
+    ) -> None:
+        self._last_meta = meta or {}
         tel = meta.get("telemetry") or {}
         vis = meta.get("vision_state") or {}
         ui = meta.get("ui") or {}
@@ -1295,6 +1366,8 @@ class MaixCamGuiWindow(QMainWindow):
         ]
         self.txt_state.setPlainText("\n".join(lines))
         self.txt_json.setPlainText(json.dumps(meta, indent=2, ensure_ascii=False))
+        if allow_auto_record:
+            self._update_match_recording(meta, has_fresh_frame=has_fresh_frame)
 
     def _populate_config_form(self, cfg: Dict[str, Any]) -> None:
         if "yolo_conf_th" in cfg:
@@ -1387,6 +1460,100 @@ class MaixCamGuiWindow(QMainWindow):
 
     def _on_tel_tick(self) -> None:
         self.request_status(silent=True)
+
+    # ---- Match auto video recording ----
+
+    def _refresh_rec_status_label(self) -> None:
+        if self._recorder.is_recording:
+            sec = int(self._recorder.elapsed_seconds())
+            mm, ss = divmod(sec, 60)
+            self.lbl_rec_status.setText(f"● 录屏中 {mm:02d}:{ss:02d} ({self._recorder.frames_written}帧)")
+            self.lbl_rec_status.setStyleSheet("color: #ef4444; font-weight: 700; padding: 0 4px;")
+        else:
+            self.lbl_rec_status.setText("录屏: 待机")
+            self.lbl_rec_status.setStyleSheet("color: #94a3b8; font-weight: 600; padding: 0 4px;")
+
+    def _update_match_recording(self, meta: Dict[str, Any], *, has_fresh_frame: bool = False) -> None:
+        tel = (meta or {}).get("telemetry") or {}
+        want_record = self.chk_auto_record.isChecked() and is_match_active(tel)
+        if want_record:
+            if not self._recorder.is_recording and not self._rec_start_failed:
+                try:
+                    out_path = self._recorder.start(meta)
+                except (RuntimeError, OSError) as exc:
+                    self._rec_start_failed = True
+                    self.lbl_rec_status.setText("录屏: 不可用")
+                    self.lbl_rec_status.setStyleSheet("color: #fbbf24; font-weight: 700; padding: 0 4px;")
+                    self._log(f"自动录屏启动失败: {exc}")
+                    return
+                self._rec_timer.start(200)
+                self._refresh_rec_status_label()
+                self._log(f"比赛开始，已启动自动录屏: {out_path}")
+                if not has_fresh_frame and not self._live_timer.isActive() and self._base_url(silent=True) is not None:
+                    self.request_snapshot(quality=75, silent=True)
+        else:
+            self._rec_start_failed = False
+            if self._recorder.is_recording:
+                reason = "比赛结束" if self.chk_auto_record.isChecked() else "已关闭自动录屏"
+                self._stop_match_recording(reason=reason)
+
+    def _stop_match_recording(self, *, reason: str = "比赛结束") -> Optional[Dict[str, Any]]:
+        self._rec_timer.stop()
+        summary = self._recorder.stop()
+        self._refresh_rec_status_label()
+        if summary is None:
+            return None
+        saved_path = summary.get("path")
+        if saved_path is not None:
+            pruned_n = int(summary.get("pruned_count") or 0)
+            prune_note = f"，已清理 {pruned_n} 个旧录像" if pruned_n > 0 else ""
+            self._log(
+                f"{reason}，已保存视频 ({summary['written_frames']}帧 / {summary['unique_frames']}张, "
+                f"{summary['duration_s']:.1f}s{prune_note}): {saved_path}"
+            )
+        else:
+            self._log(f"{reason}，未收到有效画面帧，已清理空录像。")
+        return summary
+
+    def _record_current_canvas_frame(self, meta: Dict[str, Any]) -> None:
+        if not self._recorder.is_recording:
+            return
+        try:
+            canvas_qimg = self.canvas.render_overlay_qimage(scale=2)
+            bgr = compose_video_frame_bgr(canvas_qimg, meta, size=self._recorder.frame_size)
+            self._recorder.write_bgr_frame(bgr)
+            self._refresh_rec_status_label()
+        except Exception as exc:
+            self._log(f"录屏写帧失败: {exc}")
+
+    def _on_rec_tick(self) -> None:
+        if not self._recorder.is_recording:
+            self._rec_timer.stop()
+            return
+        self._refresh_rec_status_label()
+        if not self._live_timer.isActive() and self._base_url(silent=True) is not None:
+            self.request_snapshot(quality=75, silent=True)
+
+    def _on_auto_record_toggled(self, checked: bool) -> None:
+        self._rec_start_failed = False
+        if not checked:
+            if self._recorder.is_recording:
+                self._stop_match_recording(reason="已手动停止自动录屏")
+        elif self._last_meta:
+            self._update_match_recording(self._last_meta)
+
+    def _open_video_dir(self) -> None:
+        self._video_dir.mkdir(parents=True, exist_ok=True)
+        self._log(f"比赛录像目录: {self._video_dir}")
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        if sys.platform == "win32":
+            try:
+                os.startfile(str(self._video_dir))
+                return
+            except OSError:
+                pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._video_dir)))
 
     # ---- Mission step timeline helpers ----
 
@@ -1560,7 +1727,7 @@ class MaixCamGuiWindow(QMainWindow):
             return
         try:
             bundle = load_snapshot_bundle(Path(path))
-            self.apply_snapshot(bundle, auto_save=False)
+            self.apply_snapshot(bundle, auto_save=False, allow_auto_record=False)
             self._log(f"已加载离线快照: {path}")
         except Exception as exc:
             QMessageBox.warning(self, "加载失败", str(exc))
@@ -1576,6 +1743,9 @@ class MaixCamGuiWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._live_timer.stop()
         self._tel_timer.stop()
+        self._rec_timer.stop()
+        if self._recorder.is_recording:
+            self._stop_match_recording(reason="窗口关闭")
         self._tunnel.stop()
         super().closeEvent(event)
 
