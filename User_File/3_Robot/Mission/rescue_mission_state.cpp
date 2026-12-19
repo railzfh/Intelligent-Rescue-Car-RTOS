@@ -417,6 +417,7 @@ void Class_Rescue_Mission::Reset_Confirm_Streak()
     Drop_Blocked_Count = 0U;
     Drop_Empty_Count = 0U;
     Drop_Excess_Count = 0U;
+    Inspect_Excess_Count = 0U;
     Drop_Residual_Count = 0U;
     // Anchor confirmation boundary at the current accepted vision counter so any post-interruption
     // or post-settle confirmation MUST come from strictly newer accepted frames.
@@ -496,6 +497,11 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     if (next == MISSION_PRE_MATCH || next == MISSION_SEARCH_TARGET || next == MISSION_INSPECT_CORRAL)
     {
         Drop_Detour_Attempts = 0U;
+    }
+    if (next == MISSION_PRE_MATCH || next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP ||
+        next == MISSION_SEARCH_TARGET || next == MISSION_INSPECT_CORRAL || next == MISSION_DROP_OPEN_AND_PUSH)
+    {
+        Last_Home_Raw_Dir = 0;
     }
     if (next == MISSION_PRE_MATCH || next == MISSION_SEARCH_TARGET || next == MISSION_BACK_OUT_SEPARATE ||
         next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
@@ -924,10 +930,11 @@ float Class_Rescue_Mission::Compute_Align_Omega(float err_rad, float min_omega_r
     return (err_rad >= 0.0f) ? mag : -mag;
 }
 
-float Class_Rescue_Mission::Compute_Approach_Linear_Mps(float abs_err_rad) const
+float Class_Rescue_Mission::Compute_Approach_Linear_Mps(float abs_err_rad, float max_forward_err_rad) const
 {
+    const float cone = (max_forward_err_rad > 0.0f) ? max_forward_err_rad : Config.approach_forward_err_rad;
     const float align_scale =
-        std::clamp(1.0f - abs_err_rad / std::max(0.01f, Config.approach_forward_err_rad), 0.0f, 1.0f);
+        std::clamp(1.0f - abs_err_rad / std::max(0.01f, cone), 0.0f, 1.0f);
     return Config.approach_min_speed_mps +
            align_scale * (Config.approach_max_speed_mps - Config.approach_min_speed_mps);
 }

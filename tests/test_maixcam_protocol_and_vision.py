@@ -936,6 +936,118 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         # Startup OFF -> NEAR ON -> FAR OFF -> NEAR ON -> stale OFF -> NEAR ON -> exit cleanup OFF.
         self.assertEqual(gpio_writes, [0, 1, 0, 1, 0, 1, 0])
 
+    def test_near_blue_mat_cyan_fp_suppressed_while_real_cyan_stays_fail_closed(self) -> None:
+        """Reproduce arena Run 2 02:29.4: huge blue_zone mat slab misclassified as cyan in NEAR must not abort drop."""
+        cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam" / "config.json")
+        proc = RescueVisionProcessor(cfg)
+        blue_zone = Blob("blue_zone", 18, 0, 293, 118, 293 * 118, from_yolo=True, score=0.78)
+        mat_cyan_fp = Blob("cyan", 32, 0, 169, 114, 169 * 114, from_yolo=True, score=0.60, in_corral=True)
+        valid_green = Blob("green", 120, 175, 50, 42, 50 * 42, from_yolo=True, score=0.77, in_corral=True)
+
+        # Case 1: blue_zone detected alongside huge overlapping cyan slab -> suppressed cleanly.
+        st_fp = proc.process(
+            [blue_zone, mat_cyan_fp, valid_green],
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+        )
+        self.assertEqual(st_fp.corral_green_cnt, 1)
+        self.assertEqual(st_fp.corral_cyan_cnt, 0)
+        self.assertTrue(st_fp.flags & VIS_FLAG_CORRAL_SAFE)
+        self.assertTrue(st_fp.flags & VIS_FLAG_DROP_PATH_CLEAR)
+
+        # Case 2: even if blue_zone drops out for 1 frame, top-pinned huge slab above corral is still suppressed.
+        st_fp2 = proc.process(
+            [mat_cyan_fp, valid_green],
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+        )
+        self.assertEqual(st_fp2.corral_cyan_cnt, 0)
+        self.assertTrue(st_fp2.flags & VIS_FLAG_DROP_PATH_CLEAR)
+
+        # Case 3: real 40x40 cyan cube inside corral MUST still fail closed!
+        real_corral_cyan = Blob("cyan", 150, 140, 40, 40, 1600, from_yolo=True, score=0.55, in_corral=True)
+        st_real = proc.process(
+            [blue_zone, real_corral_cyan, valid_green],
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+        )
+        self.assertEqual(st_real.corral_cyan_cnt, 1)
+        self.assertFalse(st_real.flags & VIS_FLAG_CORRAL_SAFE)
+
+        # Case 4: real 40x40 cyan cube in front of gate on white floor (y=60..100, below blue_zone or small) blocks path!
+        real_front_cyan = Blob("cyan", 140, 62, 36, 36, 1296, from_yolo=True, score=0.50, in_corral=False)
+        st_front = proc.process(
+            [Blob("blue_zone", 20, 0, 280, 58, 280 * 58, from_yolo=True, score=0.80), real_front_cyan, valid_green],
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+        )
+        self.assertEqual(st_front.corral_cyan_cnt, 0)
+        self.assertFalse(st_front.flags & VIS_FLAG_DROP_PATH_CLEAR)
+
+    def test_single_block_mode_prefers_isolated_target_over_crowded_pair(self) -> None:
+        cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam" / "config.json")
+        proc = RescueVisionProcessor(cfg)
+        # Close touching pair of green blocks near bottom-center (y2=210) vs farther isolated green on left (y2=155).
+        pair_a = Blob("green", 140, 178, 30, 32, 960, from_yolo=True, score=0.90)
+        pair_b = Blob("green", 168, 180, 30, 32, 960, from_yolo=True, score=0.88)
+        isolated = Blob("green", 60, 130, 24, 25, 600, from_yolo=True, score=0.86)
+
+        st_single = proc.process(
+            [pair_a, pair_b, isolated],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            max_materials_per_trip=1,
+        )
+        self.assertTrue(st_single.flags & VIS_FLAG_TARGET_VALID)
+        # Isolated green is at cx=72 (positive bearing > +220 mrad), whereas crowded pair is near center (~0 mrad).
+        self.assertGreater(st_single.target_err_x_mrad, 200)
+
+        # When ONLY the crowded pair exists, still selects one cleanly.
+        st_only_pair = proc.process(
+            [pair_a, pair_b],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            max_materials_per_trip=1,
+        )
+        self.assertTrue(st_only_pair.flags & VIS_FLAG_TARGET_VALID)
+        self.assertLess(abs(st_only_pair.target_err_x_mrad), 120)
+
+        # After unlock with max_materials_per_trip=2, close touching green pair is allowed (no crowd penalty).
+        st_multi = proc.process(
+            [pair_a, pair_b, isolated],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            max_materials_per_trip=2,
+        )
+        self.assertTrue(st_multi.flags & VIS_FLAG_TARGET_VALID)
+        self.assertLess(abs(st_multi.target_err_x_mrad), 120)
+
 
 if __name__ == "__main__":
     unittest.main()

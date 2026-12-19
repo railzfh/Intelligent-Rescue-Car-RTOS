@@ -25,8 +25,10 @@ from maixcam.protocol import (
     TEL_FLAG_GATE_CLOSED,
     TEL_FLAG_GATE_SETTLED,
     Telemetry,
+    VIS_FLAG_DROP_BASELINE_READY,
     VIS_FLAG_GATE_OPEN_SETTLED_ACK,
     VIS_FLAG_HOME_PLANNED,
+    VIS_FLAG_HOME_RAW_RIGHT,
     VIS_FLAG_HOME_VALID,
 )
 from maixcam.ui import TouchUIController
@@ -74,6 +76,8 @@ class GroundPlannerTest(unittest.TestCase):
     def test_protocol_flag_alias_and_config_validation(self) -> None:
         self.assertEqual(VIS_FLAG_HOME_PLANNED, 1 << 12)
         self.assertEqual(VIS_FLAG_HOME_PLANNED, VIS_FLAG_GATE_OPEN_SETTLED_ACK)
+        self.assertEqual(VIS_FLAG_HOME_RAW_RIGHT, 1 << 13)
+        self.assertEqual(VIS_FLAG_HOME_RAW_RIGHT, VIS_FLAG_DROP_BASELINE_READY)
 
         # Tunable config updates succeed and reject invalid types/ranges.
         applied = apply_config_updates(
@@ -237,7 +241,7 @@ class GroundPlannerTest(unittest.TestCase):
         assert self.proc.last_ground_plan is not None
         self.assertEqual(self.proc.last_ground_plan["mode"], "detour_right")
 
-        # Frame 2: cyan jitters across centerline to -1.5 cm -> 6 cm hysteresis holds "detour_right".
+        # Frame 2: cyan jitters across centerline to -1.5 cm -> 20 cm hysteresis holds "detour_right".
         self.proc.process(
             [home, _make_block_at_cm(self.cfg, "cyan", 52.0, -1.5)],
             camera_near_cmd=False,
@@ -248,18 +252,7 @@ class GroundPlannerTest(unittest.TestCase):
         assert self.proc.last_ground_plan is not None
         self.assertEqual(self.proc.last_ground_plan["mode"], "detour_right")
 
-        # Frame 3: cyan moves strongly right (-14 cm) -> cleanly switches to "detour_left".
-        self.proc.process(
-            [home, _make_block_at_cm(self.cfg, "cyan", 52.0, -14.0)],
-            camera_near_cmd=False,
-            camera_settled=True,
-            team=TEAM_RED,
-            first_green_unlocked=True,
-        )
-        assert self.proc.last_ground_plan is not None
-        self.assertEqual(self.proc.last_ground_plan["mode"], "detour_left")
-
-        # Frame 4: obstacle cleared -> immediately returns to "direct" without sticky bias.
+        # Frame 2b: single-frame direct flicker MUST NOT wipe out remembered detour side.
         self.proc.process(
             [home],
             camera_near_cmd=False,
@@ -269,6 +262,42 @@ class GroundPlannerTest(unittest.TestCase):
         )
         assert self.proc.last_ground_plan is not None
         self.assertEqual(self.proc.last_ground_plan["mode"], "direct")
+        self.assertEqual(self.proc._prev_detour_side, "right")
+
+        # Frame 2c: cyan reappears slightly across centerline -> still remembers "right" (no flip!).
+        self.proc.process(
+            [home, _make_block_at_cm(self.cfg, "cyan", 52.0, -1.5)],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_RED,
+            first_green_unlocked=True,
+        )
+        assert self.proc.last_ground_plan is not None
+        self.assertEqual(self.proc.last_ground_plan["mode"], "detour_right")
+
+        # Frame 3: cyan moves strongly right (-16 cm) -> cleanly switches to "detour_left".
+        self.proc.process(
+            [home, _make_block_at_cm(self.cfg, "cyan", 52.0, -16.0)],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_RED,
+            first_green_unlocked=True,
+        )
+        assert self.proc.last_ground_plan is not None
+        self.assertEqual(self.proc.last_ground_plan["mode"], "detour_left")
+
+        # Frame 4: obstacle cleared for 3 consecutive frames -> immediately "direct" and clears side on frame 3.
+        for _ in range(3):
+            self.proc.process(
+                [home],
+                camera_near_cmd=False,
+                camera_settled=True,
+                team=TEAM_RED,
+                first_green_unlocked=True,
+            )
+            assert self.proc.last_ground_plan is not None
+            self.assertEqual(self.proc.last_ground_plan["mode"], "direct")
+        self.assertIsNone(self.proc._prev_detour_side)
 
     def test_launch_heading_latch_standoff_normal_and_antiflip_guard(self) -> None:
         home = _make_home_at_cm(self.cfg, 90.0, 0.0)
@@ -519,6 +548,7 @@ class GroundPlannerTest(unittest.TestCase):
             ("oblique_clear", 0.0, -50.0, math.radians(35.0), (120.0, 0.0), []),
             ("cyan_dead_ahead", 0.0, 0.0, 0.0, (120.0, 0.0), [("cyan", 70.0, 0.0)]),
             ("green_soft_ahead", 0.0, 0.0, 0.0, (120.0, 0.0), [("green", 70.0, 0.0)]),
+            ("arena_run2_black_ahead", 0.0, 0.0, 0.0, (105.0, 0.0), [("black", 64.0, -2.0)]),
             ("cyan_oblique", 0.0, -40.0, math.radians(22.0), (120.0, 0.0), [("cyan", 65.0, -15.0)]),
             ("two_block_slalom", 0.0, 0.0, 0.0, (130.0, 0.0), [("cyan", 65.0, 8.0), ("green", 90.0, -18.0)]),
         ]
@@ -586,7 +616,8 @@ class GroundPlannerTest(unittest.TestCase):
                     if st.home_bottom_y >= 198 and abs(err) <= 0.18:
                         reached = True
                         break
-                    v_cm_s = (0.15 - (0.15 - 0.052) * (abs(err) / 0.18)) * 100.0 if abs(err) <= 0.18 else 0.0
+                    fwd_cone = 0.32 if (st.flags & VIS_FLAG_HOME_PLANNED) else 0.18
+                    v_cm_s = (0.15 - (0.15 - 0.052) * (abs(err) / fwd_cone)) * 100.0 if abs(err) <= fwd_cone else 0.0
                     omega = (
                         max(0.08 if v_cm_s > 0.0 else 0.20, min(0.95, 1.60 * abs(err))) * (1.0 if err >= 0.0 else -1.0)
                         if abs(err) > 0.07
@@ -602,6 +633,40 @@ class GroundPlannerTest(unittest.TestCase):
                 if any(k == "cyan" for k, _, _ in obs_list):
                     # Robot half-width (11.5 cm) + block half-width (2.5 cm) = 14.0 cm collision boundary.
                     self.assertGreater(min_cyan_front, 14.5, msg=f"scenario {name} clipped cyan ({min_cyan_front:.1f} cm)")
+
+    def test_fov_guard_never_inverts_detour_sign_and_sets_raw_right_flag(self) -> None:
+        """Reproduce arena Run 2 01:45.3 / 01:52.4: detour_left near right FOV cliff stays inside gentle rolling bound."""
+        # Place home far right in image (raw_home_err < -400 mrad) and black block on right-center forcing detour_left.
+        home_right = _make_home_at_cm(self.cfg, 95.0, -58.0, label="blue_zone")
+        black_blk = _make_block_at_cm(self.cfg, "black", 45.0, -14.0)
+        st = self.proc.process(
+            [home_right, black_blk],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+        )
+        self.assertTrue(st.flags & VIS_FLAG_HOME_PLANNED)
+        self.assertTrue(st.flags & VIS_FLAG_HOME_RAW_RIGHT)
+        plan = self.proc.last_ground_plan
+        assert plan is not None
+        self.assertLess(plan["raw_home_err_mrad"], -367)
+        if plan["mode"] == "detour_left":
+            # Bounded >= -120 mrad (well inside STM32 320 mrad rolling forward cone) so it never slams brakes/jerks back!
+            self.assertGreaterEqual(st.home_err_x_mrad, -120)
+
+        # Home on LEFT side of image clears VIS_FLAG_HOME_RAW_RIGHT.
+        proc_l = RescueVisionProcessor(self.cfg)
+        home_left = _make_home_at_cm(self.cfg, 95.0, +35.0, label="blue_zone")
+        st_l = proc_l.process(
+            [home_left],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+        )
+        self.assertTrue(st_l.flags & VIS_FLAG_HOME_PLANNED)
+        self.assertFalse(st_l.flags & VIS_FLAG_HOME_RAW_RIGHT)
 
 
 if __name__ == "__main__":

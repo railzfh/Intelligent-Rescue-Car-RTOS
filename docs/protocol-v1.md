@@ -162,8 +162,8 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `9` | `VIS_FLAG_REAR_CLEAR` | 显式后向传感器清空许可（当前仅前视单摄固定填 `0`；现行固件 `Available_Reverse_M()` 已旁路走廊裁切，直接按各状态配置距离执行倒车） |
 | `10` | `VIS_FLAG_MOTION_STALLED` | 协议位保留兼容 `ver=0x02`（旧版 16×12 空间运动估计器已移除，现行视觉固定置 `0`） |
 | `11` | `VIS_FLAG_DROP_PATH_CLEAR` | 冲坡前低头复核路径清空标志：`near_drop_roi`、衔接走廊及可见时的本方区/紫坡无浅蓝危险块，且在闭杆冲坡前复核（`gate_closed=True`、`MISSION_DROP_OPEN_AND_PUSH`、`drop_pushing=False`）时框前无与当前货物冲突的普通块；置 `0` 连续 3 帧触发闭杆带货弧线绕角 |
-| `12` | `VIS_FLAG_HOME_PLANNED`（兼容别名 `VIS_FLAG_GATE_OPEN_SETTLED_ACK`） | 远视地面单应局部路径规划生效标志：MaixCAM 已将 `home_err_x_mrad` 替换为含相机 `-2.99°` 偏航消除、安全区垂直入坡前置点、浅蓝/对手硬避障、普通块软绕行与 Pure Pursuit 前瞻的规划转向角；STM32 `APPROACH_HOME` 见此位置 `1` 时自动旁路旧版下位机跑道偏置（防双倍转向），为 `0` 时完整退回旧版跑道偏置 |
-| `13` | `VIS_FLAG_DROP_BASELINE_READY` | 协议位保留兼容 `ver=0x02`（旧版近视卸货基线已退役，现行视觉固定置 `0`） |
+| `12` | `VIS_FLAG_HOME_PLANNED`（兼容别名 `VIS_FLAG_GATE_OPEN_SETTLED_ACK`） | 远视地面单应局部路径规划生效标志：MaixCAM 已将 `home_err_x_mrad` 替换为含相机 `-2.99°` 偏航消除、安全区垂直入坡前置点、浅蓝/对手硬避障、普通块软绕行与 Pure Pursuit 前瞻的规划转向角；STM32 `APPROACH_HOME` 见此位置 `1` 时自动旁路旧版下位机跑道偏置（并放宽绕障滚动前进锥角至 `0.32 rad / 18.3°`，冲坡触发仍严守 `±10.3°`），为 `0` 时完整退回旧版跑道偏置 |
+| `13` | `VIS_FLAG_HOME_RAW_RIGHT`（兼容别名 `VIS_FLAG_DROP_BASELINE_READY`） | 仅在远视 `FAR` 且 `VIS_FLAG_HOME_PLANNED=1` 时有效：`1` 表示安全区原始图像中心位于画面右侧（`raw_home_err_mrad < 0`），`0` 表示位于左侧或居中；STM32 `APPROACH_HOME` 锁存此方位供丢安全区进入 `FIND_HOME` 时立即朝正确方向回扫（防规划角异号/死区误导反向满圈空转）；`NEAR` 视图固定置 `0` |
 | `14..15` | `VIS_FLAG_SETTLE_GEN` (`3 << 14`) | 2 位非零到位代号回传（`1..3`，`0` 表示无回执）：远视下对应 `PRE_MATCH`，近视下对应 `GATE_CLOSE` / `GATE_OPEN` |
 
 ### 5.2 遥测状态位 `TEL_FLAG_*`（`MSG_TELEMETRY.status_flags`）
