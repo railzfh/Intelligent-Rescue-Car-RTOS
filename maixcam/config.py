@@ -15,9 +15,21 @@ _BOOL_CONFIG_FIELDS = (
     "debug_server_enabled",
     "material_half_on_left_red",
     "material_half_on_left_blue",
+    "ground_planner_enabled",
     "yolo_dual_buff",
     "yolo_unknown_unmapped",
 )
+
+_DEFAULT_GROUND_H_FRONT_PX_TO_CM: List[List[float]] = [
+    [-0.22510135, -0.39705446, 2008.04524917],
+    [-7.57556274, 0.27745197, 1107.96587849],
+    [-0.00373607, 0.3235119, -1.0],
+]
+_DEFAULT_GROUND_H_FRONT_CM_TO_PX: List[List[float]] = [
+    [116.8322026, -211.45020594, 324.73619427],
+    [3.81550763, -2.51673757, 4873.25261299],
+    [0.79786849, -0.02420115, 1.0],
+]
 
 
 def _is_exact_int(value: Any) -> bool:
@@ -66,6 +78,22 @@ class RescueVisionConfig:
     # Same-frame white-floor adaptive RGB saturation threshold for safe-zone inside check.
     # Checks normalized relative saturation below block.y2; set to 0.0 to force pure-YOLO 2D inset fallback.
     zone_inside_sat_th: float = 0.25
+
+    # FAR-view 9-point ground-plane homography local path planning (front-bar frame: +X forward, +Y left, cm).
+    ground_planner_enabled: bool = True
+    ground_l_front_cm: float = 19.0
+    ground_car_width_cm: float = 23.0
+    ground_standoff_cm: float = 32.0
+    ground_hazard_inflate_cm: float = 22.0
+    ground_block_inflate_cm: float = 18.0
+    ground_opponent_inflate_cm: float = 32.0
+    ground_lookahead_cm: float = 40.0
+    ground_h_front_px_to_cm: List[List[float]] = field(
+        default_factory=lambda: [list(row) for row in _DEFAULT_GROUND_H_FRONT_PX_TO_CM]
+    )
+    ground_h_front_cm_to_px: List[List[float]] = field(
+        default_factory=lambda: [list(row) for row in _DEFAULT_GROUND_H_FRONT_CM_TO_PX]
+    )
 
     # NEAR-view calibrated ROIs (camera pitched down onto corral mouth & front pre-push zone).
     near_corral_roi: List[int] = field(default_factory=lambda: [88, 128, 144, 96])
@@ -144,6 +172,35 @@ class RescueVisionConfig:
             raise ValueError(
                 f"zone_inside_sat_th must be a finite number in [0, 1], got {self.zone_inside_sat_th!r}"
             )
+        for name, lo, hi, allow_zero in (
+            ("ground_l_front_cm", 0.0, 100.0, True),
+            ("ground_car_width_cm", 0.0, 100.0, False),
+            ("ground_standoff_cm", 0.0, 120.0, True),
+            ("ground_hazard_inflate_cm", 0.0, 100.0, True),
+            ("ground_block_inflate_cm", 0.0, 100.0, True),
+            ("ground_opponent_inflate_cm", 0.0, 120.0, True),
+            ("ground_lookahead_cm", 0.0, 200.0, False),
+        ):
+            val = getattr(self, name)
+            if not _is_finite_number(val):
+                raise ValueError(f"{name} must be a finite number, got {val!r}")
+            fval = float(val)
+            if (fval < lo if allow_zero else fval <= lo) or fval > hi:
+                op = "[" if allow_zero else "("
+                raise ValueError(f"{name} must be in {op}{lo}, {hi}], got {val!r}")
+        for name in ("ground_h_front_px_to_cm", "ground_h_front_cm_to_px"):
+            mat = getattr(self, name)
+            if (
+                not isinstance(mat, (list, tuple))
+                or len(mat) != 3
+                or not all(
+                    isinstance(row, (list, tuple))
+                    and len(row) == 3
+                    and all(_is_finite_number(v) for v in row)
+                    for row in mat
+                )
+            ):
+                raise ValueError(f"{name} must be a 3x3 matrix of finite numbers")
         for name, roi in (
             ("near_corral_roi", self.near_corral_roi),
             ("near_sweep_roi", self.near_sweep_roi),

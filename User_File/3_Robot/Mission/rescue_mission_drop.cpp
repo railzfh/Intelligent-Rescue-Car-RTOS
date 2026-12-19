@@ -118,6 +118,11 @@ void Class_Rescue_Mission::Reset_Home_Align_Filter()
 
 float Class_Rescue_Mission::Update_Home_Align_Bias_Rad(const Struct_Mission_Inputs &in, float vis_err_rad)
 {
+    // MaixCAM 地面单应局部路径规划已直接输出含跑道切入与避障的期望转向角，不再叠加下位机旧版跑道偏置。
+    if ((Latest_Vision.flags & VIS_FLAG_HOME_PLANNED) != 0U)
+    {
+        return 0.0f;
+    }
     // 冲坡前绕角后当趟暂停跑道拉回中线偏置，避免刚沿弧线绕开门口障碍又被拉回障碍正后方。
     if (Drop_Detour_Attempts > 0U)
     {

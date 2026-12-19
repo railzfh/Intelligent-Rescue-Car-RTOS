@@ -721,6 +721,11 @@ def run_maixcam(config_path: Path | None = None) -> None:
                 drop_pushing=drop_pushing,
                 pre_match_settle_gen=effective_pre_match_gen,
                 gate_settle_gen=effective_gate_settle_gen,
+                start_zone=telemetry.start_zone if config_locked else (telemetry.start_zone or ui.config.start_zone),
+                yaw_cdeg=telemetry.yaw_cdeg,
+                config_locked=config_locked,
+                vx_mm_s=telemetry.vx_mm_s,
+                now_ms=uptime_ms,
             )
 
             # 3. Poll touchscreen (locked automatically once MC02 confirms launch).
