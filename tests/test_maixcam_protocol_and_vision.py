@@ -1004,6 +1004,21 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertEqual(st_front.corral_cyan_cnt, 0)
         self.assertFalse(st_front.flags & VIS_FLAG_DROP_PATH_CLEAR)
 
+        # Case 5: real 36x36 cyan cube near top border (y=10) overlapping blue_zone MUST NOT be suppressed!
+        real_top_cyan = Blob("cyan", 140, 10, 36, 36, 1296, from_yolo=True, score=0.70, in_corral=False)
+        st_top = proc.process(
+            [Blob("blue_zone", 20, 0, 280, 62, 280 * 62, from_yolo=True, score=0.82), real_top_cyan, valid_green],
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+        )
+        self.assertEqual(st_top.corral_cyan_cnt, 0)
+        self.assertFalse(st_top.flags & VIS_FLAG_DROP_PATH_CLEAR)
+
     def test_single_block_mode_prefers_isolated_target_over_crowded_pair(self) -> None:
         cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam" / "config.json")
         proc = RescueVisionProcessor(cfg)
@@ -1047,6 +1062,21 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         )
         self.assertTrue(st_multi.flags & VIS_FLAG_TARGET_VALID)
         self.assertLess(abs(st_multi.target_err_x_mrad), 120)
+
+        # Orange casualty must ALWAYS be carried alone, so even with max_materials_per_trip=2 prefer isolated orange.
+        crowded_orange = Blob("orange", 145, 178, 30, 32, 960, from_yolo=True, score=0.92)
+        neighbor_green = Blob("green", 172, 180, 28, 30, 840, from_yolo=True, score=0.88)
+        isolated_orange = Blob("orange", 58, 130, 24, 25, 600, from_yolo=True, score=0.86)
+        st_orange = proc.process(
+            [crowded_orange, neighbor_green, isolated_orange],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            max_materials_per_trip=2,
+        )
+        self.assertTrue(st_orange.flags & VIS_FLAG_TARGET_VALID)
+        self.assertGreater(st_orange.target_err_x_mrad, 200)
 
 
 if __name__ == "__main__":

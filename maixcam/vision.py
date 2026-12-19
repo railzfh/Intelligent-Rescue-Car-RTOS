@@ -634,7 +634,7 @@ class RescueVisionProcessor:
                     hazard_penalty = 1
                     break
             crowd_penalty = 0
-            if penalize_crowded:
+            if penalize_crowded or b.label == "orange":
                 b_cm = _project_px_to_cm(h_px_to_cm, b.cx, float(b.y2))
                 for other in floor_neighbors:
                     if other is b:
@@ -817,7 +817,7 @@ class RescueVisionProcessor:
             if ix2 > ix1 and iy2 > iy1:
                 inter_area = (ix2 - ix1) * (iy2 - iy1)
                 if (inter_area * 2 >= blob_area) and (
-                    blob.w >= 85 or blob.h >= 85 or blob.pixels >= 6000 or blob.y <= 15
+                    blob.w >= 85 or blob.h >= 85 or blob.pixels >= 6000
                 ):
                     return True
         # Rule B: blue_zone dropped out in NEAR view, leaving a huge mat slab pinned to top border above corral.
