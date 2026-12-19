@@ -67,6 +67,7 @@ struct Struct_Mission_Config
     float align_max_omega_rad_s = 0.95f;
     float align_deadband_rad = 0.07f;          // ~4 deg center deadband to absorb camera/YOLO latency
     float approach_forward_err_rad = 0.18f;    // ~10 deg cone: center target first, then advance while tracking
+    float planned_home_forward_err_rad = 0.32f;// ~18.3 deg rolling detour cone when VIS_FLAG_HOME_PLANNED is active
     uint32_t target_lost_hold_ms = 500U;       // Hold lock across brief YOLO/LAB dropouts before re-searching
     float target_yaw_sign = 1.0f;              // +1: left-positive bearing -> +omega CCW; flip to -1 if mirrored
     uint16_t pitch_track_init_us = 1310U;      // Starting pitch when entering dynamic vertical tracking
@@ -88,8 +89,8 @@ struct Struct_Mission_Config
 
     float min_proven_reverse_m = 0.06f;        // Minimum proven swept corridor before reverse is authorized
     float max_proven_reverse_m = 0.26f;        // Maximum tracked forward swept corridor
-    float separate_backout_m = -0.18f;
-    float separate_turn_rad = 0.45f;
+    float separate_backout_m = -0.26f;         // Clear the ~26.6 cm FAR blind zone so rejected blocks are never re-scooped
+    float separate_turn_rad = 1.50f;           // ~86 deg turn swings rejected pairs completely outside 57 deg camera FOV
     float drop_push_distance_m = 0.40f;
     float drop_push_speed_mps = 0.165f;
     float drop_backout_distance_m = -0.35f;
@@ -265,7 +266,7 @@ private:
                                Struct_Mission_Output &out) const;
     void Command_Turn_Move(float delta_yaw_rad, uint32_t timeout_ms, Struct_Mission_Output &out) const;
     float Compute_Align_Omega(float err_rad, float min_omega_rad_s) const;
-    float Compute_Approach_Linear_Mps(float abs_err_rad) const;
+    float Compute_Approach_Linear_Mps(float abs_err_rad, float max_forward_err_rad = -1.0f) const;
     void Abort_Inspect_To_Separate(uint32_t now_ms);
     void Start_Separate_Turn(uint32_t now_ms, Struct_Mission_Output &out);
     void Abort_Drop_Precheck_To_Separate(uint32_t now_ms);
@@ -363,6 +364,7 @@ private:
     uint8_t Drop_Blocked_Count = 0U;
     uint8_t Drop_Empty_Count = 0U;
     uint8_t Drop_Excess_Count = 0U;
+    uint8_t Inspect_Excess_Count = 0U;
     uint8_t Drop_Residual_Count = 0U;
     bool Drop_Verify_Saw_Residual = false;
     uint8_t Drop_Repush_Count = 0U;
@@ -377,6 +379,7 @@ private:
     uint32_t Last_Target_Seen_Ms = 0U;
     float Last_Target_Err_Rad = 0.0f;
     bool Has_Last_Target_Err = false;
+    int8_t Last_Home_Raw_Dir = 0; // +1 raw home on LEFT, -1 raw home on RIGHT, 0 unknown
     bool Pitch_Track_Active = false;
     bool Pitch_Track_Low_Zone = false;         // Hysteresis latch once tracking drops below 1150 us (prevents gate chatter)
     float Pitch_Track_Us = 1310.0f;

@@ -1010,8 +1010,8 @@ int main(int argc, char **argv) {
         feed_near_r7(fseq++, 0U, 1U, 0U);
         Step(++tm, false);
         Wait_Backout_Gate_Open_And_Reverse(tm, fseq);
-        // Move wheels the full reverse distance so Chassis_Drive completes normally on next tick!
-        const float rev_rad = -0.25f / Drive_Wheel_Radius_M;
+        // Move wheels the full reverse distance (> separate_backout_m 0.26 m / 0.90 odom scale) so Chassis_Drive completes normally!
+        const float rev_rad = -0.35f / Drive_Wheel_Radius_M;
         M2006[0].angle += M2006_Direction[0] * rev_rad;
         M2006[1].angle += M2006_Direction[1] * rev_rad;
         M2006[0].omega = M2006[1].omega = 0.0f;

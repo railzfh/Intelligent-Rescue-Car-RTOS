@@ -121,6 +121,7 @@ float Class_Rescue_Mission::Update_Home_Align_Bias_Rad(const Struct_Mission_Inpu
     // MaixCAM 地面单应局部路径规划已直接输出含跑道切入与避障的期望转向角，不再叠加下位机旧版跑道偏置。
     if ((Latest_Vision.flags & VIS_FLAG_HOME_PLANNED) != 0U)
     {
+        Reset_Home_Align_Filter();
         return 0.0f;
     }
     // 冲坡前绕角后当趟暂停跑道拉回中线偏置，避免刚沿弧线绕开门口障碍又被拉回障碍正后方。
@@ -197,10 +198,23 @@ void Class_Rescue_Mission::Step_Find_Home(const Struct_Mission_Inputs &in, Struc
     if ((Latest_Vision.flags & VIS_FLAG_HOME_VALID) != 0U)
     {
         const float err_rad = Bearing_Err_To_Rad(Latest_Vision.home_err_x_mrad);
+        const bool home_planned = ((Latest_Vision.flags & VIS_FLAG_HOME_PLANNED) != 0U);
         const float steer_err_rad = err_rad + Update_Home_Align_Bias_Rad(in, err_rad);
         Last_Target_Seen_Ms = in.now_ms;
         Last_Target_Err_Rad = err_rad;
         Has_Last_Target_Err = true;
+        if (home_planned)
+        {
+            Last_Home_Raw_Dir = ((Latest_Vision.flags & VIS_FLAG_HOME_RAW_RIGHT) != 0U) ? -1 : 1;
+        }
+        else if (std::fabs(err_rad) > Config.align_deadband_rad)
+        {
+            Last_Home_Raw_Dir = (err_rad >= 0.0f) ? 1 : -1;
+        }
+        else
+        {
+            Last_Home_Raw_Dir = 0;
+        }
         Enter_State(MISSION_APPROACH_HOME, in.now_ms);
         const float omega = Compute_Align_Omega(steer_err_rad, Config.align_min_omega_rad_s);
         out.drive_action = DRIVE_ACTION_VELOCITY;
@@ -209,8 +223,22 @@ void Class_Rescue_Mission::Step_Find_Home(const Struct_Mission_Inputs &in, Struc
     }
     else
     {
+        // 丢安全区后优先按原始安全区出画方位回扫（严禁被规划绕障角或死区误导反向满圈盲转）；
+        // 新进入寻区且已锁存 Z1~Z4 航向时按 Home_Entry_Heading_Rad 最短角扫向安全区。
         float search_omega = Config.search_omega_rad_s;
-        if (Has_Last_Target_Err && std::fabs(Last_Target_Err_Rad) > Config.align_deadband_rad)
+        if (Last_Home_Raw_Dir != 0)
+        {
+            search_omega = (Last_Home_Raw_Dir > 0) ? Config.search_omega_rad_s : -Config.search_omega_rad_s;
+        }
+        else if (Home_Heading_Valid && in.heading_valid && std::isfinite(in.heading_rad))
+        {
+            const float delta = Wrap_Angle_Rad(Home_Entry_Heading_Rad - in.heading_rad);
+            if (std::fabs(delta) > Config.align_deadband_rad)
+            {
+                search_omega = (delta >= 0.0f) ? Config.search_omega_rad_s : -Config.search_omega_rad_s;
+            }
+        }
+        else if (Has_Last_Target_Err && std::fabs(Last_Target_Err_Rad) > Config.align_deadband_rad)
         {
             search_omega = (Last_Target_Err_Rad >= 0.0f) ? Config.search_omega_rad_s : -Config.search_omega_rad_s;
         }
@@ -247,9 +275,18 @@ void Class_Rescue_Mission::Step_Approach_Home(const Struct_Mission_Inputs &in, S
     {
         const float err_rad = Bearing_Err_To_Rad(Latest_Vision.home_err_x_mrad);
         const float abs_err = std::fabs(err_rad);
+        const bool home_planned = ((Latest_Vision.flags & VIS_FLAG_HOME_PLANNED) != 0U);
         Last_Target_Seen_Ms = in.now_ms;
         Last_Target_Err_Rad = err_rad;
         Has_Last_Target_Err = true;
+        if (home_planned)
+        {
+            Last_Home_Raw_Dir = ((Latest_Vision.flags & VIS_FLAG_HOME_RAW_RIGHT) != 0U) ? -1 : 1;
+        }
+        else if (abs_err > Config.align_deadband_rad)
+        {
+            Last_Home_Raw_Dir = (err_rad >= 0.0f) ? 1 : -1;
+        }
 
         // 只要对准己方安全区目标半区中心（±10°）且底边像素到达坡前线（>= home_drop_bottom_y），
         // 保持闭杆（1513 us）并低头近视（1000 us）进入冲坡前复核。
@@ -265,10 +302,22 @@ void Class_Rescue_Mission::Step_Approach_Home(const Struct_Mission_Inputs &in, S
         }
         const float steer_err_rad = err_rad + Update_Home_Align_Bias_Rad(in, err_rad);
         const float abs_steer_err = std::fabs(steer_err_rad);
-        const float linear =
-            (abs_steer_err <= Config.approach_forward_err_rad && abs_err <= Home_Align_Max_Vis_Err_Rad)
-                ? Compute_Approach_Linear_Mps(abs_steer_err)
-                : 0.0f;
+        float linear = 0.0f;
+        if (home_planned)
+        {
+            // 地面单应局部路径规划已做视野与避障约束，允许在更宽锥角（默认 0.32 rad / 18.3°）内边走边绕，
+            // 避免 10° 处刹停原地猛转将安全区甩出视野引发极限环抽搐。
+            const float forward_cone =
+                std::max(Config.approach_forward_err_rad, Config.planned_home_forward_err_rad);
+            if (abs_steer_err <= forward_cone)
+            {
+                linear = Compute_Approach_Linear_Mps(abs_steer_err, forward_cone);
+            }
+        }
+        else if (abs_steer_err <= Config.approach_forward_err_rad && abs_err <= Home_Align_Max_Vis_Err_Rad)
+        {
+            linear = Compute_Approach_Linear_Mps(abs_steer_err);
+        }
         // 前进时履带已在滚动，使用更低的最小角速度下限抑制死区边界阶跃画龙；原地转向仍用 align_min_omega_rad_s。
         const float min_omega =
             (linear > 0.0f) ? Config.align_move_min_omega_rad_s : Config.align_min_omega_rad_s;

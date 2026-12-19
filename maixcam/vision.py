@@ -30,6 +30,7 @@ from .protocol import (
     VIS_FLAG_DROP_PATH_CLEAR,
     VIS_FLAG_HOME_HALF_MATCH,
     VIS_FLAG_HOME_PLANNED,
+    VIS_FLAG_HOME_RAW_RIGHT,
     VIS_FLAG_HOME_VALID,
     VIS_FLAG_MOTION_STALLED,
     VIS_FLAG_OPPONENT_NEAR,
@@ -136,7 +137,8 @@ def _point_in_any_rect(px: int, py: int, rects: Sequence[Tuple[int, int, int, in
 
 
 _GROUND_ANTI_FLIP_MAX_RAD = 1.80
-_GROUND_DETOUR_HYST_CM = 8.0
+_GROUND_DETOUR_HYST_CM = 20.0
+_GROUND_DIRECT_RESET_FRAMES = 3
 _GROUND_FAN_OFFSETS_CM = (-65.0, -45.0, -28.0, 28.0, 45.0, 65.0)
 _GROUND_OBS_MEM_TTL_S = 6.0
 _GROUND_OBS_MEM_MAX = 12
@@ -351,6 +353,7 @@ class RescueVisionProcessor:
         self._launch_yaw_rad: Optional[float] = None
         self._home_entry_yaw_rad: Optional[float] = None
         self._prev_detour_side: Optional[str] = None
+        self._direct_clear_streak: int = 0
         self._obs_memory: List[Tuple[float, float, float, str, bool, float, int]] = []
         self._prev_ground_now_ms: Optional[int] = None
         self._prev_ground_yaw_rad: Optional[float] = None
@@ -602,11 +605,20 @@ class RescueVisionProcessor:
         ramps: Sequence[Blob] = (),
         aligned_img=None,
         floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
+        max_materials_per_trip: int = 1,
+        unknowns: Sequence[Blob] = (),
     ) -> Optional[Blob]:
         # Rule priority: before unlock ONLY green; after unlock orange (15) > black (10) > green (5).
         priority = {"orange": 3, "black": 2, "green": 1}
-        all_blocks = blocks + hazards
-        candidates: List[Tuple[int, int, float, Blob]] = []
+        all_blocks = list(blocks) + list(hazards) + list(unknowns)
+        floor_neighbors = [
+            o
+            for o in (list(blocks) + list(unknowns))
+            if not self._is_block_inside_safe_zone(o, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache)
+        ]
+        penalize_crowded = (not first_green_unlocked) or (int(max_materials_per_trip) <= 1)
+        h_px_to_cm = self.cfg.ground_h_front_px_to_cm
+        candidates: List[Tuple[int, int, int, float, Blob]] = []
         for b in blocks:
             if b.label not in priority:
                 continue
@@ -621,20 +633,39 @@ class RescueVisionProcessor:
                 if abs(b.cx - hz.cx) < 42 and abs(b.cy - hz.cy) < 36:
                     hazard_penalty = 1
                     break
+            crowd_penalty = 0
+            if penalize_crowded or b.label == "orange":
+                b_cm = _project_px_to_cm(h_px_to_cm, b.cx, float(b.y2))
+                for other in floor_neighbors:
+                    if other is b:
+                        continue
+                    px_close = (
+                        abs(b.cx - other.cx) < max(36.0, 0.75 * float(b.w + other.w))
+                        and abs(b.cy - other.cy) < max(28.0, 0.70 * float(b.h + other.h))
+                    )
+                    cm_close = False
+                    if b_cm is not None:
+                        o_cm = _project_px_to_cm(h_px_to_cm, other.cx, float(other.y2))
+                        if o_cm is not None and math.hypot(b_cm[0] - o_cm[0], b_cm[1] - o_cm[1]) <= 14.0:
+                            cm_close = True
+                    if px_close or cm_close:
+                        crowd_penalty = 1
+                        break
             y_dist_px = max(0, int(self.cfg.frame_height) - int(b.y2))
             x_off_px = abs(b.cx - 0.5 * self.cfg.frame_width)
             candidates.append(
                 (
                     -priority[b.label],
                     hazard_penalty,
+                    crowd_penalty,
                     y_dist_px + 0.5 * x_off_px,
                     b,
                 )
             )
         if not candidates:
             return None
-        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-        return candidates[0][3]
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        return candidates[0][4]
 
     def _target_half_bounds(self, home: Blob, team: int, carrying_casualty: bool) -> Tuple[float, float, float]:
         """Return (target_x1, target_x2, aim_x) past the 20 mm divider for the active cargo half."""
@@ -769,6 +800,35 @@ class RescueVisionProcessor:
             blocking.append(b)
         return blocking
 
+    def _is_near_blue_mat_cyan_fp(self, blob: Blob, zones: Sequence[Blob]) -> bool:
+        """Reject huge NEAR-view blue_zone mat slabs misclassified as cyan while keeping real cyan blocks fail-closed."""
+        if blob.label != "cyan":
+            return False
+        corral_top = float(self.cfg.near_corral_roi[1])
+        blob_area = max(1, blob.w * blob.h)
+        # Rule A: cyan slab heavily overlapping a detected blue_zone mat in NEAR view.
+        for z in zones:
+            if z.label != "blue_zone":
+                continue
+            ix1 = max(blob.x, z.x)
+            iy1 = max(blob.y, z.y)
+            ix2 = min(blob.x2, z.x2)
+            iy2 = min(blob.y2, z.y2)
+            if ix2 > ix1 and iy2 > iy1:
+                inter_area = (ix2 - ix1) * (iy2 - iy1)
+                if (inter_area * 2 >= blob_area) and (
+                    blob.w >= 85 or blob.h >= 85 or blob.pixels >= 6000
+                ):
+                    return True
+        # Rule B: blue_zone dropped out in NEAR view, leaving a huge mat slab pinned to top border above corral.
+        if (
+            blob.y <= 12
+            and blob.cy < corral_top
+            and (blob.w >= 110 or blob.h >= 100 or blob.pixels >= 9000)
+        ):
+            return True
+        return False
+
     def _update_launch_heading_latch(
         self,
         *,
@@ -785,6 +845,7 @@ class RescueVisionProcessor:
             self._home_entry_yaw_rad = None
             if mission_state == MISSION_PRE_MATCH:
                 self._prev_detour_side = None
+                self._direct_clear_streak = 0
                 self._obs_memory.clear()
                 self._prev_ground_now_ms = None
                 self._prev_ground_yaw_rad = None
@@ -989,13 +1050,14 @@ class RescueVisionProcessor:
             ("direct", None, direct_pts)
         ]
 
-        for ox, oy, r_cm, _kind, _is_hard in obstacles:
+        for ox, oy, r_cm, _kind, is_hard in obstacles:
             if ox < -12.0:
                 continue
+            shoulder_pad = 7.0 if is_hard else 4.5
             for sign in (1.0, -1.0):
                 side = "left" if sign > 0.0 else "right"
                 mode = f"detour_{side}"
-                wy = max(-110.0, min(110.0, oy + sign * (r_cm + 8.0)))
+                wy = max(-110.0, min(110.0, oy + sign * (r_cm + shoulder_pad)))
                 w1x = max(6.0, ox - 1.05 * r_cm)
                 w2x = min(hx - 2.0, ox + 1.15 * r_cm)
                 has_shoulder = w2x > w1x + 2.0
@@ -1063,9 +1125,15 @@ class RescueVisionProcessor:
                 best_hp = hp
                 best_sp = sp
 
-        self._prev_detour_side = best_side
+        if best_side is not None:
+            self._prev_detour_side = best_side
+            self._direct_clear_streak = 0
+        else:
+            self._direct_clear_streak += 1
+            if self._direct_clear_streak >= _GROUND_DIRECT_RESET_FRAMES:
+                self._prev_detour_side = None
 
-        # Safe Pure Pursuit lookahead & chassis-center steering with FOV keep-in-view bound.
+        # Safe Pure Pursuit lookahead & chassis-center steering with non-inverting FOV keep-in-view bound.
         lx, ly = _safe_pure_pursuit_lookahead(
             best_pts,
             obstacles,
@@ -1075,10 +1143,21 @@ class RescueVisionProcessor:
         steer_rad = math.atan2(ly, lx + l_front)
         planned_err_mrad = int(round(steer_rad * 1000.0))
         max_fov_off_mrad = int(round(math.radians(max(18.0, self.cfg.camera_hfov_deg * 0.5 - 7.5)) * 1000.0))
-        planned_err_mrad = max(
-            raw_home_err_mrad - max_fov_off_mrad,
-            min(raw_home_err_mrad + max_fov_off_mrad, planned_err_mrad),
-        )
+        if best_mode == "detour_left" and planned_err_mrad > 0:
+            # Keep home glued inside the right FOV cliff without violently jerking back:
+            # -70..0 mrad stays inside STM32 deadband (full forward glide), and >= -120 mrad
+            # only applies a gentle rolling keep-in-view arc (well inside 320 mrad forward cone)
+            # when home approaches the very edge of the 57 deg camera FOV.
+            upper = max(-120, raw_home_err_mrad + max_fov_off_mrad)
+            planned_err_mrad = min(upper, planned_err_mrad)
+        elif best_mode == "detour_right" and planned_err_mrad < 0:
+            lower = min(120, raw_home_err_mrad - max_fov_off_mrad)
+            planned_err_mrad = max(lower, planned_err_mrad)
+        else:
+            planned_err_mrad = max(
+                raw_home_err_mrad - max_fov_off_mrad,
+                min(raw_home_err_mrad + max_fov_off_mrad, planned_err_mrad),
+            )
         planned_err_mrad = max(-600, min(600, planned_err_mrad))
 
         home_px_pt = _project_h(h_cm_to_px, hx, hy)
@@ -1148,7 +1227,7 @@ class RescueVisionProcessor:
         vx_mm_s: int = 0,
         now_ms: Optional[int] = None,
     ) -> VisionState:
-        _ = (max_materials_per_trip, wheels_moving)
+        _ = wheels_moving
         self._frame_seq = (self._frame_seq + 1) & 0xFFFF
         self.last_ground_plan = None
         self._update_launch_heading_latch(
@@ -1163,6 +1242,7 @@ class RescueVisionProcessor:
             view = CAMERA_VIEW_NEAR if camera_near_cmd else CAMERA_VIEW_FAR
         if view != CAMERA_VIEW_FAR:
             self._prev_detour_side = None
+            self._direct_clear_streak = 0
             self._obs_memory.clear()
             self._prev_ground_now_ms = None
             self._prev_ground_yaw_rad = None
@@ -1259,6 +1339,8 @@ class RescueVisionProcessor:
                     planned_err, plan_meta = plan_res
                     state.home_err_x_mrad = planned_err
                     flags |= VIS_FLAG_HOME_PLANNED
+                    if home_err < 0:
+                        flags |= VIS_FLAG_HOME_RAW_RIGHT
                     self.last_ground_plan = plan_meta
             residuals: List[Blob] = []
             if mission_state == MISSION_DROP_BACKOUT_VERIFY:
@@ -1292,6 +1374,8 @@ class RescueVisionProcessor:
                     ramps,
                     aligned_img=aligned_img,
                     floor_wb_cache=floor_wb_cache,
+                    max_materials_per_trip=max_materials_per_trip,
+                    unknowns=unknowns,
                 )
             if best is not None:
                 flags |= VIS_FLAG_TARGET_VALID
@@ -1310,11 +1394,13 @@ class RescueVisionProcessor:
 
         elif view == CAMERA_VIEW_NEAR:
             self._prev_detour_side = None
+            self._direct_clear_streak = 0
             self._obs_memory.clear()
             self._prev_ground_now_ms = None
             self._prev_ground_yaw_rad = None
             corral_roi = self.cfg.near_corral_roi
             sweep_roi = self.cfg.near_sweep_roi
+            near_hazards = [b for b in hazards if not self._is_near_blue_mat_cyan_fp(b, zones)]
             green_cnt = 0
             black_cnt = 0
             orange_cnt = 0
@@ -1333,7 +1419,7 @@ class RescueVisionProcessor:
                 if not sweep_occupied and (b.in_sweep if b.in_sweep is not None else _blob_in_roi(b, sweep_roi)):
                     sweep_occupied = True
 
-            for b in hazards:
+            for b in near_hazards:
                 if b.in_corral if b.in_corral is not None else _blob_in_roi(b, corral_roi):
                     cyan_cnt += 1
                 if not sweep_occupied and (b.in_sweep if b.in_sweep is not None else _blob_in_roi(b, sweep_roi)):
@@ -1356,7 +1442,7 @@ class RescueVisionProcessor:
             if not sweep_occupied:
                 flags |= VIS_FLAG_SWEEP_CLEAR
 
-            blocking_hazards = self._collect_drop_path_hazards(home, assoc_ramp, hazards)
+            blocking_hazards = self._collect_drop_path_hazards(home, assoc_ramp, near_hazards)
             blocking_conflicts: List[Blob] = []
             if (
                 gate_closed is True
@@ -1368,7 +1454,7 @@ class RescueVisionProcessor:
                     zone_blobs=zone_blobs,
                     ramps=ramps,
                     blocks=blocks,
-                    hazards=hazards,
+                    hazards=near_hazards,
                     first_green_unlocked=first_green_unlocked,
                     carrying_casualty=carrying_casualty,
                     aligned_img=aligned_img,

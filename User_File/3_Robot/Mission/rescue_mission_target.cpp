@@ -29,10 +29,7 @@ void Class_Rescue_Mission::Start_Separate_Turn(uint32_t now_ms, Struct_Mission_O
     Sub_Phase = 3U;
     State_Enter_Ms = now_ms;
     Command_Turn_Move(sep_turn_sign * sep_turn_rad, 4000U, out);
-    if (Pending_Separate_Turn_Sign == 0.0f)
-    {
-        Escape_Sign = -Escape_Sign;
-    }
+    // 连续分离保持同向旋转扫向场中其他孤立物块，避免左右交替摆回同一对双块。
 }
 
 void Class_Rescue_Mission::Step_Search_Target(const Struct_Mission_Inputs &in, Struct_Mission_Output &out)
@@ -60,8 +57,17 @@ void Class_Rescue_Mission::Step_Search_Target(const Struct_Mission_Inputs &in, S
     }
     else
     {
-        // 若刚刚追丢目标，优先朝目标最后消失的一侧转回寻找；否则按队别默认方向慢速巡扫。
+        // 若刚刚追丢目标，优先朝目标最后消失的一侧转回寻找；
+        // 否则优先按出发区几何朝场地中央一侧旋转（Z1/Z4 朝左 +ω，Z2/Z3 朝右 -ω），Z0 时退回队色默认方向。
         float search_omega = (Team == RESCUE_TEAM_BLUE) ? -Config.search_omega_rad_s : Config.search_omega_rad_s;
+        if (Start_Zone == 1U || Start_Zone == 4U)
+        {
+            search_omega = Config.search_omega_rad_s;
+        }
+        else if (Start_Zone == 2U || Start_Zone == 3U)
+        {
+            search_omega = -Config.search_omega_rad_s;
+        }
         if (Has_Last_Target_Err && std::fabs(Last_Target_Err_Rad) > Config.align_deadband_rad)
         {
             search_omega = (Last_Target_Err_Rad >= 0.0f) ? Config.search_omega_rad_s : -Config.search_omega_rad_s;
@@ -248,8 +254,9 @@ void Class_Rescue_Mission::Step_Inspect_Corral(const Struct_Mission_Inputs &in, 
         Abort_Inspect_To_Separate(in.now_ms);
         return;
     }
-    if (ctx.near_hazard_event)
+    if (ctx.near_cyan_event || Latest_Vision.corral_cyan_cnt > 0U)
     {
+        // 围框内发现浅蓝危险块：单帧即刻开杆分离，零容忍。
         Abort_Inspect_To_Separate(in.now_ms);
         return;
     }
@@ -267,7 +274,8 @@ void Class_Rescue_Mission::Step_Inspect_Corral(const Struct_Mission_Inputs &in, 
         const Enum_Corral_Verdict verdict = Validate_Corral(Latest_Vision);
         if (verdict == CORRAL_VALID_MATERIALS || verdict == CORRAL_VALID_CASUALTY)
         {
-            if (ctx.near_non_valid_corral_event)
+            Inspect_Excess_Count = 0U;
+            if (ctx.near_non_valid_corral_event || ctx.near_hazard_event)
             {
                 Confirm_Count = 0U;
             }
@@ -304,11 +312,18 @@ void Class_Rescue_Mission::Step_Inspect_Corral(const Struct_Mission_Inputs &in, 
         }
         else if (verdict == CORRAL_ILLEGAL_HAZARD_OR_EXCESS)
         {
-            Abort_Inspect_To_Separate(in.now_ms);
+            // 非浅蓝超量/混装（如对手铲叉或遮挡造成单帧裂框）：立即清零 Confirm_Count 禁止误锁货，
+            // 连续 3 帧确认仍超量再开杆分离，与 DROP_OPEN_AND_PUSH Sub 0 保持一致。
+            Confirm_Count = 0U;
+            if (++Inspect_Excess_Count >= Config.confirm_frames_required)
+            {
+                Abort_Inspect_To_Separate(in.now_ms);
+            }
         }
         else
         {
             Confirm_Count = 0U;
+            Inspect_Excess_Count = 0U;
         }
     }
 }
