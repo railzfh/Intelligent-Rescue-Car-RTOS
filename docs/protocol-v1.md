@@ -55,7 +55,7 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `0x02` | `MSG_SET_CONFIG` | MaixCAM → MC02 | `4 B` | 赛前配置变化时立即发 + 每 `250 ms` 保底重发（发车锁定后停止） |
 | `0x03` | `MSG_VISION_STATE` | MaixCAM → MC02 | `20 B` | `20 Hz`（每 `50 ms`） |
 | `0x04` | `MSG_BENCH_ACTUATOR` | MaixCAM → MC02 | `4 B` | 仅 `PRE_MATCH` 且 `BENCH_STRAIGHT` 模式下触屏点击 `GATE`/`PITCH` 触发 |
-| `0x81` | `MSG_TELEMETRY` | MC02 → MaixCAM | `28 B` | `20 Hz`（每 `50 ms`，`statusTask` 静态缓冲发送） |
+| `0x81` | `MSG_TELEMETRY` | MC02 → MaixCAM | `36 B`（兼容解码 `28 B` 旧帧） | `20 Hz`（每 `50 ms`，`statusTask` 静态缓冲发送） |
 
 ---
 
@@ -112,7 +112,7 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 
 > 仅在 `MISSION_PRE_MATCH` 且 `run_mode == RESCUE_MODE_BENCH_STRAIGHT` 时接收；正式比赛模式下会被直接忽略。
 
-### 4.5 `0x81 MSG_TELEMETRY`（28 B，`<IIBBBBHHHhhhBBBB`）
+### 4.5 `0x81 MSG_TELEMETRY`（36 B，`<IIBBBBHHHhhhBBBBBBBBBBH`；向后兼容解码 28 B 旧帧）
 
 | 偏移 | 类型 | 字段 | 说明 |
 | --- | --- | --- | --- |
@@ -132,6 +132,15 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `25` | `uint8` | `delivered_black` | 已确认交付的黑色物资数 |
 | `26` | `uint8` | `delivered_orange` | 已确认交付的橘色伤员数 |
 | `27` | `uint8` | `max_materials_per_trip` | 当前生效的每趟物资上限（`1..3`） |
+| `28` | `uint8` | `mission_sub_phase` | 当前 `Step_*()` 内部子阶段号 `Sub_Phase`（`0..5`） |
+| `29` | `uint8` | `mission_step_code` | 当前细粒度执行步骤/等待分支码 `Enum_Mission_Step_Code`（`0..50`，覆盖全部 `Step_*()` 子分支与停稳/断流安全联锁） |
+| `30` | `uint8` | `drive_action` | 本周期底盘指令枚举 `Enum_Mission_Drive_Action`（`0=IDLE, 1=KEEP, 2=VELOCITY, 3=DISTANCE, 4=TURN, 5=SOFT_STOP, 6=E_STOP, 7=BENCH_1M`） |
+| `31` | `uint8` | `step_progress` | 当前步骤的实时计数（确认/受阻/残留/空框/超量帧计数、越障续跑次数或脱困/绕行次数） |
+| `32` | `uint8` | `drop_repush_count` | 本趟卸货残留累计复推次数 |
+| `33` | `uint8` | `drop_recovery_mode` | 卸货残留分级恢复模式（`0=NORMAL, 1=REPUSH, 2=REPOSITION, 3=RELOCATE`） |
+| `34..35` | `uint16` | `pitch_target_us` | 当前俯仰舵机目标脉宽（µs，如 `1310 / 1145 / 1000`） |
+
+> 扩展字段（偏移 `28..35`）严格追加在原 `28 B` 载荷之后；C++ 与 Python 解码器均兼容旧版 `28 B` 帧（缺省补 `0`），防止单端临时未升级时遥测断链。
 
 ---
 

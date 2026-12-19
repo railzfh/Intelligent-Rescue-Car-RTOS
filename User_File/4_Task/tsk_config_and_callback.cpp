@@ -1321,6 +1321,13 @@ static void Drive_Publish_Telemetry_And_Led_Locked(const Struct_Drive_Commit_Con
     tel.delivered_black = Rescue_Mission.Get_Delivered_Black();
     tel.delivered_orange = Rescue_Mission.Get_Delivered_Orange();
     tel.max_materials_per_trip = Rescue_Mission.Get_Max_Materials_Per_Trip();
+    tel.mission_sub_phase = Rescue_Mission.Get_Sub_Phase();
+    tel.mission_step_code = Rescue_Mission.Get_Step_Code();
+    tel.drive_action = static_cast<uint8_t>(ctx.cmd.drive_action);
+    tel.step_progress = Rescue_Mission.Get_Step_Progress();
+    tel.drop_repush_count = Rescue_Mission.Get_Drop_Repush_Count();
+    tel.drop_recovery_mode = Rescue_Mission.Get_Drop_Recovery_Mode();
+    tel.pitch_target_us = pub_pitch_us;
 
     Status_LED_Color =
         Compute_Status_LED(ctx.battery_ready, ctx.ready && (ctx.is_bench_mode || pub_rx_ok), snap.now_ms);

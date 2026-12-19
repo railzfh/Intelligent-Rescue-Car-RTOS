@@ -136,6 +136,13 @@ class MaixcamProtocolTest(unittest.TestCase):
             delivered_black=1,
             delivered_orange=1,
             max_materials_per_trip=2,
+            mission_sub_phase=1,
+            mission_step_code=19,
+            drive_action=5,
+            step_progress=2,
+            drop_repush_count=1,
+            drop_recovery_mode=1,
+            pitch_target_us=1000,
         )
         valid = encode_telemetry(77, tel)
         bad = bytearray(valid)
@@ -150,6 +157,15 @@ class MaixcamProtocolTest(unittest.TestCase):
         self.assertGreaterEqual(parser.bad_crc_frames, 1)
         decoded = decode_telemetry(frames[0])
         self.assertEqual(decoded, tel)
+
+        # Legacy 28-byte telemetry payload prefix still decodes cleanly with zero defaults.
+        legacy_frame = type(frames[0])(msg_type=frames[0].msg_type, seq=frames[0].seq, payload=frames[0].payload[:28])
+        decoded_legacy = decode_telemetry(legacy_frame)
+        self.assertIsNotNone(decoded_legacy)
+        assert decoded_legacy is not None
+        self.assertEqual(decoded_legacy.uptime_ms, 123456)
+        self.assertEqual(decoded_legacy.mission_step_code, 0)
+        self.assertEqual(decoded_legacy.pitch_target_us, 0)
 
     def test_cross_language_cpp_python_frame_compatibility(self) -> None:
         if shutil.which("g++") is None:
@@ -205,6 +221,13 @@ int main() {
     tel.delivered_black = 1;
     tel.delivered_orange = 2;
     tel.max_materials_per_trip = 3;
+    tel.mission_sub_phase = 4;
+    tel.mission_step_code = MISSION_STEP_ESCAPE_DETOUR_ARC;
+    tel.drive_action = 2;
+    tel.step_progress = 1;
+    tel.drop_repush_count = 2;
+    tel.drop_recovery_mode = 2;
+    tel.pitch_target_us = 1310;
     PrintHex(buf, Rescue_Encode_Telemetry(88, tel, buf, sizeof(buf)));
     return 0;
 }
@@ -265,6 +288,13 @@ int main() {
                 delivered_black=1,
                 delivered_orange=2,
                 max_materials_per_trip=3,
+                mission_sub_phase=4,
+                mission_step_code=47,
+                drive_action=2,
+                step_progress=1,
+                drop_repush_count=2,
+                drop_recovery_mode=2,
+                pitch_target_us=1310,
             ),
         )
         self.assertEqual(cpp_vis_bytes, py_vis_bytes)

@@ -195,6 +195,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         out.gate_closed = Gate_Closed_Cmd;
         out.camera_near = Camera_Near_Cmd;
         out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+        Update_Step_Telemetry(in, out, false, false, false);
         return out;
     }
 
@@ -213,6 +214,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         out.gate_closed = Gate_Closed_Cmd;
         out.camera_near = Camera_Near_Cmd;
         out.drive_action = was_reversing ? DRIVE_ACTION_EMERGENCY_STOP : DRIVE_ACTION_SOFT_STOP;
+        Update_Step_Telemetry(in, out, false, false, false);
         return out;
     }
 
@@ -231,6 +233,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         out.gate_closed = Gate_Closed_Cmd;
         out.camera_near = Camera_Near_Cmd;
         out.drive_action = was_reversing ? DRIVE_ACTION_EMERGENCY_STOP : DRIVE_ACTION_SOFT_STOP;
+        Update_Step_Telemetry(in, out, false, false, false);
         return out;
     }
 
@@ -292,6 +295,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             out.gate_closed = Gate_Closed_Cmd;
             out.camera_near = Camera_Near_Cmd;
             out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+            Update_Step_Telemetry(in, out, vision_fresh, true, false);
             return out;
         }
     }
@@ -377,6 +381,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 out.gate_closed = Gate_Closed_Cmd;
                 out.camera_near = Camera_Near_Cmd;
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                Update_Step_Telemetry(in, out, false, false, true);
                 return out;
             }
             // Never keep sweeping the corral arm closed while vision is stale or UART is faulted!
@@ -394,6 +399,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             out.gate_closed = Gate_Closed_Cmd;
             out.camera_near = Camera_Near_Cmd;
             out.drive_action = in_active_reverse ? DRIVE_ACTION_EMERGENCY_STOP : DRIVE_ACTION_SOFT_STOP;
+            Update_Step_Telemetry(in, out, false, false, true);
             return out;
         }
 
@@ -432,6 +438,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 out.gate_closed = Gate_Closed_Cmd;
                 out.camera_near = Camera_Near_Cmd;
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                Update_Step_Telemetry(in, out, vision_fresh, Require_Standstill_Gate, false);
                 return out;
             }
             if (State == MISSION_DROP_OPEN_AND_PUSH && Sub_Phase == 2U)
@@ -449,6 +456,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 out.gate_closed = Gate_Closed_Cmd;
                 out.camera_near = Camera_Near_Cmd;
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                Update_Step_Telemetry(in, out, vision_fresh, Require_Standstill_Gate, false);
                 return out;
             }
             if (State == MISSION_DROP_BACKOUT_VERIFY && Sub_Phase == 3U)
@@ -462,6 +470,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 out.gate_closed = Gate_Closed_Cmd;
                 out.camera_near = Camera_Near_Cmd;
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                Update_Step_Telemetry(in, out, vision_fresh, Require_Standstill_Gate, false);
                 return out;
             }
             if (State == MISSION_DROP_BACKOUT_VERIFY && (Sub_Phase == 0U || Sub_Phase == 1U || need_standstill))
@@ -476,6 +485,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 Reset_Confirm_Streak();
                 Drop_Verify_Saw_Residual = false;
                 out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                Update_Step_Telemetry(in, out, vision_fresh, Require_Standstill_Gate, false);
                 return out;
             }
         }
@@ -492,6 +502,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             Start_Escape(in, rev_m, out);
             out.gate_closed = Gate_Closed_Cmd;
             out.camera_near = Camera_Near_Cmd;
+            Update_Step_Telemetry(in, out, vision_fresh, false, false);
             return out;
         }
     }
@@ -574,5 +585,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
     out.camera_near = Camera_Near_Cmd;
     out.pitch_track_active = Pitch_Track_Active;
     out.pitch_track_us = Pitch_Track_Target_Us;
+    Update_Step_Telemetry(in, out, vision_fresh, false, false);
     return out;
 }

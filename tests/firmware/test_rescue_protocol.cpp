@@ -67,12 +67,13 @@ static void Test_Roundtrip_All_Messages()
         assert(rx.corral_green_cnt == 1U && rx.confidence == 92U);
     }
 
-    // 4. Telemetry
+    // 4. Telemetry (full 36 B extended payload + 28 B legacy decode compatibility)
     {
         const Struct_Rescue_Telemetry tx{
-            50000U, 12345U, 5U, RESCUE_TEAM_RED, 2U, RESCUE_MODE_COMPETITION,
+            50000U, 12345U, 10U, RESCUE_TEAM_RED, 2U, RESCUE_MODE_COMPETITION,
             static_cast<uint16_t>(TEL_FLAG_CONFIG_LOCKED | TEL_FLAG_BATTERY_OK | TEL_FLAG_FIRST_GREEN_UNLOCKED),
-            0U, 24120U, -12345, -120, 450, 2U, 1U, 1U, 3U};
+            0U, 24120U, -12345, -120, 450, 2U, 1U, 1U, 3U,
+            2U, MISSION_STEP_DROP_PUSHING, 3U, 2U, 1U, 1U, 1310U};
         const size_t n = Rescue_Encode_Telemetry(42U, tx, buf, sizeof(buf));
         assert(n == RESCUE_PROTO_HEADER_LEN + RESCUE_PAYLOAD_LEN_TELEMETRY + RESCUE_PROTO_CRC_LEN);
         bool got = false;
@@ -86,6 +87,20 @@ static void Test_Roundtrip_All_Messages()
         assert(rx.uptime_ms == 50000U && rx.match_elapsed_ms == 12345U);
         assert(rx.battery_mv == 24120U && rx.yaw_cdeg == -12345 && rx.vx_mm_s == -120);
         assert(rx.delivered_green == 2U && rx.delivered_black == 1U && rx.delivered_orange == 1U);
+        assert(rx.mission_sub_phase == 2U && rx.mission_step_code == MISSION_STEP_DROP_PUSHING);
+        assert(rx.drive_action == 3U && rx.step_progress == 2U);
+        assert(rx.drop_repush_count == 1U && rx.drop_recovery_mode == 1U && rx.pitch_target_us == 1310U);
+
+        // Legacy 28 B telemetry payload (prefix of 36 B) still decodes cleanly with zeroed step fields.
+        Struct_Rescue_Frame legacy_frame = frame;
+        legacy_frame.payload_len = RESCUE_PAYLOAD_LEN_TELEMETRY_V2_LEGACY;
+        Struct_Rescue_Telemetry rx_legacy{};
+        rx_legacy.mission_step_code = MISSION_STEP_FAULT_STOP;
+        rx_legacy.pitch_target_us = 1999U;
+        assert(Rescue_Decode_Telemetry(legacy_frame, rx_legacy));
+        assert(rx_legacy.uptime_ms == 50000U && rx_legacy.max_materials_per_trip == 3U);
+        assert(rx_legacy.mission_sub_phase == 0U && rx_legacy.mission_step_code == MISSION_STEP_NONE);
+        assert(rx_legacy.drive_action == 0U && rx_legacy.step_progress == 0U && rx_legacy.pitch_target_us == 0U);
     }
 }
 

@@ -514,7 +514,268 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
         Pre_Match_Settle_Gen = 0U;
         Pre_Match_Rx_Fence_Pending = false;
     }
+    if (next == MISSION_FAULT_STOP)
+    {
+        Active_Step_Code = MISSION_STEP_FAULT_STOP;
+        Active_Step_Progress = 0U;
+    }
+    else if (next == MISSION_MATCH_FINISHED)
+    {
+        Active_Step_Code = MISSION_STEP_MATCH_FINISHED;
+        Active_Step_Progress = 0U;
+    }
     Clear_Pending_Vision_Events();
+}
+
+void Class_Rescue_Mission::Update_Step_Telemetry(const Struct_Mission_Inputs &in, const Struct_Mission_Output &out,
+                                                 bool vision_fresh, bool hold_standstill, bool hold_vision_stale)
+{
+    uint8_t code = MISSION_STEP_NONE;
+    uint8_t progress = 0U;
+
+    if (State == MISSION_FAULT_STOP)
+    {
+        code = MISSION_STEP_FAULT_STOP;
+    }
+    else if (State == MISSION_MATCH_FINISHED)
+    {
+        code = MISSION_STEP_MATCH_FINISHED;
+    }
+    else if (hold_standstill)
+    {
+        code = MISSION_STEP_HOLD_STANDSTILL_GATE;
+    }
+    else if (hold_vision_stale)
+    {
+        code = MISSION_STEP_HOLD_VISION_STALE;
+    }
+    else
+    {
+        switch (State)
+        {
+        case MISSION_PRE_MATCH:
+            if (Run_Mode == RESCUE_MODE_BENCH_STRAIGHT)
+            {
+                code = MISSION_STEP_PRE_BENCH_IDLE;
+            }
+            else if (Pre_Match_Wait_Servo_Apply || !in.gate_settled || !in.camera_settled)
+            {
+                code = MISSION_STEP_PRE_WAIT_SERVO;
+            }
+            else if (!vision_fresh || Pre_Match_Need_Post_Settle_Far)
+            {
+                code = MISSION_STEP_PRE_WAIT_FAR_FRAME;
+            }
+            else if (Team != RESCUE_TEAM_RED && Team != RESCUE_TEAM_BLUE)
+            {
+                code = MISSION_STEP_PRE_WAIT_TEAM;
+            }
+            else
+            {
+                code = MISSION_STEP_PRE_READY;
+            }
+            break;
+        case MISSION_BENCH_STRAIGHT:
+            code = MISSION_STEP_BENCH_RUNNING;
+            break;
+        case MISSION_LAUNCH_CROSS_BUMPS:
+            code = MISSION_STEP_LAUNCH_CROSSING;
+            progress = Launch_Retry_Count;
+            break;
+        case MISSION_SEARCH_TARGET:
+            code = (!in.camera_settled || Latest_Vision.camera_view != CAMERA_VIEW_FAR)
+                       ? MISSION_STEP_SEARCH_WAIT_FAR
+                       : MISSION_STEP_SEARCH_SCAN;
+            break;
+        case MISSION_APPROACH_TARGET:
+        {
+            const bool target_ok =
+                ((Latest_Vision.flags & VIS_FLAG_TARGET_VALID) != 0U) && Is_Target_Eligible(Latest_Vision.target_type);
+            if (!in.camera_settled || Latest_Vision.camera_view != CAMERA_VIEW_FAR)
+            {
+                code = MISSION_STEP_APPROACH_WAIT_FAR;
+            }
+            else if (!target_ok)
+            {
+                code = MISSION_STEP_APPROACH_LOST_HOLD;
+            }
+            else if (out.linear_mps > 0.0f)
+            {
+                code = MISSION_STEP_APPROACH_ADVANCE;
+            }
+            else
+            {
+                code = MISSION_STEP_APPROACH_ALIGN;
+            }
+            progress = Drop_Repush_Count;
+            break;
+        }
+        case MISSION_INSPECT_CORRAL:
+            if (Sub_Phase == 0U)
+            {
+                code = MISSION_STEP_INSPECT_CREEP;
+            }
+            else if (in.chassis_active || !in.wheels_still || !in.gate_settled || !in.camera_settled)
+            {
+                code = MISSION_STEP_INSPECT_WAIT_SETTLE;
+            }
+            else if (Latest_Vision.camera_view != CAMERA_VIEW_NEAR)
+            {
+                code = MISSION_STEP_INSPECT_WAIT_NEAR;
+            }
+            else
+            {
+                code = MISSION_STEP_INSPECT_CONFIRM;
+                progress = Confirm_Count;
+            }
+            break;
+        case MISSION_BACK_OUT_SEPARATE:
+            if (Sub_Phase == 0U)
+            {
+                code = MISSION_STEP_SEPARATE_OPEN_WAIT;
+            }
+            else if (Sub_Phase == 1U)
+            {
+                code = MISSION_STEP_SEPARATE_BACKOUT;
+            }
+            else if (Sub_Phase == 2U)
+            {
+                code = MISSION_STEP_SEPARATE_STANDSTILL;
+            }
+            else
+            {
+                code = MISSION_STEP_SEPARATE_TURN;
+            }
+            break;
+        case MISSION_FIND_HOME:
+            code = (!in.camera_settled || Latest_Vision.camera_view != CAMERA_VIEW_FAR)
+                       ? MISSION_STEP_FIND_HOME_WAIT_FAR
+                       : MISSION_STEP_FIND_HOME_SCAN;
+            break;
+        case MISSION_APPROACH_HOME:
+            if (!in.camera_settled || Latest_Vision.camera_view != CAMERA_VIEW_FAR)
+            {
+                code = MISSION_STEP_APPROACH_HOME_WAIT_FAR;
+            }
+            else if ((Latest_Vision.flags & VIS_FLAG_HOME_VALID) == 0U)
+            {
+                code = MISSION_STEP_APPROACH_HOME_LOST_HOLD;
+            }
+            else if (out.linear_mps > 0.0f)
+            {
+                code = MISSION_STEP_APPROACH_HOME_ADVANCE;
+            }
+            else
+            {
+                code = MISSION_STEP_APPROACH_HOME_ALIGN;
+            }
+            break;
+        case MISSION_DROP_OPEN_AND_PUSH:
+            if (Sub_Phase == 2U)
+            {
+                code = MISSION_STEP_DROP_PUSHING;
+                progress = Drop_Repush_Count;
+            }
+            else if (in.chassis_active || !in.wheels_still || !in.gate_settled || !in.camera_settled)
+            {
+                code = MISSION_STEP_DROP_PRECHECK_WAIT;
+            }
+            else if (Latest_Vision.camera_view != CAMERA_VIEW_NEAR)
+            {
+                code = MISSION_STEP_DROP_PRECHECK_WAIT_NEAR;
+            }
+            else if (Drop_Blocked_Count > 0U)
+            {
+                code = MISSION_STEP_DROP_PRECHECK_BLOCKED;
+                progress = Drop_Blocked_Count;
+            }
+            else if (Drop_Excess_Count > 0U)
+            {
+                code = MISSION_STEP_DROP_PRECHECK_EXCESS;
+                progress = Drop_Excess_Count;
+            }
+            else if (Drop_Empty_Count > 0U)
+            {
+                code = MISSION_STEP_DROP_PRECHECK_EMPTY;
+                progress = Drop_Empty_Count;
+            }
+            else
+            {
+                code = MISSION_STEP_DROP_PRECHECK_VERIFY;
+                progress = Confirm_Count;
+            }
+            break;
+        case MISSION_DROP_BACKOUT_VERIFY:
+            if (Sub_Phase == 0U)
+            {
+                code = MISSION_STEP_DROP_OPEN_WAIT;
+            }
+            else if (Sub_Phase == 1U)
+            {
+                code = MISSION_STEP_DROP_BACKOUT;
+            }
+            else if (Sub_Phase == 2U)
+            {
+                if (in.chassis_active || !in.wheels_still || !in.gate_settled ||
+                    !in.camera_settled || Latest_Vision.camera_view != CAMERA_VIEW_FAR)
+                {
+                    code = MISSION_STEP_DROP_VERIFY_WAIT;
+                }
+                else if (Drop_Residual_Count > 0U)
+                {
+                    code = MISSION_STEP_DROP_VERIFY_RESIDUAL;
+                    progress = Drop_Residual_Count;
+                }
+                else
+                {
+                    code = MISSION_STEP_DROP_VERIFY_CLEAR;
+                    progress = Confirm_Count;
+                }
+            }
+            else
+            {
+                code = MISSION_STEP_DROP_TURN_AWAY;
+            }
+            break;
+        case MISSION_ESCAPE_RECOVERY:
+            if (Sub_Phase == 3U)
+            {
+                code = MISSION_STEP_ESCAPE_STOP_WAIT;
+                progress = Consecutive_Escapes;
+            }
+            else if (Sub_Phase == 0U)
+            {
+                code = MISSION_STEP_ESCAPE_REVERSE;
+                progress = Consecutive_Escapes;
+            }
+            else if (Sub_Phase == 1U)
+            {
+                code = MISSION_STEP_ESCAPE_STANDSTILL;
+                progress = Consecutive_Escapes;
+            }
+            else if (Sub_Phase == 2U)
+            {
+                code = MISSION_STEP_ESCAPE_TURN;
+                progress = Consecutive_Escapes;
+            }
+            else if (Sub_Phase == 4U)
+            {
+                code = MISSION_STEP_ESCAPE_DETOUR_ARC;
+                progress = Drop_Detour_Attempts;
+            }
+            else
+            {
+                code = MISSION_STEP_ESCAPE_REPOS_FWD;
+                progress = Drop_Repush_Count;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    Active_Step_Code = code;
+    Active_Step_Progress = progress;
 }
 
 void Class_Rescue_Mission::Clear_Cargo()

@@ -231,6 +231,12 @@ class MaixcamDebugServerAndGuiTest(unittest.TestCase):
                     self.assertIsNotNone(status, f"server not ready; run_err={run_err}")
                     # Status polling must NOT trigger JPEG encoding!
                     self.assertEqual(frame_img.to_jpeg_calls, 0)
+                    self.assertIn("step_history", status)
+                    self.assertGreaterEqual(status["step_history_seq"], 1)
+                    # Incremental since_seq poll returns empty delta when step hasn't changed.
+                    status_delta = client.get_status(since_seq=status["step_history_seq"])
+                    self.assertEqual(status_delta["step_history"], [])
+                    self.assertEqual(frame_img.to_jpeg_calls, 0)
 
                     # 1. Request aligned snapshot (JPEG + blobs + telemetry + vision_state)
                     snap = client.get_snapshot(quality=80)
@@ -313,10 +319,20 @@ class MaixcamDebugServerAndGuiTest(unittest.TestCase):
                     # 5. Match lock -> resets manual light back to AUTO (turns OFF in FAR) & rejects mutations (HTTP 409)
                     with tel_lock:
                         current_tel[0] = Telemetry(
+                            uptime_ms=5000,
+                            match_elapsed_ms=2500,
+                            mission_state=10,
                             team=TEAM_BLUE,
                             start_zone=3,
                             battery_mv=24000,
                             status_flags=TEL_FLAG_CONFIG_LOCKED | TEL_FLAG_CAMERA_SETTLED | TEL_FLAG_GATE_SETTLED,
+                            mission_sub_phase=0,
+                            mission_step_code=33,
+                            drive_action=5,
+                            step_progress=2,
+                            drop_repush_count=1,
+                            drop_recovery_mode=1,
+                            pitch_target_us=1000,
                         )
                     # Wait for main loop to observe locked telemetry
                     locked_snap = None
@@ -327,6 +343,14 @@ class MaixcamDebugServerAndGuiTest(unittest.TestCase):
                             break
                         time.sleep(0.02)
                     self.assertIsNotNone(locked_snap)
+                    self.assertEqual(locked_snap["meta"]["telemetry"]["mission_step_code"], 33)
+                    self.assertEqual(locked_snap["meta"]["telemetry"]["mission_step_name"], "DROP_PRECHECK_BLOCKED")
+                    self.assertEqual(locked_snap["meta"]["telemetry"]["drive_action_name"], "SOFT_STOP")
+                    self.assertEqual(locked_snap["meta"]["telemetry"]["pitch_target_us"], 1000)
+                    st_after = client.get_status(since_seq=status["step_history_seq"])
+                    self.assertGreaterEqual(len(st_after["step_history"]), 1)
+                    self.assertEqual(st_after["step_history"][-1]["mission_step_name"], "DROP_PRECHECK_BLOCKED")
+                    self.assertEqual(st_after["step_history"][-1]["step_progress"], 2)
                     self.assertEqual(locked_snap["meta"]["light"]["mode"], "auto")
                     self.assertFalse(locked_snap["meta"]["light"]["is_on"])
                     self.assertEqual(gpio_writes[-1], 0)
@@ -465,10 +489,18 @@ snap = {{
             "near_drop_roi": [24, 0, 256, 66], "material_half_on_left_red": True, "material_half_on_left_blue": True,
         }},
         "telemetry": {{
-            "mission_state_name": "INSPECT", "team": 1, "team_name": "RED", "start_zone": 1,
+            "uptime_ms": 12000, "match_elapsed_ms": 3400,
+            "mission_state": 5, "mission_state_name": "INSPECT", "mission_sub_phase": 1,
+            "mission_step_code": 19, "mission_step_name": "INSPECT_CONFIRM",
+            "mission_step_func": "Step_Inspect_Corral [Sub 1]", "mission_step_desc": "吞块核验：连续 3 帧核验围框",
+            "drive_action": 5, "drive_action_name": "SOFT_STOP", "step_progress": 2,
+            "drop_repush_count": 0, "drop_recovery_mode": 0, "drop_recovery_mode_name": "NORMAL",
+            "pitch_target_us": 1000,
+            "team": 1, "team_name": "RED", "start_zone": 1,
             "run_mode_name": "BENCH", "config_locked": False, "camera_near": True,
+            "camera_settled": True, "gate_closed": True, "gate_settled": True,
             "battery_v": 24.2, "battery_mv": 24200, "status_flags": 0x0100, "fault_flags": 0,
-            "status_flag_names": ["CAMERA_NEAR"], "fault_flag_names": [],
+            "status_flag_names": ["CAMERA_NEAR", "VISION_FRESH"], "fault_flag_names": [],
         }},
         "vision_state": {{
             "frame_seq": 7, "camera_view_name": "NEAR", "target_type_name": "GREEN",
@@ -491,8 +523,23 @@ assert not hasattr(win, "chk_cfg_motion")
 assert not hasattr(win, "btn_vis_lab")
 assert abs(win.spn_zone_sat_th.value() - 0.25) < 1e-6
 assert win.tbl_blobs.columnCount() == 8
+assert win.tbl_timeline.columnCount() == 8
 win.apply_snapshot(snap)
 assert win.tbl_blobs.rowCount() == 3
+assert win.tbl_timeline.rowCount() == 1
+assert "Step_Inspect_Corral" in win.lbl_step_main.text()
+assert "1000" in win.lbl_step_detail.text()
+win.clear_step_timeline()
+assert win.tbl_timeline.rowCount() == 0
+win.ingest_step_history([
+    {{"seq": 1, "uptime_ms": 1000, "match_elapsed_ms": 500, "mission_state_name": "SEARCH", "mission_sub_phase": 0, "mission_step_code": 11, "mission_step_name": "SEARCH_SCAN", "mission_step_func": "Step_Search_Target", "mission_step_desc": "寻物：原地旋转扫描目标", "drive_action_name": "VELOCITY", "step_progress": 0, "drop_repush_count": 0, "drop_recovery_mode_name": "NORMAL", "fault_flags": 0, "vx_mm_s": 0, "omega_mrad_s": 950, "duration_ms": None}},
+    {{"seq": 2, "uptime_ms": 2350, "match_elapsed_ms": 1850, "mission_state_name": "DROP_PUSH", "mission_sub_phase": 0, "mission_step_code": 33, "mission_step_name": "DROP_PRECHECK_BLOCKED", "mission_step_func": "Step_Drop_Open_And_Push [Sub 0]", "mission_step_desc": "冲坡复核：框前受阻计数（拟绕角）", "drive_action_name": "SOFT_STOP", "step_progress": 2, "drop_repush_count": 0, "drop_recovery_mode_name": "NORMAL", "fault_flags": 0, "vx_mm_s": 0, "omega_mrad_s": 0, "duration_ms": None}},
+], latest_seq=2)
+assert win.tbl_timeline.rowCount() == 2
+assert "1350ms" in win.tbl_timeline.item(0, 7).text()
+# Live snapshot while server step_history is active must not append a duplicate synthetic row.
+win._handle_async_result("snapshot", True, snap)
+assert win.tbl_timeline.rowCount() == 2
 assert win.grp_prematch.isEnabled()
 assert win.grp_bench.isEnabled()
 saved = win.save_current_snapshot(silent=True)

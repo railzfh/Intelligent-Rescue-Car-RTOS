@@ -570,6 +570,8 @@ def run_maixcam(config_path: Path | None = None) -> None:
                         last_tel_s = now_s
                         telemetry = tel
                         _observe_telemetry(tel)
+                        if debug_server is not None:
+                            debug_server.observe_telemetry(tel)
 
             camera_near = bool(telemetry.status_flags & TEL_FLAG_CAMERA_NEAR)
             camera_settled = bool(telemetry.status_flags & TEL_FLAG_CAMERA_SETTLED)

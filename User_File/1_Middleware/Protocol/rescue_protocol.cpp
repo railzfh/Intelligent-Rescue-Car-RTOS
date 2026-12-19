@@ -227,12 +227,21 @@ size_t Rescue_Encode_Telemetry(uint8_t seq, const Struct_Rescue_Telemetry &msg,
     payload[25] = msg.delivered_black;
     payload[26] = msg.delivered_orange;
     payload[27] = msg.max_materials_per_trip;
+    payload[28] = msg.mission_sub_phase;
+    payload[29] = msg.mission_step_code;
+    payload[30] = msg.drive_action;
+    payload[31] = msg.step_progress;
+    payload[32] = msg.drop_repush_count;
+    payload[33] = msg.drop_recovery_mode;
+    Write_U16_LE(payload + 34, msg.pitch_target_us);
     return Rescue_Build_Frame(RESCUE_MSG_TELEMETRY, seq, payload, sizeof(payload), out_buf, out_capacity);
 }
 
 bool Rescue_Decode_Telemetry(const Struct_Rescue_Frame &frame, Struct_Rescue_Telemetry &out)
 {
-    if (frame.msg_type != RESCUE_MSG_TELEMETRY || frame.payload_len != RESCUE_PAYLOAD_LEN_TELEMETRY)
+    if (frame.msg_type != RESCUE_MSG_TELEMETRY ||
+        (frame.payload_len != RESCUE_PAYLOAD_LEN_TELEMETRY &&
+         frame.payload_len != RESCUE_PAYLOAD_LEN_TELEMETRY_V2_LEGACY))
     {
         return false;
     }
@@ -253,6 +262,26 @@ bool Rescue_Decode_Telemetry(const Struct_Rescue_Frame &frame, Struct_Rescue_Tel
     out.delivered_black = p[25];
     out.delivered_orange = p[26];
     out.max_materials_per_trip = p[27];
+    if (frame.payload_len == RESCUE_PAYLOAD_LEN_TELEMETRY)
+    {
+        out.mission_sub_phase = p[28];
+        out.mission_step_code = p[29];
+        out.drive_action = p[30];
+        out.step_progress = p[31];
+        out.drop_repush_count = p[32];
+        out.drop_recovery_mode = p[33];
+        out.pitch_target_us = Read_U16_LE(p + 34);
+    }
+    else
+    {
+        out.mission_sub_phase = 0U;
+        out.mission_step_code = MISSION_STEP_NONE;
+        out.drive_action = 0U;
+        out.step_progress = 0U;
+        out.drop_repush_count = 0U;
+        out.drop_recovery_mode = 0U;
+        out.pitch_target_us = 0U;
+    }
     return true;
 }
 
