@@ -1930,6 +1930,98 @@ static void Test_Drop_Backout_Residual_Repush_Reposition_And_Relocate()
     }
 }
 
+static void Test_Step_Telemetry_Codes_And_Progress()
+{
+    Mission_Harness h;
+    h.in.gate_settled = false;
+    h.tick(20U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_PRE_WAIT_SERVO);
+
+    h.in.gate_settled = true;
+    h.tick(20U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_PRE_WAIT_FAR_FRAME);
+
+    const uint8_t gen = h.m.Get_Pre_Match_Settle_Gen();
+    assert(gen >= 1U && gen <= 3U);
+    assert(h.far(TARGET_NONE, static_cast<uint16_t>(gen << VIS_FLAG_PRE_MATCH_GEN_SHIFT), 0U, 0));
+    h.tick(20U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_PRE_WAIT_TEAM);
+
+    assert(h.m.On_Set_Config({RESCUE_TEAM_RED, 1U, RESCUE_MODE_COMPETITION, 1U}));
+    h.tick(20U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_PRE_READY);
+
+    // Launch -> crossing bumps
+    h.in.button_pressed = true;
+    h.tick(20U);
+    h.in.button_pressed = false;
+    assert(h.m.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_LAUNCH_CROSSING && h.m.Get_Step_Progress() == 0U);
+
+    // Finish bumps -> search scan
+    h.in.chassis_motion_done = true;
+    h.tick(20U);
+    h.in.chassis_motion_done = false;
+    assert(h.m.Get_State() == MISSION_SEARCH_TARGET);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_SEARCH_SCAN);
+
+    // See green target -> approach advance -> inspect creep -> inspect confirm
+    assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 120U, 0));
+    h.tick(40U);
+    assert(h.m.Get_State() == MISSION_APPROACH_TARGET);
+    assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 140U, 0));
+    h.tick(40U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_APPROACH_ADVANCE);
+
+    for (int k = 0; k < 25 && h.m.Get_State() == MISSION_APPROACH_TARGET; ++k)
+    {
+        assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+        h.tick(50U);
+    }
+    assert(h.m.Get_State() == MISSION_INSPECT_CORRAL && h.m.Get_Sub_Phase() == 0U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_INSPECT_CREEP);
+
+    h.in.chassis_motion_done = true;
+    h.tick(40U);
+    h.in.chassis_motion_done = false;
+    assert(h.m.Get_Sub_Phase() == 1U && h.m.Get_Step_Code() == MISSION_STEP_INSPECT_WAIT_NEAR);
+
+    assert(h.near(1U, 0U, 0U, 0U));
+    h.tick(40U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_INSPECT_CONFIRM && h.m.Get_Step_Progress() == 1U);
+    assert(h.near(1U, 0U, 0U, 0U));
+    h.tick(40U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_INSPECT_CONFIRM && h.m.Get_Step_Progress() == 2U);
+    assert(h.near(1U, 0U, 0U, 0U));
+    h.tick(40U);
+    assert(h.m.Get_State() == MISSION_FIND_HOME);
+
+    // Arrive at home -> precheck blocked progress -> verify -> pushing
+    assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 205U, 0));
+    h.tick(40U);
+    assert(h.m.Get_State() == MISSION_APPROACH_HOME);
+    assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 205U, 0));
+    h.tick(40U);
+    assert(h.m.Get_State() == MISSION_DROP_OPEN_AND_PUSH && h.m.Get_Sub_Phase() == 0U);
+    assert(h.near(1U, 0U, 0U, 0U, 0U, 0U, +120));
+    h.tick(40U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_DROP_PRECHECK_BLOCKED && h.m.Get_Step_Progress() == 1U);
+    assert(h.near(1U, 0U, 0U, 0U, 0U, VIS_FLAG_DROP_PATH_CLEAR));
+    h.tick(40U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_DROP_PRECHECK_VERIFY && h.m.Get_Step_Progress() == 1U);
+    for (int k = 0; k < 2; ++k)
+    {
+        assert(h.near(1U, 0U, 0U, 0U, 0U, VIS_FLAG_DROP_PATH_CLEAR));
+        h.tick(40U);
+    }
+    assert(h.m.Get_State() == MISSION_DROP_OPEN_AND_PUSH && h.m.Get_Sub_Phase() == 2U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_DROP_PUSHING);
+
+    // Vision stale hold reports HOLD_VISION_STALE cleanly
+    h.tick(900U);
+    assert(h.m.Get_Step_Code() == MISSION_STEP_HOLD_VISION_STALE);
+}
+
 int main()
 {
     Test_Freshness_Nonconsecutive_Replay_Wrap_And_Restart();
@@ -1945,6 +2037,7 @@ int main()
     Test_Pre_Push_Near_Inspection_Corral_And_Front_Cyan_Guards();
     Test_Pre_Drop_Curved_Arc_Detour_And_Seamless_Handoff();
     Test_Drop_Backout_Residual_Repush_Reposition_And_Relocate();
-    std::puts("PASS: rescue mission replay/restart, pitch track, delivery, pre-push near inspection, curved detour arc, post-drop residual repush/reposition/relocate, backout gate-wait, stale/UART/stall interlocks, PA15 reset, find-home escape, bump resume, wiggle escape, BMI088 home alignment");
+    Test_Step_Telemetry_Codes_And_Progress();
+    std::puts("PASS: rescue mission replay/restart, pitch track, delivery, pre-push near inspection, curved detour arc, post-drop residual repush/reposition/relocate, backout gate-wait, stale/UART/stall interlocks, PA15 reset, find-home escape, bump resume, wiggle escape, BMI088 home alignment, step telemetry");
     return 0;
 }

@@ -83,6 +83,89 @@ _VIEW_NAMES = {0: "TR", 1: "FAR", 2: "NEAR"}
 _TARGET_NAMES = {0: "NONE", 1: "GREEN", 2: "BLACK", 3: "ORANGE", 4: "CYAN"}
 _TEAM_NAMES = {0: "UNSET", TEAM_RED: "RED", TEAM_BLUE: "BLUE"}
 _MAX_POST_BYTES = 65536
+_STEP_HISTORY_CAPACITY = 200
+
+DRIVE_ACTION_NAMES: Dict[int, str] = {
+    0: "IDLE",
+    1: "KEEP",
+    2: "VELOCITY",
+    3: "DISTANCE",
+    4: "TURN",
+    5: "SOFT_STOP",
+    6: "E_STOP",
+    7: "BENCH_1M",
+}
+
+DROP_RECOVERY_NAMES: Dict[int, str] = {
+    0: "NORMAL",
+    1: "REPUSH",
+    2: "REPOSITION",
+    3: "RELOCATE",
+}
+
+# Maps Enum_Mission_Step_Code -> (code_name, cpp_func, zh_desc)
+MISSION_STEP_META: Dict[int, Tuple[str, str, str]] = {
+    0: ("NONE", "Update", "未初始化 / 等待首帧遥测"),
+    1: ("HOLD_STANDSTILL_GATE", "Update [StandstillGate]", "倒车停稳硬件联锁等待"),
+    2: ("HOLD_VISION_STALE", "Update [VisionStale]", "视觉断流/超时安全停轮"),
+    3: ("PRE_BENCH_IDLE", "Step_Pre_Match", "赛前台架待命 (BENCH 1M)"),
+    4: ("PRE_WAIT_SERVO", "Step_Pre_Match", "赛前等待开杆/平视舵机到位"),
+    5: ("PRE_WAIT_FAR_FRAME", "Step_Pre_Match", "赛前等待到位后新 FAR 视觉帧"),
+    6: ("PRE_WAIT_TEAM", "Step_Pre_Match", "赛前等待选择红/蓝队色"),
+    7: ("PRE_READY", "Step_Pre_Match", "赛前就绪，等待 PA15 发车"),
+    8: ("BENCH_RUNNING", "Update [Bench]", "台架 1m 定距直行运行中"),
+    9: ("LAUNCH_CROSSING", "Step_Launch_Cross_Bumps", "发车越减速带直行中"),
+    10: ("SEARCH_WAIT_FAR", "Step_Search_Target", "寻物：等待平视 FAR 到位"),
+    11: ("SEARCH_SCAN", "Step_Search_Target", "寻物：原地旋转扫描目标"),
+    12: ("APPROACH_WAIT_FAR", "Step_Approach_Target", "逼近物块：等待平视 FAR"),
+    13: ("APPROACH_LOST_HOLD", "Step_Approach_Target", "逼近物块：短时丢帧停稳保持"),
+    14: ("APPROACH_ALIGN", "Step_Approach_Target", "逼近物块：原地居中对准目标"),
+    15: ("APPROACH_ADVANCE", "Step_Approach_Target", "逼近物块：动态俯仰追踪前进"),
+    16: ("INSPECT_CREEP", "Step_Inspect_Corral [Sub 0]", "吞块核验：低头开杆补走 8cm"),
+    17: ("INSPECT_WAIT_SETTLE", "Step_Inspect_Corral [Sub 1]", "吞块核验：等停稳/闭杆/低头到位"),
+    18: ("INSPECT_WAIT_NEAR", "Step_Inspect_Corral [Sub 1]", "吞块核验：等近视 NEAR 有效帧"),
+    19: ("INSPECT_CONFIRM", "Step_Inspect_Corral [Sub 1]", "吞块核验：连续 3 帧核验围框"),
+    20: ("SEPARATE_OPEN_WAIT", "Step_Back_Out_Separate [Sub 0]", "分离退避：等停稳与抬杆到位"),
+    21: ("SEPARATE_BACKOUT", "Step_Back_Out_Separate [Sub 1]", "分离退避：开杆直线倒车"),
+    22: ("SEPARATE_STANDSTILL", "Step_Back_Out_Separate [Sub 2]", "分离退避：倒车后停稳等待"),
+    23: ("SEPARATE_TURN", "Step_Back_Out_Separate [Sub 3]", "分离退避：偏角转向重进"),
+    24: ("FIND_HOME_WAIT_FAR", "Step_Find_Home", "寻安全区：等待平视 FAR 到位"),
+    25: ("FIND_HOME_SCAN", "Step_Find_Home", "寻安全区：闭杆原地扫描"),
+    26: ("APPROACH_HOME_WAIT_FAR", "Step_Approach_Home", "逼近安全区：等待平视 FAR"),
+    27: ("APPROACH_HOME_LOST_HOLD", "Step_Approach_Home", "逼近安全区：短时丢帧保持"),
+    28: ("APPROACH_HOME_ALIGN", "Step_Approach_Home", "逼近安全区：对准半区/跑道拉正"),
+    29: ("APPROACH_HOME_ADVANCE", "Step_Approach_Home", "逼近安全区：带货进近至坡前线"),
+    30: ("DROP_PRECHECK_WAIT", "Step_Drop_Open_And_Push [Sub 0]", "冲坡复核：等停稳/闭杆/低头到位"),
+    31: ("DROP_PRECHECK_WAIT_NEAR", "Step_Drop_Open_And_Push [Sub 0]", "冲坡复核：等近视 NEAR 有效帧"),
+    32: ("DROP_PRECHECK_VERIFY", "Step_Drop_Open_And_Push [Sub 0]", "冲坡复核：连续 3 帧核验框内与框前"),
+    33: ("DROP_PRECHECK_BLOCKED", "Step_Drop_Open_And_Push [Sub 0]", "冲坡复核：框前受阻计数（拟绕角）"),
+    34: ("DROP_PRECHECK_EMPTY", "Step_Drop_Open_And_Push [Sub 0]", "冲坡复核：疑似空框计数"),
+    35: ("DROP_PRECHECK_EXCESS", "Step_Drop_Open_And_Push [Sub 0]", "冲坡复核：疑似超量/混装计数"),
+    36: ("DROP_PUSHING", "Step_Drop_Open_And_Push [Sub 2]", "闭杆冲坡：直线推 0.40m 上紫坡"),
+    37: ("DROP_OPEN_WAIT", "Step_Drop_Backout_Verify [Sub 0]", "卸货脱离：停稳并等抬杆 2100us 到位"),
+    38: ("DROP_BACKOUT", "Step_Drop_Backout_Verify [Sub 1]", "卸货脱离：开杆直线倒车 0.35m"),
+    39: ("DROP_VERIFY_WAIT", "Step_Drop_Backout_Verify [Sub 2]", "卸货核验：等停稳/抬杆/平视 FAR"),
+    40: ("DROP_VERIFY_CLEAR", "Step_Drop_Backout_Verify [Sub 2]", "卸货核验：平视确认无残留计数"),
+    41: ("DROP_VERIFY_RESIDUAL", "Step_Drop_Backout_Verify [Sub 2]", "卸货核验：检出坡脚残留计数"),
+    42: ("DROP_TURN_AWAY", "Step_Drop_Backout_Verify [Sub 3]", "卸货完成：原地掉头 150° 离场"),
+    43: ("ESCAPE_STOP_WAIT", "Step_Escape_Recovery [Sub 3]", "脱困/绕行：先急停等待车体停稳"),
+    44: ("ESCAPE_REVERSE", "Step_Escape_Recovery [Sub 0]", "脱困/绕行：摆退或闭杆直退中"),
+    45: ("ESCAPE_STANDSTILL", "Step_Escape_Recovery [Sub 1]", "脱困/绕行：倒退后停稳等待"),
+    46: ("ESCAPE_TURN", "Step_Escape_Recovery [Sub 2]", "脱困/绕行：原地转向中"),
+    47: ("ESCAPE_DETOUR_ARC", "Step_Escape_Recovery [Sub 4]", "闭杆弧线绕角：平滑圆弧绕近中"),
+    48: ("ESCAPE_REPOS_FWD", "Step_Escape_Recovery [Sub 5]", "换角复推：闭杆偏角直行移出死角"),
+    49: ("MATCH_FINISHED", "Step_Terminal_State", "比赛结束（停机，按 PA15 可重来）"),
+    50: ("FAULT_STOP", "Step_Terminal_State", "故障锁停（硬件正常后按 PA15 可恢复）"),
+}
+
+
+def describe_mission_step(step_code: int, mission_state: int = 0, sub_phase: int = 0) -> Tuple[str, str, str]:
+    """Return (code_name, cpp_func, zh_desc) for a telemetry mission_step_code."""
+    entry = MISSION_STEP_META.get(int(step_code))
+    if entry is not None:
+        return entry
+    state_name = MISSION_STATE_NAMES.get(int(mission_state), f"S{mission_state}")
+    return (f"STEP_{int(step_code)}", f"{state_name} [Sub {int(sub_phase)}]", f"状态 {state_name} 子阶段 {int(sub_phase)}")
 
 DISCOVERY_UDP_PORT = 8766
 DISCOVERY_PROBE = b"MAIXCAM_RESCUE_DISCOVER_V1"
@@ -318,6 +401,11 @@ def serialize_frame_meta(
     tel_flags = int(telemetry.status_flags)
     vis_flags = int(vision_state.flags)
     fault_flags = int(telemetry.fault_flags)
+    step_code = int(telemetry.mission_step_code)
+    sub_phase = int(telemetry.mission_sub_phase)
+    step_name, step_func, step_desc = describe_mission_step(step_code, telemetry.mission_state, sub_phase)
+    drive_action = int(telemetry.drive_action)
+    drop_recovery_mode = int(telemetry.drop_recovery_mode)
     return {
         "schema_version": 1,
         "timestamp_s": round(time.time(), 3),
@@ -354,6 +442,18 @@ def serialize_frame_meta(
             "mission_state_name": MISSION_STATE_NAMES.get(
                 telemetry.mission_state, f"S{telemetry.mission_state}"
             ),
+            "mission_sub_phase": sub_phase,
+            "mission_step_code": step_code,
+            "mission_step_name": step_name,
+            "mission_step_func": step_func,
+            "mission_step_desc": step_desc,
+            "drive_action": drive_action,
+            "drive_action_name": DRIVE_ACTION_NAMES.get(drive_action, f"ACT_{drive_action}"),
+            "step_progress": int(telemetry.step_progress),
+            "drop_repush_count": int(telemetry.drop_repush_count),
+            "drop_recovery_mode": drop_recovery_mode,
+            "drop_recovery_mode_name": DROP_RECOVERY_NAMES.get(drop_recovery_mode, f"REC_{drop_recovery_mode}"),
+            "pitch_target_us": int(telemetry.pitch_target_us),
             "team": int(telemetry.team),
             "team_name": _TEAM_NAMES.get(telemetry.team, str(telemetry.team)),
             "start_zone": int(telemetry.start_zone),
@@ -520,6 +620,9 @@ class MaixDebugServer:
         self._request_timeout_s = max(0.2, float(request_timeout_s))
         self._lock = threading.Lock()
         self._latest_meta: Optional[Dict[str, Any]] = None
+        self._step_history: List[Dict[str, Any]] = []
+        self._step_seq: int = 0
+        self._last_step_key: Optional[Tuple[int, int, int, int, int, int]] = None
         self._snap_waiters: List[_PendingSnapshot] = []
         self._cmd_queue: List[PendingCommand] = []
         self._httpd: Optional[_QuietThreadingHTTPServer] = None
@@ -635,8 +738,23 @@ class MaixDebugServer:
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
                 if parsed.path in ("/", "/api/status"):
-                    meta = server_ref.get_latest_meta()
-                    self._send_json(200, {"ok": True, "ready": meta is not None, "meta": meta})
+                    qs = parse_qs(parsed.query)
+                    since_seq = 0
+                    try:
+                        since_seq = max(0, int(qs.get("since_seq", ["0"])[0]))
+                    except ValueError:
+                        since_seq = 0
+                    meta, step_history, latest_seq = server_ref.get_status_snapshot(since_seq=since_seq)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "ready": meta is not None,
+                            "meta": meta,
+                            "step_history": step_history,
+                            "step_history_seq": latest_seq,
+                        },
+                    )
                     return
 
                 if parsed.path == "/api/config":
@@ -753,6 +871,105 @@ class MaixDebugServer:
         with self._lock:
             return self._latest_meta
 
+    def get_status_snapshot(self, *, since_seq: int = 0) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], int]:
+        with self._lock:
+            meta = self._latest_meta
+            if since_seq <= 0:
+                hist = list(self._step_history)
+            else:
+                hist = [item for item in self._step_history if item["seq"] > since_seq]
+            return meta, hist, self._step_seq
+
+    def _record_step_locked(
+        self,
+        *,
+        uptime_ms: int,
+        match_elapsed_ms: int,
+        mission_state: int,
+        sub_phase: int,
+        step_code: int,
+        drive_action: int,
+        step_progress: int,
+        drop_repush_count: int,
+        drop_recovery_mode: int,
+        fault_flags: int,
+        vx_mm_s: int,
+        omega_mrad_s: int,
+        yaw_deg: float,
+        pitch_target_us: int,
+    ) -> None:
+        key = (mission_state, sub_phase, step_code, drop_recovery_mode, fault_flags, drop_repush_count)
+        if key == self._last_step_key:
+            # Update live progress on the latest entry in-place without flooding transitions.
+            if self._step_history:
+                latest = self._step_history[-1]
+                if step_progress != latest["step_progress"] or drive_action != latest["drive_action"]:
+                    updated = dict(latest)
+                    updated["step_progress"] = int(step_progress)
+                    updated["drive_action"] = int(drive_action)
+                    updated["drive_action_name"] = DRIVE_ACTION_NAMES.get(drive_action, f"ACT_{drive_action}")
+                    self._step_history[-1] = updated
+            return
+
+        self._last_step_key = key
+        self._step_seq += 1
+        step_name, step_func, step_desc = describe_mission_step(step_code, mission_state, sub_phase)
+        if self._step_history:
+            prev = self._step_history[-1]
+            dt = max(0, int(uptime_ms) - int(prev["uptime_ms"])) if int(uptime_ms) >= int(prev["uptime_ms"]) else 0
+            if prev.get("duration_ms") is None:
+                prev_copy = dict(prev)
+                prev_copy["duration_ms"] = dt
+                self._step_history[-1] = prev_copy
+        entry = {
+            "seq": self._step_seq,
+            "timestamp_s": round(time.time(), 3),
+            "uptime_ms": int(uptime_ms),
+            "match_elapsed_ms": int(match_elapsed_ms),
+            "mission_state": int(mission_state),
+            "mission_state_name": MISSION_STATE_NAMES.get(mission_state, f"S{mission_state}"),
+            "mission_sub_phase": int(sub_phase),
+            "mission_step_code": int(step_code),
+            "mission_step_name": step_name,
+            "mission_step_func": step_func,
+            "mission_step_desc": step_desc,
+            "drive_action": int(drive_action),
+            "drive_action_name": DRIVE_ACTION_NAMES.get(drive_action, f"ACT_{drive_action}"),
+            "step_progress": int(step_progress),
+            "drop_repush_count": int(drop_repush_count),
+            "drop_recovery_mode": int(drop_recovery_mode),
+            "drop_recovery_mode_name": DROP_RECOVERY_NAMES.get(drop_recovery_mode, f"REC_{drop_recovery_mode}"),
+            "fault_flags": int(fault_flags),
+            "vx_mm_s": int(vx_mm_s),
+            "omega_mrad_s": int(omega_mrad_s),
+            "yaw_deg": round(float(yaw_deg), 1),
+            "pitch_target_us": int(pitch_target_us),
+            "duration_ms": None,
+        }
+        self._step_history.append(entry)
+        if len(self._step_history) > _STEP_HISTORY_CAPACITY:
+            del self._step_history[:-_STEP_HISTORY_CAPACITY]
+
+    def observe_telemetry(self, tel: Telemetry) -> None:
+        """Record 20 Hz telemetry step transitions immediately upon UART/USB receipt."""
+        with self._lock:
+            self._record_step_locked(
+                uptime_ms=int(tel.uptime_ms),
+                match_elapsed_ms=int(tel.match_elapsed_ms),
+                mission_state=int(tel.mission_state),
+                sub_phase=int(tel.mission_sub_phase),
+                step_code=int(tel.mission_step_code),
+                drive_action=int(tel.drive_action),
+                step_progress=int(tel.step_progress),
+                drop_repush_count=int(tel.drop_repush_count),
+                drop_recovery_mode=int(tel.drop_recovery_mode),
+                fault_flags=int(tel.fault_flags),
+                vx_mm_s=int(tel.vx_mm_s),
+                omega_mrad_s=int(tel.omega_mrad_s),
+                yaw_deg=float(tel.yaw_cdeg) / 100.0,
+                pitch_target_us=int(tel.pitch_target_us),
+            )
+
     @property
     def has_snapshot_waiters(self) -> bool:
         with self._lock:
@@ -810,6 +1027,24 @@ class MaixDebugServer:
     def publish_frame(self, aligned_img: Any, meta: Dict[str, Any]) -> None:
         with self._lock:
             self._latest_meta = meta
+            tel_dict = meta.get("telemetry") if isinstance(meta, dict) else None
+            if isinstance(tel_dict, dict):
+                self._record_step_locked(
+                    uptime_ms=int(tel_dict.get("uptime_ms", 0)),
+                    match_elapsed_ms=int(tel_dict.get("match_elapsed_ms", 0)),
+                    mission_state=int(tel_dict.get("mission_state", 0)),
+                    sub_phase=int(tel_dict.get("mission_sub_phase", 0)),
+                    step_code=int(tel_dict.get("mission_step_code", 0)),
+                    drive_action=int(tel_dict.get("drive_action", 0)),
+                    step_progress=int(tel_dict.get("step_progress", 0)),
+                    drop_repush_count=int(tel_dict.get("drop_repush_count", 0)),
+                    drop_recovery_mode=int(tel_dict.get("drop_recovery_mode", 0)),
+                    fault_flags=int(tel_dict.get("fault_flags", 0)),
+                    vx_mm_s=int(tel_dict.get("vx_mm_s", 0)),
+                    omega_mrad_s=int(tel_dict.get("omega_mrad_s", 0)),
+                    yaw_deg=float(tel_dict.get("yaw_deg", 0.0)),
+                    pitch_target_us=int(tel_dict.get("pitch_target_us", 0)),
+                )
             if not self._snap_waiters:
                 return
             waiters = list(self._snap_waiters)

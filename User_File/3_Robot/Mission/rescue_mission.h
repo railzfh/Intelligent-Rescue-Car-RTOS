@@ -181,6 +181,10 @@ public:
     bool Is_Link_Alive(uint32_t now_ms) const;
 
     Enum_Mission_State Get_State() const { return State; }
+    uint8_t Get_Sub_Phase() const { return Sub_Phase; }
+    uint8_t Get_Step_Code() const { return Active_Step_Code; }
+    uint8_t Get_Step_Progress() const { return Active_Step_Progress; }
+    uint8_t Get_Drop_Recovery_Mode() const { return static_cast<uint8_t>(Drop_Recovery_Mode); }
     uint8_t Get_Team() const { return Team; }
     uint8_t Get_Start_Zone() const { return Start_Zone; }
     uint8_t Get_Run_Mode() const { return Run_Mode; }
@@ -240,6 +244,8 @@ private:
     void Clear_Pending_Vision_Events();
 
     void Enter_State(Enum_Mission_State next, uint32_t now_ms);
+    void Update_Step_Telemetry(const Struct_Mission_Inputs &in, const Struct_Mission_Output &out,
+                               bool vision_fresh, bool hold_standstill, bool hold_vision_stale);
     void Reset_Confirm_Streak();
     void Reset_Drop_Recovery();
     bool Accept_Vision_Sequence(uint16_t seq, uint32_t now_ms);
@@ -299,6 +305,8 @@ private:
     Enum_Mission_State State = MISSION_PRE_MATCH;
     uint32_t State_Enter_Ms = 0U;
     uint8_t Sub_Phase = 0U;
+    uint8_t Active_Step_Code = MISSION_STEP_NONE;
+    uint8_t Active_Step_Progress = 0U;
 
     uint8_t Team = RESCUE_TEAM_UNSET;
     uint8_t Start_Zone = 0U;

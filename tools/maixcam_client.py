@@ -65,7 +65,9 @@ class MaixDebugClient:
         except OSError as exc:
             raise MaixClientError(f"网络错误 ({url}): {exc}") from exc
 
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self, *, since_seq: int = 0) -> Dict[str, Any]:
+        if since_seq > 0:
+            return self._request_json("GET", f"/api/status?since_seq={int(since_seq)}")
         return self._request_json("GET", "/api/status")
 
     def get_config(self) -> Dict[str, Any]:

@@ -7,6 +7,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 from datetime import datetime
 import json
 from pathlib import Path
@@ -412,9 +413,16 @@ class MaixCamGuiWindow(QMainWindow):
         self._inflight: set[str] = set()
         self._config_locked = False
         self._run_mode_is_bench = False
+        self._status_poll_errored = False
+        self._timeline_rows: List[Dict[str, Any]] = []
+        self._timeline_last_seq: int = 0
+        self._timeline_last_fallback_key: Optional[Tuple[Any, ...]] = None
+        self._timeline_local_seq: int = 0
 
         self._live_timer = QTimer(self)
         self._live_timer.timeout.connect(self._on_live_tick)
+        self._tel_timer = QTimer(self)
+        self._tel_timer.timeout.connect(self._on_tel_tick)
         self._async_result.connect(self._handle_async_result)
 
         self._build_ui(initial_host, initial_port)
@@ -476,7 +484,7 @@ class MaixCamGuiWindow(QMainWindow):
         self.spn_local_port.setToolTip("电脑本机 127.0.0.1 的转发监听端口（默认 8765）")
 
         self.btn_ping = QPushButton("测试连接")
-        self.btn_ping.clicked.connect(self.request_status)
+        self.btn_ping.clicked.connect(lambda _chk=False: self.request_status(silent=False))
         self.btn_tunnel_bg = QPushButton("后台建隧道")
         self.btn_tunnel_bg.clicked.connect(self._start_bg_tunnel)
         self.btn_tunnel_term = QPushButton("终端开隧道(输密码)")
@@ -540,6 +548,39 @@ class MaixCamGuiWindow(QMainWindow):
             hud_layout.addWidget(lbl)
         hud_layout.addStretch(1)
         outer.addWidget(hud_bar)
+
+        # ---- 2b. Live Execution Step Banner (Zero-JPEG Telemetry Dashboard) ----
+        step_bar = QFrame()
+        step_bar.setStyleSheet("QFrame { background-color: #101826; border: 1px solid #2b3a55; border-radius: 6px; }")
+        step_h = QHBoxLayout(step_bar)
+        step_h.setContentsMargins(10, 6, 10, 6)
+        step_h.setSpacing(10)
+
+        step_text_v = QVBoxLayout()
+        step_text_v.setContentsMargins(0, 0, 0, 0)
+        step_text_v.setSpacing(2)
+        self.lbl_step_main = QLabel("当前执行: 等待遥测连接...（开启右侧「遥测跟踪」可免抓图实时监控每一步）")
+        self.lbl_step_main.setStyleSheet("font-size: 13px; font-weight: 700; color: #38bdf8;")
+        self.lbl_step_detail = QLabel("动作: -- | 俯仰: --µs | 复推: 0 (NORMAL) | 门: -- | 相机: -- | 视觉: -- | 首单: --")
+        self.lbl_step_detail.setStyleSheet("font-size: 11px; color: #94a3b8; font-family: Consolas, monospace;")
+        step_text_v.addWidget(self.lbl_step_main)
+        step_text_v.addWidget(self.lbl_step_detail)
+        step_h.addLayout(step_text_v, 1)
+
+        self.btn_tel_live = QPushButton("开启遥测跟踪")
+        self.btn_tel_live.setCheckable(True)
+        self.btn_tel_live.setToolTip("仅轮询 /api/status 轻量 JSON（不编码 JPEG，零视觉开销），实时跟踪小车当前运行函数与步骤时间线")
+        self.btn_tel_live.toggled.connect(self._on_tel_live_toggled)
+
+        self.cmb_tel_rate = QComboBox()
+        self.cmb_tel_rate.addItems(["5 Hz (0.2s)", "2 Hz (0.5s)", "10 Hz (0.1s)", "1 Hz (1.0s)"])
+        self.cmb_tel_rate.setCurrentIndex(0)
+        self.cmb_tel_rate.setFixedWidth(100)
+        self.cmb_tel_rate.currentIndexChanged.connect(self._update_tel_interval)
+
+        step_h.addWidget(self.btn_tel_live)
+        step_h.addWidget(self.cmb_tel_rate)
+        outer.addWidget(step_bar)
 
         # ---- 3. Main Horizontal Splitter (Left Vision+Data | Right Controls) ----
         h_split = QSplitter(Qt.Orientation.Horizontal)
@@ -628,6 +669,40 @@ class MaixCamGuiWindow(QMainWindow):
         self.tbl_blobs.horizontalHeader().setStretchLastSection(True)
         self.tbl_blobs.itemSelectionChanged.connect(self._on_table_selection_changed)
         self.tabs.addTab(self.tbl_blobs, "检测框 (0)")
+
+        # Tab 1: Live Mission Execution Step Timeline
+        timeline_tab = QWidget()
+        tl_v = QVBoxLayout(timeline_tab)
+        tl_v.setContentsMargins(4, 4, 4, 4)
+        tl_v.setSpacing(4)
+        tl_bar = QHBoxLayout()
+        tl_bar.setSpacing(6)
+        self.btn_timeline_clear = QPushButton("清空时间线")
+        self.btn_timeline_clear.clicked.connect(self.clear_step_timeline)
+        self.btn_timeline_export = QPushButton("导出 CSV")
+        self.btn_timeline_export.clicked.connect(self._export_timeline_csv)
+        self.chk_timeline_autoscroll = QCheckBox("自动滚动到最新")
+        self.chk_timeline_autoscroll.setChecked(True)
+        self.lbl_timeline_hint = QLabel("设备端 20 Hz 无丢帧缓存，切换状态/子阶段自动追加一行")
+        self.lbl_timeline_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        tl_bar.addWidget(self.btn_timeline_clear)
+        tl_bar.addWidget(self.btn_timeline_export)
+        tl_bar.addWidget(self.chk_timeline_autoscroll)
+        tl_bar.addStretch(1)
+        tl_bar.addWidget(self.lbl_timeline_hint)
+        tl_v.addLayout(tl_bar)
+
+        self.tbl_timeline = QTableWidget(0, 8)
+        self.tbl_timeline.setHorizontalHeaderLabels(
+            ["#", "赛时(s)", "主状态", "Sub", "当前执行函数 / 步骤说明", "底盘动作", "计数/恢复", "耗时 / 速度"]
+        )
+        self.tbl_timeline.verticalHeader().setVisible(False)
+        self.tbl_timeline.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_timeline.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_timeline.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_timeline.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        tl_v.addWidget(self.tbl_timeline, 1)
+        self.tabs.addTab(timeline_tab, "步骤时间线 (0)")
 
         self.txt_state = QPlainTextEdit()
         self.txt_state.setReadOnly(True)
@@ -869,11 +944,13 @@ class MaixCamGuiWindow(QMainWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def request_status(self) -> None:
+    def request_status(self, *, silent: bool = False) -> None:
         url = self._base_url()
         if url is None:
             return
-        self._run_async("status", lambda: MaixDebugClient(url, timeout_s=2.5).get_status())
+        since_seq = self._timeline_last_seq
+        tag = "status_poll" if silent else "status"
+        self._run_async(tag, lambda: MaixDebugClient(url, timeout_s=2.0).get_status(since_seq=since_seq))
 
     def request_snapshot(self) -> None:
         url = self._base_url()
@@ -961,18 +1038,31 @@ class MaixCamGuiWindow(QMainWindow):
         if not ok:
             self.lbl_conn_status.setText("连接异常")
             self.lbl_conn_status.setStyleSheet("color: #ef4444; font-weight: 700; padding: 0 6px;")
-            self._log(f"[{tag}] 失败: {payload}")
+            if tag == "status_poll":
+                if not self._status_poll_errored:
+                    self._status_poll_errored = True
+                    self._log(f"[遥测跟踪] 连接中断: {payload}")
+            else:
+                self._log(f"[{tag}] 失败: {payload}")
             return
 
+        if tag == "status_poll" and self._status_poll_errored:
+            self._status_poll_errored = False
+            self._log("[遥测跟踪] 已恢复连接。")
         self.lbl_conn_status.setText(f"已连接 ({self._base_url()})")
         self.lbl_conn_status.setStyleSheet("color: #22c55e; font-weight: 700; padding: 0 6px;")
 
-        if tag == "status":
+        if tag in ("status", "status_poll"):
             meta = payload.get("meta")
+            hist = payload.get("step_history")
+            hist_seq = payload.get("step_history_seq")
+            if isinstance(hist, list):
+                self.ingest_step_history(hist, latest_seq=hist_seq)
             if meta:
-                self._apply_meta_to_ui(meta)
-                self._log("状态同步成功。")
-            else:
+                self._apply_meta_to_ui(meta, allow_timeline_fallback=not isinstance(hist, list))
+                if tag == "status":
+                    self._log("状态同步成功。")
+            elif tag == "status":
                 self._log("服务在线，等待首帧视觉输出...")
             return
 
@@ -1007,7 +1097,7 @@ class MaixCamGuiWindow(QMainWindow):
         if auto_save:
             self.save_current_snapshot(silent=True)
 
-    def _apply_meta_to_ui(self, meta: Dict[str, Any]) -> None:
+    def _apply_meta_to_ui(self, meta: Dict[str, Any], *, allow_timeline_fallback: bool = True) -> None:
         tel = meta.get("telemetry") or {}
         vis = meta.get("vision_state") or {}
         ui = meta.get("ui") or {}
@@ -1021,8 +1111,21 @@ class MaixCamGuiWindow(QMainWindow):
         self._config_locked = locked
         self._run_mode_is_bench = (ui.get("run_mode_name") == "BENCH") or (tel.get("run_mode_name") == "BENCH")
 
+        state_name = str(tel.get("mission_state_name", "--"))
+        sub_phase = int(tel.get("mission_sub_phase", 0) or 0)
+        step_code = int(tel.get("mission_step_code", 0) or 0)
+        step_name = str(tel.get("mission_step_name") or "")
+        step_func = str(tel.get("mission_step_func") or state_name)
+        step_desc = str(tel.get("mission_step_desc") or "")
+        drive_act = str(tel.get("drive_action_name") or "--")
+        step_prog = int(tel.get("step_progress", 0) or 0)
+        repush_cnt = int(tel.get("drop_repush_count", 0) or 0)
+        rec_mode_name = str(tel.get("drop_recovery_mode_name") or "NORMAL")
+        pitch_us = int(tel.get("pitch_target_us", 0) or 0)
+        tel_flag_names = set(tel.get("status_flag_names") or [])
+
         self.lbl_hud_team.setText(f"队色: {team_name} Z{zone}")
-        self.lbl_hud_state.setText(f"状态: {tel.get('mission_state_name', '--')}")
+        self.lbl_hud_state.setText(f"状态: {state_name}·S{sub_phase}")
         self.lbl_hud_lock.setText("LOCKED" if locked else "SETUP")
         self.lbl_hud_lock.setStyleSheet(
             "font-weight: 700; color: #f87171;" if locked else "font-weight: 700; color: #4ade80;"
@@ -1044,6 +1147,79 @@ class MaixCamGuiWindow(QMainWindow):
         self.lbl_hud_fault.setStyleSheet(
             "font-weight: 700; color: #ef4444;" if faults else "font-weight: 600; color: #4ade80;"
         )
+
+        # Live execution step dashboard banner
+        prog_suffix = f" ({step_prog})" if step_prog > 0 else ""
+        if step_desc:
+            self.lbl_step_main.setText(
+                f"当前执行: [{state_name} · Sub {sub_phase}] {step_func} — {step_desc}{prog_suffix}"
+            )
+        else:
+            self.lbl_step_main.setText(f"当前执行: [{state_name} · Sub {sub_phase}] {step_func}{prog_suffix}")
+        if faults or step_name in ("FAULT_STOP", "HOLD_VISION_STALE", "HOLD_STANDSTILL_GATE"):
+            step_color = "#f87171"
+        elif state_name in ("ESCAPE", "SEPARATE") or any(
+            k in step_name for k in ("BLOCKED", "RESIDUAL", "EMPTY", "EXCESS", "LOST_HOLD")
+        ):
+            step_color = "#fbbf24"
+        elif step_name in ("PRE_READY", "MATCH_FINISHED", "DROP_PUSHING", "DROP_VERIFY_CLEAR"):
+            step_color = "#4ade80"
+        else:
+            step_color = "#38bdf8"
+        self.lbl_step_main.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {step_color};")
+
+        gate_txt = f"{'闭' if tel.get('gate_closed') else '开'}·{'到位' if tel.get('gate_settled') else '动'}"
+        cam_txt = f"{'NEAR' if tel.get('camera_near') else 'FAR'}·{'到位' if tel.get('camera_settled') else '动'}"
+        vis_fresh_txt = "新鲜" if "VISION_FRESH" in tel_flag_names else "超时"
+        first_txt = "已解锁" if "FIRST_GREEN_UNLOCKED" in tel_flag_names else "首单绿"
+        cargo_txt = "伤员" if "CARRYING_CASUALTY" in tel_flag_names else "物资"
+        stall_txt = " ⚠堵转" if "STALLED" in tel_flag_names else ""
+        pitch_txt = f"{pitch_us}µs" if pitch_us > 0 else "--µs"
+        self.lbl_step_detail.setText(
+            f"动作: {drive_act} | 俯仰: {pitch_txt} | 复推: {repush_cnt} ({rec_mode_name}) | "
+            f"门:{gate_txt} | 相机:{cam_txt} | 视觉:{vis_fresh_txt} | {first_txt}/{cargo_txt}{stall_txt}"
+        )
+
+        # Keep latest timeline row live-updated (or append synthetic entry for offline/legacy frames).
+        if self._timeline_rows:
+            last_row = self._timeline_rows[-1]
+            if (
+                last_row.get("mission_state_name") == state_name
+                and int(last_row.get("mission_sub_phase", 0)) == sub_phase
+                and int(last_row.get("mission_step_code", 0)) == step_code
+            ):
+                if step_prog != last_row.get("step_progress") or drive_act != last_row.get("drive_action_name"):
+                    last_row["step_progress"] = step_prog
+                    last_row["drive_action_name"] = drive_act
+                    last_row["vx_mm_s"] = int(tel.get("vx_mm_s", 0) or 0)
+                    last_row["omega_mrad_s"] = int(tel.get("omega_mrad_s", 0) or 0)
+                    self._render_timeline_row(len(self._timeline_rows) - 1, last_row)
+        if allow_timeline_fallback and tel:
+            fb_key = (state_name, sub_phase, step_code, rec_mode_name, faults, repush_cnt)
+            if fb_key != self._timeline_last_fallback_key:
+                self._timeline_last_fallback_key = fb_key
+                self._timeline_local_seq += 1
+                self._append_timeline_entry(
+                    {
+                        "seq": self._timeline_local_seq,
+                        "uptime_ms": int(tel.get("uptime_ms", 0) or 0),
+                        "match_elapsed_ms": int(tel.get("match_elapsed_ms", 0) or 0),
+                        "mission_state_name": state_name,
+                        "mission_sub_phase": sub_phase,
+                        "mission_step_code": step_code,
+                        "mission_step_name": step_name,
+                        "mission_step_func": step_func,
+                        "mission_step_desc": step_desc,
+                        "drive_action_name": drive_act,
+                        "step_progress": step_prog,
+                        "drop_repush_count": repush_cnt,
+                        "drop_recovery_mode_name": rec_mode_name,
+                        "fault_flags": faults,
+                        "vx_mm_s": int(tel.get("vx_mm_s", 0) or 0),
+                        "omega_mrad_s": int(tel.get("omega_mrad_s", 0) or 0),
+                        "duration_ms": None,
+                    }
+                )
 
         # Lock/enable control panels cleanly
         self.grp_prematch.setEnabled(not locked)
@@ -1094,7 +1270,9 @@ class MaixCamGuiWindow(QMainWindow):
             f"  Front  : cyan={vis.get('front_cyan_cnt', 0)} ({'CLEAR' if vis.get('front_path_cyan_clear', True) else 'HAZARD!'})",
             f"  VIS Flags (0x{vis.get('flags', 0):04x}, gen={vis.get('settle_gen', 0)}): {', '.join(vis.get('flag_names') or ['NONE'])}",
             "",
-            f"=== Telemetry (state={tel.get('mission_state_name')}, mode={tel.get('run_mode_name')}, match={tel.get('match_elapsed_ms', 0)/1000.0:.1f}s) ===",
+            f"=== Telemetry (state={tel.get('mission_state_name')}, sub={sub_phase}, mode={tel.get('run_mode_name')}, match={tel.get('match_elapsed_ms', 0)/1000.0:.1f}s) ===",
+            f"  Step   : {step_func} | {step_name or '-'} ({step_code}) — {step_desc or '-'}",
+            f"  Action : {drive_act} | progress={step_prog} | repush={repush_cnt} ({rec_mode_name}) | pitch={pitch_txt}",
             f"  Chassis: vx={tel.get('vx_mm_s')} mm/s | omega={tel.get('omega_mrad_s')} mrad/s | yaw={tel.get('yaw_deg')} deg",
             f"  Score  : G={tel.get('delivered_green')} B={tel.get('delivered_black')} O={tel.get('delivered_orange')} | max_mat={tel.get('max_materials_per_trip')}",
             f"  Battery: {tel.get('battery_v')} V ({tel.get('battery_mv')} mV)",
@@ -1179,6 +1357,168 @@ class MaixCamGuiWindow(QMainWindow):
     def _on_live_tick(self) -> None:
         self.request_snapshot()
 
+    def _tel_interval_ms(self) -> int:
+        return (200, 500, 100, 1000)[self.cmb_tel_rate.currentIndex()]
+
+    def _update_tel_interval(self) -> None:
+        if self._tel_timer.isActive():
+            self._tel_timer.setInterval(self._tel_interval_ms())
+
+    def _on_tel_live_toggled(self, active: bool) -> None:
+        if active:
+            self.btn_tel_live.setText("停止遥测跟踪")
+            self.btn_tel_live.setStyleSheet("background-color: #15803d; border-color: #22c55e;")
+            self._tel_timer.start(self._tel_interval_ms())
+            self.request_status(silent=True)
+        else:
+            self.btn_tel_live.setText("开启遥测跟踪")
+            self.btn_tel_live.setStyleSheet("")
+            self._tel_timer.stop()
+
+    def _on_tel_tick(self) -> None:
+        self.request_status(silent=True)
+
+    # ---- Mission step timeline helpers ----
+
+    def clear_step_timeline(self) -> None:
+        self._timeline_rows.clear()
+        self._timeline_last_fallback_key = None
+        self.tbl_timeline.setRowCount(0)
+        self.tabs.setTabText(1, "步骤时间线 (0)")
+
+    def ingest_step_history(
+        self, entries: List[Dict[str, Any]], *, latest_seq: Optional[int] = None
+    ) -> None:
+        if latest_seq is not None and int(latest_seq) < self._timeline_last_seq:
+            # MaixCAM process restarted and reset its monotonic sequence counter.
+            self._timeline_last_seq = 0
+        for raw in entries:
+            if not isinstance(raw, dict):
+                continue
+            seq = int(raw.get("seq", 0) or 0)
+            if seq > 0 and seq <= self._timeline_last_seq:
+                continue
+            if seq > self._timeline_last_seq:
+                self._timeline_last_seq = seq
+            self._append_timeline_entry(dict(raw))
+        if latest_seq is not None and int(latest_seq) > self._timeline_last_seq:
+            self._timeline_last_seq = int(latest_seq)
+
+    def _append_timeline_entry(self, entry: Dict[str, Any]) -> None:
+        # Backfill duration of previous row if it was still open.
+        if self._timeline_rows:
+            prev = self._timeline_rows[-1]
+            if prev.get("duration_ms") is None:
+                dt = int(entry.get("uptime_ms", 0) or 0) - int(prev.get("uptime_ms", 0) or 0)
+                if dt >= 0:
+                    prev["duration_ms"] = dt
+                    self._render_timeline_row(len(self._timeline_rows) - 1, prev)
+
+        self._timeline_rows.append(entry)
+        max_rows = 500
+        if len(self._timeline_rows) > max_rows:
+            drop_n = len(self._timeline_rows) - max_rows
+            del self._timeline_rows[:drop_n]
+            for _ in range(drop_n):
+                self.tbl_timeline.removeRow(0)
+
+        row_idx = self.tbl_timeline.rowCount()
+        self.tbl_timeline.insertRow(row_idx)
+        self._render_timeline_row(row_idx, entry)
+        self.tabs.setTabText(1, f"步骤时间线 ({len(self._timeline_rows)})")
+        if self.chk_timeline_autoscroll.isChecked():
+            self.tbl_timeline.scrollToBottom()
+
+    def _render_timeline_row(self, row_idx: int, entry: Dict[str, Any]) -> None:
+        seq = int(entry.get("seq", row_idx + 1) or (row_idx + 1))
+        match_s = float(entry.get("match_elapsed_ms", 0) or 0) / 1000.0
+        state_name = str(entry.get("mission_state_name", "--"))
+        sub_phase = int(entry.get("mission_sub_phase", 0) or 0)
+        func = str(entry.get("mission_step_func") or state_name)
+        desc = str(entry.get("mission_step_desc") or entry.get("mission_step_name") or "")
+        step_text = f"{func} — {desc}" if desc else func
+        act_name = str(entry.get("drive_action_name") or "--")
+        prog = int(entry.get("step_progress", 0) or 0)
+        repush = int(entry.get("drop_repush_count", 0) or 0)
+        rec_name = str(entry.get("drop_recovery_mode_name") or "NORMAL")
+        cnt_parts: List[str] = []
+        if prog > 0:
+            cnt_parts.append(f"cnt={prog}")
+        if repush > 0 or rec_name != "NORMAL":
+            cnt_parts.append(f"R{repush}/{rec_name}")
+        faults = int(entry.get("fault_flags", 0) or 0)
+        if faults:
+            cnt_parts.append(f"FLT=0x{faults:x}")
+        dur = entry.get("duration_ms")
+        dur_txt = f"{int(dur)}ms" if dur is not None else "运行中"
+        vx = int(entry.get("vx_mm_s", 0) or 0)
+        om = int(entry.get("omega_mrad_s", 0) or 0)
+        vals = (
+            str(seq),
+            f"{match_s:5.2f}",
+            state_name,
+            str(sub_phase),
+            step_text,
+            act_name,
+            " ".join(cnt_parts) or "-",
+            f"{dur_txt} | v={vx} ω={om}",
+        )
+        step_name = str(entry.get("mission_step_name") or "")
+        row_color: Optional[QColor] = None
+        if faults or step_name in ("FAULT_STOP", "HOLD_VISION_STALE", "HOLD_STANDSTILL_GATE"):
+            row_color = QColor(248, 113, 113)
+        elif state_name in ("ESCAPE", "SEPARATE") or any(
+            k in step_name for k in ("BLOCKED", "RESIDUAL", "EMPTY", "EXCESS")
+        ):
+            row_color = QColor(251, 191, 36)
+        elif step_name in ("DROP_PUSHING", "DROP_VERIFY_CLEAR", "MATCH_FINISHED"):
+            row_color = QColor(74, 222, 128)
+        for col, text in enumerate(vals):
+            item = QTableWidgetItem(text)
+            if row_color is not None and col in (2, 4, 6):
+                item.setForeground(row_color)
+            self.tbl_timeline.setItem(row_idx, col, item)
+
+    def _export_timeline_csv(self) -> None:
+        if not self._timeline_rows:
+            QMessageBox.information(self, "导出时间线", "当前时间线为空，请先连接小车或开启「遥测跟踪」。")
+            return
+        self._save_dir.mkdir(parents=True, exist_ok=True)
+        default_name = f"step_timeline_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出步骤时间线 CSV",
+            str(self._save_dir / default_name),
+            "CSV (*.csv)",
+        )
+        if not out_path:
+            return
+        fields = [
+            "seq",
+            "uptime_ms",
+            "match_elapsed_ms",
+            "mission_state_name",
+            "mission_sub_phase",
+            "mission_step_code",
+            "mission_step_name",
+            "mission_step_func",
+            "mission_step_desc",
+            "drive_action_name",
+            "step_progress",
+            "drop_repush_count",
+            "drop_recovery_mode_name",
+            "fault_flags",
+            "vx_mm_s",
+            "omega_mrad_s",
+            "duration_ms",
+        ]
+        with open(out_path, "w", encoding="utf-8-sig", newline="") as fp:
+            writer = csv.DictWriter(fp, fieldnames=fields, extrasaction="ignore")
+            writer.writeheader()
+            for row in self._timeline_rows:
+                writer.writerow(row)
+        self._log(f"已导出步骤时间线 CSV ({len(self._timeline_rows)} 条): {out_path}")
+
     def save_current_snapshot(self, *, silent: bool = False) -> Optional[Path]:
         if self._latest_snapshot is None:
             if not silent:
@@ -1221,6 +1561,7 @@ class MaixCamGuiWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._live_timer.stop()
+        self._tel_timer.stop()
         self._tunnel.stop()
         super().closeEvent(event)
 
