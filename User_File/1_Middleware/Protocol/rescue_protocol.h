@@ -70,6 +70,7 @@ static constexpr uint16_t VIS_FLAG_OPPONENT_NEAR = (1U << 7);
 static constexpr uint16_t VIS_FLAG_OPPONENT_ZONE_NEAR = (1U << 8);
 static constexpr uint16_t VIS_FLAG_REAR_CLEAR = (1U << 9);
 static constexpr uint16_t VIS_FLAG_MOTION_STALLED = (1U << 10);
+static constexpr uint16_t VIS_FLAG_TARGET_HOOK_NEEDED = (1U << 10); // FAR-view: target needs left-hook single-block extraction (D_HOOK)
 static constexpr uint16_t VIS_FLAG_DROP_PATH_CLEAR = (1U << 11);
 static constexpr uint16_t VIS_FLAG_HOME_PLANNED = (1U << 12);
 static constexpr uint16_t VIS_FLAG_GATE_OPEN_SETTLED_ACK = (1U << 12);
@@ -172,6 +173,13 @@ enum Enum_Mission_Step_Code : uint8_t
     MISSION_STEP_ESCAPE_REPOS_FWD = 48U,
     MISSION_STEP_MATCH_FINISHED = 49U,
     MISSION_STEP_FAULT_STOP = 50U,
+    MISSION_STEP_INSPECT_HOOK_SEAT = 51U,
+    MISSION_STEP_INSPECT_HOOK_PULL = 52U,
+    MISSION_STEP_INSPECT_HOOK_STOP = 53U,
+    MISSION_STEP_SEPARATE_SWEEP_CLOSE = 54U,
+    MISSION_STEP_SEPARATE_SWEEP_TURN = 55U,
+    MISSION_STEP_SEPARATE_SWEEP_RETREAT = 56U,
+    MISSION_STEP_SEPARATE_SWEEP_STANDSTILL = 57U,
 };
 
 struct Struct_Rescue_Frame

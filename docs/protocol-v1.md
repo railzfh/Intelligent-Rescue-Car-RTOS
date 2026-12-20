@@ -132,8 +132,8 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `25` | `uint8` | `delivered_black` | 已确认交付的黑色物资数 |
 | `26` | `uint8` | `delivered_orange` | 已确认交付的橘色伤员数 |
 | `27` | `uint8` | `max_materials_per_trip` | 当前生效的每趟物资上限（`1..3`） |
-| `28` | `uint8` | `mission_sub_phase` | 当前 `Step_*()` 内部子阶段号 `Sub_Phase`（`0..5`） |
-| `29` | `uint8` | `mission_step_code` | 当前细粒度执行步骤/等待分支码 `Enum_Mission_Step_Code`（`0..50`，覆盖全部 `Step_*()` 子分支与停稳/断流安全联锁） |
+| `28` | `uint8` | `mission_sub_phase` | 当前 `Step_*()` 内部子阶段号 `Sub_Phase`（`0..7`） |
+| `29` | `uint8` | `mission_step_code` | 当前细粒度执行步骤/等待分支码 `Enum_Mission_Step_Code`（`0..57`，覆盖全部 `Step_*()`、`D_HOOK` 左钩单抽、`C_SWEEP` 闭框左扫子分支与停稳/断流安全联锁） |
 | `30` | `uint8` | `drive_action` | 本周期底盘指令枚举 `Enum_Mission_Drive_Action`（`0=IDLE, 1=KEEP, 2=VELOCITY, 3=DISTANCE, 4=TURN, 5=SOFT_STOP, 6=E_STOP, 7=BENCH_1M`） |
 | `31` | `uint8` | `step_progress` | 当前步骤的实时计数（确认/受阻/残留/空框/超量帧计数、越障续跑次数或脱困/绕行次数） |
 | `32` | `uint8` | `drop_repush_count` | 本趟卸货残留累计复推次数 |
@@ -160,12 +160,12 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `2` | `VIS_FLAG_HOME_HALF_MATCH` | 当前朝向/围框中心已对准本趟货型对应的安全区半区（物资半区或伤员半区） |
 | `3` | `VIS_FLAG_RAMP_VISIBLE` | 可见与本方安全区关联的紫色三角斜坡 |
 | `4` | `VIS_FLAG_CORRAL_SAFE` | 近视围框内无浅蓝危险块且无未知前景障碍（视觉端计算保留；现行 `Validate_Corral()` 仅按 `corral_cyan_cnt` 与各色计数判定，未硬校验本位） |
-| `5` | `VIS_FLAG_SWEEP_CLEAR` | 前杆扫掠区（`near_sweep_roi`）清空，无危险块/未知物/压线物块（视觉端计算保留；现行 `Validate_Corral()` 未硬校验本位） |
+| `5` | `VIS_FLAG_SWEEP_CLEAR` | 前杆右扫掠区（`near_sweep_roi = [224, 96, 72, 128]`）清空，无危险块/未知物/压线物块；`D_HOOK` 拉离阶段（`Step_Inspect_Corral Sub 3`）需连续 2 帧同时满足合法围框与本位置 `1` 才停稳落杆 |
 | `6` | `VIS_FLAG_DROP_CONFIRMED` | `FAR` 态且处于 `MISSION_DROP_BACKOUT_VERIFY` 时表示正前方扇区（`\|bearing\| <= 385 mrad`、前景 `y2 >= max(115, home.y2 - 24)`）安全区垫面外无与本趟货型同色的残留未推入物块（原图可用且 `zone_inside_sat_th > 0` 时结合同帧白地自适应 RGB 窄列核验防斜视角误吞，否则退回纯 YOLO 2D 内缩）；固件连续 3 帧置位才计入送达并解锁首单，连续 3 帧为 `0` 则进入分级复推/清门 |
 | `7` | `VIS_FLAG_OPPONENT_NEAR` | 检测到对手目标临近（`opponent` 框底边 `y2 >= opponent_near_y`）；当前固件会清空 `Proven_Rear_Clear_M`、中止 `ESCAPE_RECOVERY` Sub 0 主动倒车并在倒车停稳阶段改用 `EMERGENCY_STOP`（前向避让与其余倒车状态主动中止待 Phase 4 补齐） |
 | `8` | `VIS_FLAG_OPPONENT_ZONE_NEAR` | 检测到对方安全区临近（底部超过 `opponent_zone_near_y`）；生效范围同 `VIS_FLAG_OPPONENT_NEAR` |
 | `9` | `VIS_FLAG_REAR_CLEAR` | 显式后向传感器清空许可（当前仅前视单摄固定填 `0`；现行固件 `Available_Reverse_M()` 已旁路走廊裁切，直接按各状态配置距离执行倒车） |
-| `10` | `VIS_FLAG_MOTION_STALLED` | 协议位保留兼容 `ver=0x02`（旧版 16×12 空间运动估计器已移除，现行视觉固定置 `0`） |
+| `10` | `VIS_FLAG_TARGET_HOOK_NEEDED`（兼容别名 `VIS_FLAG_MOTION_STALLED`） | `FAR` 态（`SEARCH_TARGET / APPROACH_TARGET` 且 `drop_recovery_mode == 0`）：置 `1` 表示选中目标需走左侧 `20 mm` 内钩单抽（`D_HOOK`），覆盖首单单绿（强制）与首单解锁后的密集/临青堆目标，且 MaixCAM 已将 `target_err_x_mrad` 偏置至实测左钩入槽线（`1310 µs` 走 `+6.0 cm` 单应投影，低头至 `1000 µs` 平滑过渡到 `cx = 83 px`）；解锁后孤立块置 `0` 保持中心直抓 |
 | `11` | `VIS_FLAG_DROP_PATH_CLEAR` | 冲坡前低头复核路径清空标志：`near_drop_roi`、衔接走廊及可见时的本方区/紫坡无浅蓝危险块，且在闭杆冲坡前复核（`gate_closed=True`、`MISSION_DROP_OPEN_AND_PUSH`、`drop_pushing=False`）时框前无与当前货物冲突的普通块；置 `0` 连续 3 帧触发闭杆带货弧线绕角 |
 | `12` | `VIS_FLAG_HOME_PLANNED`（兼容别名 `VIS_FLAG_GATE_OPEN_SETTLED_ACK`） | 远视地面单应局部路径规划生效标志：MaixCAM 已将 `home_err_x_mrad` 替换为含相机 `-2.99°` 偏航消除、安全区垂直入坡前置点、浅蓝/对手硬避障、普通块软绕行与 Pure Pursuit 前瞻的规划转向角；STM32 `APPROACH_HOME` 见此位置 `1` 时自动旁路旧版下位机跑道偏置（并放宽绕障滚动前进锥角至 `0.32 rad / 18.3°`，冲坡触发仍严守 `±10.3°`），为 `0` 时完整退回旧版跑道偏置 |
 | `13` | `VIS_FLAG_HOME_RAW_RIGHT`（兼容别名 `VIS_FLAG_DROP_BASELINE_READY`） | 仅在远视 `FAR` 且 `VIS_FLAG_HOME_PLANNED=1` 时有效：`1` 表示安全区原始图像中心位于画面右侧（`raw_home_err_mrad < 0`），`0` 表示位于左侧或居中；STM32 `APPROACH_HOME` 锁存此方位供丢安全区进入 `FIND_HOME` 时立即朝正确方向回扫（防规划角异号/死区误导反向满圈空转）；`NEAR` 视图固定置 `0` |

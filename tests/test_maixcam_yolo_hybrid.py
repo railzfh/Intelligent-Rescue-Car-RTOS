@@ -45,6 +45,7 @@ from maixcam.protocol import (
     VIS_FLAG_PRE_MATCH_GEN_MASK,
     VIS_FLAG_PRE_MATCH_GEN_SHIFT,
     VIS_FLAG_SWEEP_CLEAR,
+    VIS_FLAG_TARGET_HOOK_NEEDED,
     VIS_FLAG_TARGET_VALID,
     decode_vision_state,
     encode_telemetry,
@@ -1224,6 +1225,135 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertTrue(bool(st.flags & VIS_FLAG_TARGET_VALID))
         self.assertEqual(st.target_type, TARGET_GREEN_MATERIAL)
         self.assertEqual(st.target_bottom_y, outside_g.y2)
+
+    def test_left_hook_targeting_calibrated_snapshots_and_right_edge_prefer(self) -> None:
+        """Calibrated D_HOOK targeting: first-green forced hook, unlocked isolated skip, right-edge prefer, and 4-snapshot check."""
+        cfg = RescueVisionConfig.load(Path(__file__).resolve().parents[1] / "maixcam" / "config.json")
+        proc = RescueVisionProcessor(cfg)
+
+        # 1. Snap 3 (snap_20261221_002708_336, FAR 1310 us): green at (69,191,57x33 -> cx=97.5, y2=224)
+        #    sits directly on the real-car +6.0 cm left-hook entry line -> first green MUST set
+        #    VIS_FLAG_TARGET_HOOK_NEEDED and aim err ~0 mrad!
+        snap3_green = Blob("green", 69, 191, 57, 33, 1881, 1.0, from_yolo=True, score=0.88)
+        st_snap3 = proc.process(
+            [snap3_green],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_APPROACH_TARGET,
+            pitch_target_us=1310,
+        )
+        self.assertTrue(bool(st_snap3.flags & VIS_FLAG_TARGET_HOOK_NEEDED))
+        self.assertLessEqual(abs(st_snap3.target_err_x_mrad), 15)
+
+        # 2. Snap 2 (snap_20261221_002633_069, low-pitch 1000 us): green at (48,39,70x76 -> cx=83.0, y2=115)
+        #    right at left-hook mouth (blind in 1310 us FAR!) -> err == 0 mrad at pitch_target_us=1000!
+        snap2_green = Blob("green", 48, 39, 70, 76, 5320, 1.0, from_yolo=True, score=0.91)
+        st_snap2 = proc.process(
+            [snap2_green],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_APPROACH_TARGET,
+            pitch_target_us=1000,
+        )
+        self.assertTrue(bool(st_snap2.flags & VIS_FLAG_TARGET_HOOK_NEEDED))
+        self.assertEqual(st_snap2.target_err_x_mrad, 0)
+
+        # 3. Drop recovery (residual at ramp foot) skips left-hook aiming offset even before first green unlock.
+        st_repush = proc.process(
+            [snap3_green],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_APPROACH_TARGET,
+            pitch_target_us=1310,
+            drop_recovery_mode=1,
+        )
+        self.assertFalse(bool(st_repush.flags & VIS_FLAG_TARGET_HOOK_NEEDED))
+        self.assertEqual(st_repush.target_err_x_mrad, proc.bearing_mrad(snap3_green.cx))
+
+        # 4. After first-green unlock, genuinely isolated block skips D_HOOK (0 offset, flag=0).
+        proc_unlocked = RescueVisionProcessor(cfg)
+        isolated_green = Blob("green", 145, 110, 30, 30, 900, 1.0, from_yolo=True, score=0.92)
+        st_iso = proc_unlocked.process(
+            [isolated_green],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_TARGET,
+            pitch_target_us=1310,
+        )
+        self.assertFalse(bool(st_iso.flags & VIS_FLAG_TARGET_HOOK_NEEDED))
+        self.assertEqual(st_iso.target_err_x_mrad, proc_unlocked.bearing_mrad(isolated_green.cx))
+
+        # 5. After unlock, crowded 2-block cluster picks the RIGHT-EDGE block (open clearance for right arm),
+        #    enables VIS_FLAG_TARGET_HOOK_NEEDED, and keeps hook latched even if left neighbor leaves FOV at low pitch!
+        proc_crowd = RescueVisionProcessor(cfg)
+        left_blk = Blob("green", 110, 110, 32, 32, 1024, 1.0, from_yolo=True, score=0.91)   # cx=126 (right blocked)
+        right_blk = Blob("green", 146, 110, 32, 32, 1024, 1.0, from_yolo=True, score=0.91)  # cx=162 (right open!)
+        st_crowd = proc_crowd.process(
+            [left_blk, right_blk],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_TARGET,
+            pitch_target_us=1310,
+        )
+        self.assertTrue(bool(st_crowd.flags & VIS_FLAG_TARGET_HOOK_NEEDED))
+        # Must select right_blk (cx=162) over left_blk (cx=126), so aiming onto left-hook line (< 130 px) gives negative err (turn right).
+        self.assertLess(st_crowd.target_err_x_mrad, -70)
+        # Neighbor exits frame during low-pitch tracking (pitch=1080 us) -> stays latched in hook mode!
+        st_low_latch = proc_crowd.process(
+            [Blob("green", 60, 42, 68, 74, 5032, 1.0, from_yolo=True, score=0.91)],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_TARGET,
+            pitch_target_us=1080,
+        )
+        self.assertTrue(bool(st_low_latch.flags & VIS_FLAG_TARGET_HOOK_NEEDED))
+
+        # 6. Snap 1 (seated behind left hook) & Snap 4 (right closing-bar critical) in NEAR 1000 us view!
+        snap1_det = detections_to_blobs([YoloDetection(1, 86, 85, 78, "green", 0.914)], cfg)
+        st_near1 = proc.process(
+            snap1_det,
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+        )
+        self.assertEqual(st_near1.corral_green_cnt, 1)
+        self.assertTrue(bool(st_near1.flags & VIS_FLAG_CORRAL_SAFE))
+        self.assertTrue(bool(st_near1.flags & VIS_FLAG_SWEEP_CLEAR))
+
+        snap4_det = detections_to_blobs([YoloDetection(189, 73, 75, 64, "green", 0.914)], cfg)
+        st_near4 = proc.process(
+            snap4_det,
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+        )
+        self.assertEqual(st_near4.corral_green_cnt, 1)
+        self.assertFalse(bool(st_near4.flags & VIS_FLAG_SWEEP_CLEAR))
+
+        # Slightly farther-forward right-front block (y=48..108) is ALSO caught by widened near_sweep_roi=[224,96,72,128].
+        fwd_right_det = detections_to_blobs([YoloDetection(210, 48, 70, 60, "green", 0.90)], cfg)
+        st_near_fwd = proc.process(
+            fwd_right_det,
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+        )
+        self.assertFalse(bool(st_near_fwd.flags & VIS_FLAG_SWEEP_CLEAR))
 
 
 if __name__ == "__main__":

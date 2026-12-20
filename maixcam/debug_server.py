@@ -74,6 +74,7 @@ from .protocol import (
     VIS_FLAG_SETTLE_GEN_MASK,
     VIS_FLAG_SETTLE_GEN_SHIFT,
     VIS_FLAG_SWEEP_CLEAR,
+    VIS_FLAG_TARGET_HOOK_NEEDED,
     VIS_FLAG_TARGET_VALID,
     VisionState,
 )
@@ -132,7 +133,7 @@ MISSION_STEP_META: Dict[int, Tuple[str, str, str]] = {
     18: ("INSPECT_WAIT_NEAR", "Step_Inspect_Corral [Sub 1]", "吞块核验：等近视 NEAR 有效帧"),
     19: ("INSPECT_CONFIRM", "Step_Inspect_Corral [Sub 1]", "吞块核验：连续 3 帧核验围框"),
     20: ("SEPARATE_OPEN_WAIT", "Step_Back_Out_Separate [Sub 0]", "分离退避：等停稳与抬杆到位"),
-    21: ("SEPARATE_BACKOUT", "Step_Back_Out_Separate [Sub 1]", "分离退避：开杆直线倒车"),
+    21: ("SEPARATE_BACKOUT", "Step_Back_Out_Separate [Sub 1]", "分离退避：开杆右后弯退脱钩并清盲区"),
     22: ("SEPARATE_STANDSTILL", "Step_Back_Out_Separate [Sub 2]", "分离退避：倒车后停稳等待"),
     23: ("SEPARATE_TURN", "Step_Back_Out_Separate [Sub 3]", "分离退避：偏角转向重进"),
     24: ("FIND_HOME_WAIT_FAR", "Step_Find_Home", "寻安全区：等待平视 FAR 到位"),
@@ -162,6 +163,13 @@ MISSION_STEP_META: Dict[int, Tuple[str, str, str]] = {
     48: ("ESCAPE_REPOS_FWD", "Step_Escape_Recovery [Sub 5]", "换角复推：闭杆偏角直行移出死角"),
     49: ("MATCH_FINISHED", "Step_Terminal_State", "比赛结束（停机，按 PA15 可重来）"),
     50: ("FAULT_STOP", "Step_Terminal_State", "故障锁停（硬件正常后按 PA15 可恢复）"),
+    51: ("INSPECT_HOOK_SEAT", "Step_Inspect_Corral [Sub 2]", "左钩提取：顺时针轻偏压实进左钩槽"),
+    52: ("INSPECT_HOOK_PULL", "Step_Inspect_Corral [Sub 3]", "左钩提取：带钩后退右转拉离并监测右杆净空"),
+    53: ("INSPECT_HOOK_STOP", "Step_Inspect_Corral [Sub 4]", "左钩提取：拉离成功，停稳后再落杆复核"),
+    54: ("SEPARATE_SWEEP_CLOSE", "Step_Back_Out_Separate [Sub 4]", "闭框左扫：停稳落杆准备拨散密集堆"),
+    55: ("SEPARATE_SWEEP_TURN", "Step_Back_Out_Separate [Sub 5]", "闭框左扫：左侧固定杆向左旋转拨散外缘物块"),
+    56: ("SEPARATE_SWEEP_RETREAT", "Step_Back_Out_Separate [Sub 6]", "闭框左扫：抬杆右后退位回看拨出单块"),
+    57: ("SEPARATE_SWEEP_STANDSTILL", "Step_Back_Out_Separate [Sub 7]", "闭框左扫：退位刹停确认"),
 }
 
 
@@ -253,7 +261,7 @@ _VIS_FLAG_BITS = (
     (VIS_FLAG_OPPONENT_NEAR, "OPPONENT_NEAR"),
     (VIS_FLAG_OPPONENT_ZONE_NEAR, "OPPONENT_ZONE_NEAR"),
     (VIS_FLAG_REAR_CLEAR, "REAR_CLEAR"),
-    (VIS_FLAG_MOTION_STALLED, "MOTION_STALLED"),
+    (VIS_FLAG_TARGET_HOOK_NEEDED, "TARGET_HOOK_NEEDED"),
     (VIS_FLAG_DROP_PATH_CLEAR, "DROP_PATH_CLEAR"),
     (VIS_FLAG_HOME_PLANNED, "HOME_PLANNED"),
     (VIS_FLAG_HOME_RAW_RIGHT, "HOME_RAW_RIGHT"),

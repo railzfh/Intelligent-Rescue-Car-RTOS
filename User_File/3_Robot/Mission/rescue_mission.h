@@ -82,6 +82,14 @@ struct Struct_Mission_Config
     uint16_t target_capture_bottom_y = 211U;   // Trigger capture creep once target bottom_y >= 211 px (in 224-px frame)
     float capture_creep_distance_m = 0.08f;    // Extra forward creep (8 cm) after target hits bottom edge before closing gate
     float capture_creep_speed_mps = 0.14f;
+    uint16_t hook_capture_bottom_y = 125U;     // Trigger D_HOOK creep at 1000 us once target enters left-hook mouth (snap_002633 y2=115)
+    float hook_creep_distance_m = 0.08f;       // Advance 8 cm from left-hook mouth past 20 mm inner hook into pocket
+    float hook_seat_turn_rad = -0.21f;         // ~-12 deg CW pivot seats block snugly behind left wall + 20 mm hook
+    float hook_pull_speed_mps = -0.14f;        // Gentle reverse speed while dragging single block out of cluster
+    float hook_pull_omega_rad_s = -0.55f;      // CW (-omega) pull keeps block seated in left hook while clearing right arm
+    uint32_t hook_pull_min_ms = 400U;          // Minimum pull duration (~5.6 cm) before checking right-arm clearance
+    uint32_t hook_pull_max_ms = 1500U;         // Max pull duration (~21 cm) before rejecting attempt
+    uint8_t hook_clear_frames_required = 2U;   // Consecutive fresh NEAR frames (legal corral + SWEEP_CLEAR) to stop & close gate
     uint16_t home_drop_bottom_y = 198U;        // Trigger drop push once home bottom_y >= 198 px (in 224-px frame)
     float home_drop_max_yaw_rate_rad_s = 0.35f;// Hold soft-stop before drop push if spinning > ~20 deg/s
     float home_drop_max_oblique_rad = 0.56f;   // ~32 deg oblique threshold (active only when realign attempts > 0)
@@ -96,7 +104,19 @@ struct Struct_Mission_Config
     float min_proven_reverse_m = 0.06f;        // Minimum proven swept corridor before reverse is authorized
     float max_proven_reverse_m = 0.26f;        // Maximum tracked forward swept corridor
     float separate_backout_m = -0.26f;         // Clear the ~26.6 cm FAR blind zone so rejected blocks are never re-scooped
+    float separate_unhook_distance_m = 0.15f;  // Initial right-rear CCW unhook arc to shed blocks off the 20 mm left hook
+    float separate_unhook_omega_rad_s = 0.40f; // +omega (CCW): nose swings left (~15 deg), tail backs right-rear off left hook
     float separate_turn_rad = 1.50f;           // ~86 deg turn swings rejected pairs completely outside 57 deg camera FOV
+    uint8_t sweep_reject_threshold = 2U;       // Escalate in-place to closed-frame nose-left C_SWEEP after N consecutive rejects
+    uint32_t sweep_cooldown_ms = 7000U;        // Minimum cooldown between consecutive C_SWEEP escalations
+    float sweep_linear_mps = 0.025f;           // Gentle forward bias keeps sturdy left fixed arm engaged with cluster edge
+    float sweep_omega_rad_s = 1.00f;           // Always +omega (CCW, nose turns LEFT so sturdy left fixed arm sweeps cluster)
+    float sweep_turn_rad = 1.15f;              // ~66 deg closed-frame left sweep to flick 1-2 outer blocks apart
+    uint32_t sweep_turn_timeout_ms = 1600U;    // Bounded sweep duration (also exits early on stall)
+    float sweep_retreat_distance_m = 0.16f;    // Open-gate retreat distance after sweep to face scattered edge blocks
+    float sweep_retreat_speed_mps = -0.16f;    // Reverse speed backing away from scattered cluster
+    float sweep_retreat_omega_rad_s = -0.45f;  // Slight CW nose-right turn back toward freshly flicked blocks
+    uint32_t sweep_retreat_timeout_ms = 1200U; // Bounded retreat duration after sweep
     float drop_push_distance_m = 0.40f;
     float drop_push_speed_mps = 0.23f;
     float drop_backout_distance_m = -0.35f;
@@ -277,6 +297,8 @@ private:
     float Compute_Align_Omega(float err_rad, float min_omega_rad_s) const;
     float Compute_Approach_Linear_Mps(float abs_err_rad, float max_forward_err_rad = -1.0f) const;
     void Abort_Inspect_To_Separate(uint32_t now_ms);
+    void Handle_Inspect_Reject(const Struct_Mission_Inputs &in, bool has_cyan, Struct_Mission_Output &out);
+    void Start_Cluster_Sweep(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
     void Start_Separate_Turn(uint32_t now_ms, Struct_Mission_Output &out);
     void Abort_Drop_Precheck_To_Separate(uint32_t now_ms);
     void Output_Escape_Wiggle_Reverse(uint32_t elapsed_ms, Struct_Mission_Output &out) const;
@@ -399,6 +421,12 @@ private:
     uint32_t Last_Pitch_Track_Ms = 0U;
     bool Approach_Saw_Low_Close_Target = false;
     uint8_t Approach_Low_Far_Jump_Frames = 0U;
+    bool Approach_Hook_Latched = false;
+    bool Inspect_Hook_Active = false;
+    uint8_t Hook_Clear_Streak = 0U;
+    uint8_t Cluster_Reject_Count = 0U;
+    bool Has_Run_Sweep = false;
+    uint32_t Last_Sweep_Ms = 0U;
 
     // Recovery budget & cumulative progress watchdog (< 15 s DQ limit).
     uint8_t Consecutive_Escapes = 0U;
@@ -421,6 +449,13 @@ private:
     bool Escape_Relocate_On_Done = false;
     float Pending_Separate_Turn_Rad = 0.0f;
     float Pending_Separate_Turn_Sign = 0.0f;
+    float Separate_Backout_Target_M = 0.0f;
+    float Separate_Backout_Travelled_M = 0.0f;
+    bool Separate_Backout_Straight_Started = false;
+    bool Separate_Sweep_Active = false;
+    float Separate_Sweep_Turned_Rad = 0.0f;
+    bool Separate_Sweep_Retreat_Started = false;
+    float Separate_Sweep_Retreat_M = 0.0f;
     float Drop_Backout_Target_M = 0.0f;
     float Drop_Backout_Travelled_M = 0.0f;
     bool Drop_Backout_Straight_Started = false;

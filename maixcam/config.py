@@ -97,7 +97,7 @@ class RescueVisionConfig:
 
     # NEAR-view calibrated ROIs (camera pitched down onto corral mouth & front pre-push zone).
     near_corral_roi: List[int] = field(default_factory=lambda: [88, 128, 144, 96])
-    near_sweep_roi: List[int] = field(default_factory=lambda: [232, 118, 64, 106])
+    near_sweep_roi: List[int] = field(default_factory=lambda: [224, 96, 72, 128])
     near_drop_roi: List[int] = field(default_factory=lambda: [40, 20, 240, 108])
 
     # Pure YOLO vision settings (MaixCAM SG2002 NPU, 320x224 INT8 7-class model recommended).

@@ -82,6 +82,9 @@ void Class_Rescue_Mission::Step_Pre_Match(const Struct_Mission_Inputs &in, const
         {
             Config_Locked = true;
             Match_Start_Ms = in.now_ms;
+            Cluster_Reject_Count = 0U;
+            Has_Run_Sweep = false;
+            Last_Sweep_Ms = 0U;
             Vision_Outage_Active = false;
             Interrupted_By_Stale_Vision = false;
             Proven_Rear_Clear_M = 0.0f;
@@ -166,6 +169,9 @@ void Class_Rescue_Mission::Step_Terminal_State(const Struct_Mission_Inputs &in, 
         Delivered_Black = 0U;
         Delivered_Orange = 0U;
         Consecutive_Escapes = 0U;
+        Cluster_Reject_Count = 0U;
+        Has_Run_Sweep = false;
+        Last_Sweep_Ms = 0U;
         Match_Start_Ms = 0U;
         Match_Final_Elapsed_Ms = 0U;
         Vision_Outage_Active = false;
@@ -410,13 +416,35 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             const bool need_standstill = Is_Active_Reverse_State() || in.chassis_active || !in.wheels_still;
             // After pausing an open-loop motion due to stale vision, re-evaluate safely instead of resuming blind,
             // and retain the global standstill interlock until fresh post-stop feedback confirms wheels have stopped.
+            if (State == MISSION_INSPECT_CORRAL && Sub_Phase >= 2U)
+            {
+                if (need_standstill)
+                {
+                    Engage_Standstill_Gate(in.now_ms, in);
+                }
+                Gate_Closed_Cmd = false;
+                Camera_Near_Cmd = false;
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                out.gate_closed = Gate_Closed_Cmd;
+                out.camera_near = Camera_Near_Cmd;
+                out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+                Update_Step_Telemetry(in, out, vision_fresh, Require_Standstill_Gate, false);
+                return out;
+            }
             if (State == MISSION_BACK_OUT_SEPARATE || State == MISSION_ESCAPE_RECOVERY)
             {
                 if (need_standstill)
                 {
                     Engage_Standstill_Gate(in.now_ms, in);
                 }
-                if (State == MISSION_ESCAPE_RECOVERY && Escape_Relocate_On_Done)
+                if (State == MISSION_BACK_OUT_SEPARATE)
+                {
+                    // BACK_OUT_SEPARATE（含闭框左扫 C_SWEEP）从不携带已确认货物，闪断恢复后一律抬杆回 SEARCH_TARGET。
+                    Gate_Closed_Cmd = false;
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                }
+                else if (Escape_Relocate_On_Done)
                 {
                     Clear_Cargo();
                     Reset_Drop_Recovery();
@@ -424,7 +452,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                     Camera_Near_Cmd = false;
                     Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
                 }
-                else if (Gate_Closed_Cmd)
+                else if (Gate_Closed_Cmd && Cargo_Already_Confirmed)
                 {
                     // 前杆已闭框带货，闪断恢复后直接保持平视回 FIND_HOME，不再回跳旧版 CLOSE_GATE_VERIFY。
                     Camera_Near_Cmd = false;
@@ -432,6 +460,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 }
                 else
                 {
+                    Gate_Closed_Cmd = false;
                     Camera_Near_Cmd = false;
                     Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
                 }

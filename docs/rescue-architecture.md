@@ -113,16 +113,21 @@ PRE_MATCH (触屏选队色/出发区/模式；BENCH 1M 支持 SBUS 手动驾驶�
    ▼
 LAUNCH_CROSS_BUMPS (开杆 2100 us / 平视 1310 us，定距直行 0.75 m / 0.28 m/s 越过 3 根 10 mm 减速带；不触发堵转脱困，遇短时视觉闪断或偏航中止按剩余距离自动续跑至多 2 次)
    ▼
-SEARCH_TARGET (开杆/平视原地扫描，按出发区优先朝场中旋转 Z1/Z4→+ω、Z2/Z3→-ω；远视自动屏蔽安全区及紫坡内已送达物块，单块模式优先孤立目标避开紧挨双块)
-   │  [发现合法目标；追丢时优先朝最后误差方向回扫]
+SEARCH_TARGET (开杆/平视原地扫描，按出发区优先朝场中旋转 Z1/Z4→+ω、Z2/Z3→-ω；远视自动屏蔽安全区及紫坡内已送达物块，单块模式优先孤立目标，密集堆内优先右边缘无邻块目标为右活动杆留净空)
+   │  [发现合法目标；首单未解锁或目标拥挤/临青时置 VIS_FLAG_TARGET_HOOK_NEEDED=1 并瞄向左钩口；解锁后孤立块置 0 走中心快抓]
    ▼
-APPROACH_TARGET (水平连续比例居中 ±4° 死区 + ±10° 边调边进，最高 0.22 m/s；同时按真实帧间隔 dt 以 1050 us/s 动态俯仰追踪 1000..1310 us，<1150 us 先等前杆由 2100 降至 1928 us 稳住再压至 1000 us；若低头锁存后原近距目标滑出底边并连续 6 帧跳至 y2<120 远目标则直接停稳闭杆入 INSPECT Sub 1 防止双吞)
-   │  [门杆稳住、俯仰追至 <=1015 us 且 target_bottom_y >=211 px 且 |err|<=10°]
+APPROACH_TARGET (水平连续比例居中 ±4° 死区 + ±10° 边调边进，最高 0.22 m/s；同时按真实帧间隔 dt 以 1050 us/s 动态俯仰追踪 1000..1310 us，<1150 us 先等前杆由 2100 降至 1928 us 稳住再压至 1000 us；左钩模式下 `1310 µs` 走 `+6.0 cm` 单应投影、低头至 `1000 µs` 平滑过渡到实测 `cx = 83 px` 并在进入低头区后锁存防邻块出画抖动)
+   │  [门杆稳住、俯仰追至 <=1015 us 且 |err|<=10°：孤立块 y2 >= 211 px，左钩模式 y2 >= 125 px]
    ▼
 INSPECT_CORRAL
-   ├─ Sub 0: 保持低头 (1000 us) 与低头开杆位 (1928 us) 补走 0.08 m (0.14 m/s) 将物块彻底吞入围框
-   └─ Sub 1: 停稳放平前杆 (1513 us) + 俯视 (1000 us) 连续 3 帧核验 Validate_Corral()（浅蓝单帧急退，非浅蓝超量/混装经连续 3 帧确认再退防裂框误中止）
-        ├─ 含浅蓝/确认超量/非法混装/超时 ──► BACK_OUT_SEPARATE (开杆停稳 → 倒退 0.26 m 脱离平视盲区 + 同向偏转 1.50 rad/86° 转出视野 → SEARCH_TARGET)
+   ├─ Sub 0: 保持低头 (1000 us) 与低头开杆位 (1928 us) 补走 0.08 m (0.14 m/s) 进框/进左钩槽
+   ├─ Sub 2..4（仅左钩模式 D_HOOK 激活时执行）:
+   │    ├─ Sub 2 (HOOK_SEAT): 开杆低头顺时针轻偏 -0.21 rad (~12°) 将目标压实进左侧固定壁与 20 mm 内钩后方
+   │    ├─ Sub 3 (HOOK_PULL): 开杆低头慢速后退右转 (v=-0.14 m/s, ω=-0.55 rad/s，400..1500 ms)，监测围框合法且右杆扫区净空 (VIS_FLAG_SWEEP_CLEAR) 连续 2 帧即拉离成功（见浅蓝或超时即拒收）
+   │    └─ Sub 4 (HOOK_STOP): 先经倒车停稳联锁彻底刹停，再进入 Sub 1 闭杆复核
+   └─ Sub 1: 停稳放平前杆 (1513 us) + 俯视 (1000 us) 连续 3 帧核验 Validate_Corral()（浅蓝单帧急退，非浅蓝超量/混装经连续 3 帧确认再退；确认合法时清零连续拒收计数）
+        ├─ 含浅蓝/单次拒收 ──► BACK_OUT_SEPARATE Sub 0..3 (LEFT_BACKOUT: 抬杆停稳 → 前 0.15 m 右后弯退 v=-0.20, ω=+0.40 CCW 甩离 20 mm 左钩 + 后 0.11 m 直线退清盲区 + 同向偏转 1.50 rad/86° → SEARCH_TARGET)
+        ├─ 非浅蓝连续拒收 >= 2 次且过 7 s 冷却 ──► BACK_OUT_SEPARATE Sub 4..7 (闭框向左 C_SWEEP: 停稳落杆 1513 us/抬头 1310 us → 始终车头向左 +1.00 rad/s CCW 旋转 ~66° 用结实的左侧固定杆拨散外缘物块 → 抬杆右后退位 v=-0.16, ω=-0.45 退 0.16 m → 停稳回 SEARCH_TARGET；框内含浅蓝绝不闭框扫堆)
         ▼ 合法锁货（主流程跳过旧版 CLOSE_GATE_VERIFY）
 FIND_HOME (保持闭杆，抬头平视 1310 us 原地搜索本方安全区；丢区后严格按 `Last_Home_Raw_Dir` 原始出画侧回扫，新入寻区优先按 `Home_Entry_Heading_Rad` 最短角扫向安全区)
    │  [VIS_FLAG_HOME_VALID]
@@ -177,6 +182,6 @@ DROP_BACKOUT_VERIFY
 | 任务超时 | 赛时 / 视觉新鲜 / 视觉锁停 / 心跳 / 核验超时 | `180 s` / `800 ms` / `10 s` / `1500 ms` / `2500 ms` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L49-L59) |
 | 寻物与转向 | 巡扫角速 / 对准最小(原地·前进)·最大角速 / 比例增益 / 死区 / 前进锥角(寻块·规划回区) / 分离倒退·同向转角 / 丢帧保持 | `1.25 rad/s` / `(0.20·0.08)..1.35 rad/s` / `1.95` / `0.07 rad` / `0.18 · 0.32 rad` / `-0.26 m · 1.50 rad` / `500 ms` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L65-L96) |
 | 任务线速 | 越减速带 / 逼近最高·最低 / 吞块补走 / 冲坡 / 卸货倒车 / 弧线绕角(`v · ω`) | `0.28 m/s` / `0.22 · 0.075 m/s` / `0.14 m/s` / `0.23 m/s` / `0.20 m/s` / `0.20 m/s · 0.71 rad/s` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L58-L115) |
-| 关键距离/像素线 | 越减速带 / 吞块补走 / 抓货触发 / 卸货触发 / 推坡 / 倒车 / 脱困摆退 / 冲坡前弧线绕角 / 换角复推 / 清门移走 / 掉头 | `0.75 m` / `0.08 m` / `y2 >= 211 px` / `y2 >= 198 px` / `0.40 m` / `-0.35 m` / `-0.18 m` / `-0.30 m + ±65° + 0.36 m 圆弧 (R≈0.28 m)` / `-0.15 m + ±55° + 0.13 m` / `-0.30 m + ±90° 放下 + -0.26 m + 60°` / `150°` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L61-L125) |
-| 跑道对正 | 增益 / `alpha` LPF / 最大偏置 / 视角护栏 / 归零~满偏底边 / 防反摆滞回 | `0.50` / `0.20`（新帧） / `±0.30 rad` / `0.37 rad` / `176~119 px` / `1.80 / 1.60 rad` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L86-L90) |
-| 视觉配置 | 分辨率 / HFOV / 后端 / 模型 / `dual_buff` / `blackbar` 阈值 / 安全区判内阈值 / 地面规划（前置·浅蓝·普通·对手·前瞻）/ 近视两段 ROI / Pro 补光灯 / 调试服务 | `320×224` / `57°` / 纯 `YOLO` / `model_13000.mud` / `true` / `0.35` / `zone_inside_sat_th=0.25` / `true (40·22·13.5·32·28 cm)` / `drop=[24,0,256,66], corral=[30,108,236,116]` / `fill_light_on_near=true (B3/GPIOB3)` / `debug_server=:8765` | [maixcam/config.json](../maixcam/config.json) |
+| 关键距离/像素线 | 越减速带 / 吞块补走 / 抓货触发(孤立·左钩) / 卸货触发 / 推坡 / 卸货倒车(弯退·直退) / 分离倒车(弯退·直退) / 左钩压实·拉离(`v·ω`) / 闭框左扫(`ω·角·退`) / 脱困摆退 / 掉头 | `0.75 m` / `0.08 m` / `y2 >= 211 · 125 px` / `y2 >= 198 px` / `0.40 m` / `0.15 m(+0.40) + 0.20 m` / `0.15 m(+0.40) + 0.11 m` / `-0.21 rad · (-0.14, -0.55)` / `+1.00 rad/s · 1.15 rad · 0.16 m` / `-0.18 m` / `150°` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L58-L150) |
+| 跑道对正 | 增益 / `alpha` LPF / 最大偏置 / 视角护栏 / 归零~满偏底边 / 防反摆滞回 | `0.50` / `0.20`（新帧） / `±0.30 rad` / `0.37 rad` / `176~119 px` / `1.80 / 1.60 rad` | [rescue_mission.h](../User_File/3_Robot/Mission/rescue_mission.h#L99-L105) |
+| 视觉配置 | 分辨率 / HFOV / 后端 / 模型 / `dual_buff` / `blackbar` 阈值 / 安全区判内阈值 / 地面规划（前置·浅蓝·普通·对手·前瞻）/ 近视三区 ROI / Pro 补光灯 / 调试服务 | `320×224` / `57°` / 纯 `YOLO` / `model_13000.mud` / `true` / `0.35` / `zone_inside_sat_th=0.25` / `true (40·22·13.5·32·28 cm)` / `drop=[24,0,256,66], corral=[30,108,236,116], sweep=[224,96,72,128]` / `fill_light_on_near=true (B3/GPIOB3)` / `debug_server=:8765` | [maixcam/config.json](../maixcam/config.json) |

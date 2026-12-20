@@ -45,6 +45,7 @@ from .protocol import (
     VIS_FLAG_REAR_CLEAR,
     VIS_FLAG_SETTLE_GEN_SHIFT,
     VIS_FLAG_SWEEP_CLEAR,
+    VIS_FLAG_TARGET_HOOK_NEEDED,
     VIS_FLAG_TARGET_VALID,
     VisionState,
 )
@@ -410,6 +411,16 @@ _GROUND_STANDOFF_MAX_STEER_NEAR_RAD = 0.26
 _GROUND_STANDOFF_MAX_STEER_FAR_RAD = 0.28
 _RESIDUAL_MAX_DX_CM = 85.0
 _RESIDUAL_MAX_ABS_DY_CM = 45.0
+
+# Calibrated real-car 20 mm left-hook entry axis from bench snapshots (snap_20261221_002608..002945):
+# - FAR 1310 us (snap_002708: cx=97.5, y2=224) -> dx=26.68 cm, dy=+6.07 cm left of centerline.
+# - Dynamic pitch 1300 -> 1000 us blends seamlessly from H_front(41 cm, +6 cm)=115 px down to
+#   snap_002633 (pitch=1000 us, cx=83.0, y2=115) clearing the white left hook tip (x=0..44).
+_HOOK_ENTRY_DY_CM = 6.0
+_HOOK_FAR_TRANSITION_AIM_X = 115.0
+_HOOK_NEAR_AIM_X = 83.0
+_HOOK_PITCH_FAR_US = 1300.0
+_HOOK_PITCH_NEAR_US = 1000.0
 
 # Physical safe-zone geometry (660 x 360 mm outer purple ramp, 20 x 300 mm center black divider)
 _SAFE_ZONE_OUTER_W_CM = 66.0
@@ -923,6 +934,9 @@ class RescueVisionProcessor:
         self._prev_ground_yaw_rad: Optional[float] = None
         self._prev_zone_center_cm: Optional[Tuple[float, float]] = None
         self._last_target_hint: Optional[Tuple[str, float, float]] = None
+        self._last_selected_crowded: bool = False
+        self._hook_target_latched: bool = False
+        self.last_target_hook_needed: bool = False
         self._last_plan_overlay_ctx: Optional[
             Tuple[
                 List[Tuple[float, float]],
@@ -995,6 +1009,19 @@ class RescueVisionProcessor:
         norm = (half_w - cx) / max(1.0, half_w)
         hfov_rad = math.radians(self.cfg.camera_hfov_deg)
         return int(round(norm * 0.5 * hfov_rad * 1000.0))
+
+    def _hook_aim_x(self, blob: Blob, pitch_target_us: int) -> float:
+        """Compute horizontal aim pixel ``cx`` aligning ``blob`` with the 20 mm left-hook entry path."""
+        if 0 < pitch_target_us < int(_HOOK_PITCH_FAR_US):
+            span = max(1.0, _HOOK_PITCH_FAR_US - _HOOK_PITCH_NEAR_US)
+            t = max(0.0, min(1.0, (_HOOK_PITCH_FAR_US - float(pitch_target_us)) / span))
+            return _HOOK_FAR_TRANSITION_AIM_X + t * (_HOOK_NEAR_AIM_X - _HOOK_FAR_TRANSITION_AIM_X)
+        pt_cm = _project_px_to_cm(self.cfg.ground_h_front_px_to_cm, blob.cx, float(blob.y2))
+        if pt_cm is not None and 12.0 <= pt_cm[0] <= 200.0:
+            aim_px = _project_h(self.cfg.ground_h_front_cm_to_px, pt_cm[0], _HOOK_ENTRY_DY_CM)
+            if aim_px is not None:
+                return max(60.0, min(155.0, float(aim_px[0])))
+        return _HOOK_FAR_TRANSITION_AIM_X
 
     def _is_valid_target_block(self, blob: Blob) -> bool:
         if blob.label not in ("green", "black", "orange"):
@@ -1293,8 +1320,11 @@ class RescueVisionProcessor:
             else:
                 hazard_cms.append(None)
         prev_hint = self._last_target_hint
-        scored_candidates: List[Tuple[bool, int, int, int, float, Blob]] = []
+        scored_candidates: List[Tuple[bool, int, int, int, int, float, Blob]] = []
         locked_close_y2: Optional[int] = None
+        neighbor_cms: Dict[int, Optional[Tuple[float, float]]] = {}
+        for other in floor_neighbors:
+            neighbor_cms[id(other)] = _project_px_to_cm(h_px_to_cm, other.cx, float(other.y2))
         for b in blocks:
             if b.label not in priority:
                 continue
@@ -1341,12 +1371,58 @@ class RescueVisionProcessor:
                     )
                     cm_close = False
                     if b_cm is not None:
-                        o_cm = _project_px_to_cm(h_px_to_cm, other.cx, float(other.y2))
+                        o_cm = neighbor_cms.get(id(other))
                         if o_cm is not None and math.hypot(b_cm[0] - o_cm[0], b_cm[1] - o_cm[1]) <= crowd_cm_lim:
                             cm_close = True
                     if px_close or cm_close:
                         crowd_penalty = 1
                         break
+            # Among crowded/hazard-adjacent candidates, prefer the right-edge block (open clearance on
+            # its right side for the movable closing bar during left-hook extraction).
+            right_blocked = 0
+            if crowd_penalty > 0 or hazard_penalty > 0:
+                rb_scale = 0.85 if is_locked else 1.0
+                for other in floor_neighbors:
+                    if other is b:
+                        continue
+                    dx_px = other.cx - b.cx
+                    px_right = (
+                        dx_px > 0.15 * float(b.w)
+                        and dx_px < rb_scale * max(72.0, 1.5 * float(b.w + other.w))
+                        and abs(other.cy - b.cy) < rb_scale * max(36.0, 0.9 * float(b.h + other.h))
+                    )
+                    cm_right = False
+                    if b_cm_valid and b_cm is not None:
+                        o_cm = neighbor_cms.get(id(other))
+                        if (
+                            o_cm is not None
+                            and (b_cm[1] - o_cm[1]) > 1.5
+                            and abs(b_cm[0] - o_cm[0]) <= rb_scale * 10.0
+                            and math.hypot(b_cm[0] - o_cm[0], b_cm[1] - o_cm[1]) <= rb_scale * 18.0
+                        ):
+                            cm_right = True
+                    if px_right or cm_right:
+                        right_blocked = 1
+                        break
+                if right_blocked == 0:
+                    for hz, hz_cm in zip(reliable_hazards, hazard_cms):
+                        dx_px = hz.cx - b.cx
+                        px_right = (
+                            dx_px > 0.15 * float(b.w)
+                            and dx_px < rb_scale * max(72.0, 1.5 * float(b.w + hz.w))
+                            and abs(hz.cy - b.cy) < rb_scale * max(36.0, 0.9 * float(b.h + hz.h))
+                        )
+                        cm_right = (
+                            b_cm_valid
+                            and b_cm is not None
+                            and hz_cm is not None
+                            and (b_cm[1] - hz_cm[1]) > 1.5
+                            and abs(b_cm[0] - hz_cm[0]) <= rb_scale * 10.0
+                            and math.hypot(b_cm[0] - hz_cm[0], b_cm[1] - hz_cm[1]) <= rb_scale * 18.0
+                        )
+                        if px_right or cm_right:
+                            right_blocked = 1
+                            break
             y_dist_px = max(0, int(self.cfg.frame_height) - int(b.y2))
             x_off_px = abs(b.cx - 0.5 * self.cfg.frame_width)
             dist_cost = y_dist_px + 0.5 * x_off_px
@@ -1366,14 +1442,16 @@ class RescueVisionProcessor:
                     -priority[b.label],
                     hazard_penalty,
                     crowd_penalty,
+                    right_blocked,
                     dist_cost,
                     b,
                 )
             )
         if not scored_candidates:
+            self._last_selected_crowded = False
             return None
-        candidates: List[Tuple[int, int, int, int, float, Blob]] = []
-        for _is_locked, neg_prio, hazard_penalty, crowd_penalty, dist_cost, b in scored_candidates:
+        candidates: List[Tuple[int, int, int, int, int, float, Blob]] = []
+        for _is_locked, neg_prio, hazard_penalty, crowd_penalty, right_blocked, dist_cost, b in scored_candidates:
             # Once a safe target is locked close to the bumper (y2 >= 140), do not let a farther
             # higher-priority class snatch steering away at the last moment and shove the block into the gate arm.
             cross_class_far_defer = (
@@ -1386,9 +1464,13 @@ class RescueVisionProcessor:
                 )
                 else 0
             )
-            candidates.append((cross_class_far_defer, neg_prio, hazard_penalty, crowd_penalty, dist_cost, b))
-        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
-        return candidates[0][5]
+            candidates.append(
+                (cross_class_far_defer, neg_prio, hazard_penalty, crowd_penalty, right_blocked, dist_cost, b)
+            )
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4], item[5]))
+        winner = candidates[0]
+        self._last_selected_crowded = bool(winner[2] > 0 or winner[3] > 0)
+        return winner[6]
 
     def _target_half_bounds(self, home: Blob, team: int, carrying_casualty: bool) -> Tuple[float, float, float]:
         """Return (target_x1, target_x2, aim_x) past the 20 mm divider for the active cargo half."""
@@ -2147,11 +2229,14 @@ class RescueVisionProcessor:
         vx_mm_s: int = 0,
         now_ms: Optional[int] = None,
         build_plan_overlay: bool = True,
+        pitch_target_us: int = 0,
+        drop_recovery_mode: int = 0,
     ) -> VisionState:
         _ = wheels_moving
         self._frame_seq = (self._frame_seq + 1) & 0xFFFF
         self.last_ground_plan = None
         self._last_plan_overlay_ctx = None
+        self.last_target_hook_needed = False
         self._update_launch_heading_latch(
             config_locked=config_locked,
             mission_state=mission_state,
@@ -2165,6 +2250,7 @@ class RescueVisionProcessor:
         if view != CAMERA_VIEW_FAR:
             self._reset_ground_planner_state()
             self._last_target_hint = None
+            self._hook_target_latched = False
 
         hazards: List[Blob] = []
         blocks: List[Blob] = []
@@ -2292,7 +2378,10 @@ class RescueVisionProcessor:
                     flags |= VIS_FLAG_DROP_CONFIRMED
             if mission_state is not None and mission_state not in _TARGET_LOCK_STATES:
                 self._last_target_hint = None
+                self._hook_target_latched = False
+            prev_hint_before_select = self._last_target_hint
             if residuals:
+                self._last_selected_crowded = False
                 best = min(
                     residuals,
                     key=lambda b: (
@@ -2315,11 +2404,41 @@ class RescueVisionProcessor:
                     zone_inside_cache=zone_inside_cache,
                 )
             if best is not None:
+                same_locked = bool(
+                    prev_hint_before_select is not None
+                    and best.label == prev_hint_before_select[0]
+                    and math.hypot(best.cx - prev_hint_before_select[1], float(best.y2) - prev_hint_before_select[2])
+                    <= _TARGET_LOCK_RADIUS_PX
+                )
                 if mission_state is None or mission_state in _TARGET_LOCK_STATES:
                     self._last_target_hint = (best.label, float(best.cx), float(best.y2))
                 flags |= VIS_FLAG_TARGET_VALID
                 state.target_type = _label_to_target_type(best.label)
-                state.target_err_x_mrad = self.bearing_mrad(best.cx)
+                hook_context_ok = (
+                    (mission_state in _TARGET_LOCK_STATES)
+                    and (int(drop_recovery_mode) == 0)
+                    and (not residuals)
+                )
+                if hook_context_ok:
+                    need_hook_now = (not first_green_unlocked) or self._last_selected_crowded
+                    if need_hook_now:
+                        self._hook_target_latched = True
+                    elif not (
+                        0 < int(pitch_target_us) < 1250
+                        and self._hook_target_latched
+                        and (same_locked or mission_state == MISSION_APPROACH_TARGET)
+                    ):
+                        self._hook_target_latched = False
+                else:
+                    self._hook_target_latched = False
+                if self._hook_target_latched:
+                    flags |= VIS_FLAG_TARGET_HOOK_NEEDED
+                    self.last_target_hook_needed = True
+                    aim_x = self._hook_aim_x(best, int(pitch_target_us))
+                    shifted_err = self.bearing_mrad(best.cx) - self.bearing_mrad(aim_x)
+                    state.target_err_x_mrad = max(-600, min(600, int(shifted_err)))
+                else:
+                    state.target_err_x_mrad = self.bearing_mrad(best.cx)
                 state.target_bottom_y = max(0, min(int(self.cfg.frame_height), int(best.y2)))
                 state.confidence = (
                     max(1, min(100, int(round(best.score * 100.0))))
@@ -2328,9 +2447,11 @@ class RescueVisionProcessor:
                 )
             elif home is not None:
                 self._last_target_hint = None
+                self._hook_target_latched = False
                 state.confidence = 85
             else:
                 self._last_target_hint = None
+                self._hook_target_latched = False
                 state.confidence = 70
 
         elif view == CAMERA_VIEW_NEAR:

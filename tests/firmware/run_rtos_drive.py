@@ -460,18 +460,20 @@ void Advance_To_Inspect_Settled(uint32_t &tm, uint16_t &fseq) {
 void Wait_Backout_Gate_Open_And_Reverse(uint32_t &tm, uint16_t &fseq) {
     assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE);
     bool waited_for_gate = false;
-    for (int k = 0; k < 1200 && Chassis_Drive.Get_Mode() != CHASSIS_MODE_DISTANCE; ++k) {
+    for (int k = 0; k < 1200 && Chassis_Drive.Get_Mode() != CHASSIS_MODE_VELOCITY; ++k) {
         ++tm;
         if ((k % 30) == 0) { Feed_Vision(fseq++, VIS_FLAG_REAR_CLEAR); }
         Step(tm, false);
         if (!Gate_Servo.Is_Settled() || Gate_Servo.Get_Current_Us() != Gate_Open_Us) {
             waited_for_gate = true;
-            assert(Chassis_Drive.Get_Mode() != CHASSIS_MODE_DISTANCE);
+            assert(Chassis_Drive.Get_Mode() != CHASSIS_MODE_VELOCITY &&
+                   Chassis_Drive.Get_Mode() != CHASSIS_MODE_DISTANCE);
         }
     }
     assert(waited_for_gate);
     assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
-    assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+    assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_VELOCITY);
+    assert(Telemetry_Snapshot.cmd_vx_mm_s < 0 && Telemetry_Snapshot.cmd_omega_mrad_s > 0);
 }
 void Drive_Until_Pre_Stall(uint32_t &tm, uint16_t &fseq) {
     // Advance blocked reverse with healthy CAN feedback until 1 tick before Chassis_Drive latches stall,
@@ -483,7 +485,7 @@ void Drive_Until_Pre_Stall(uint32_t &tm, uint16_t &fseq) {
         Step(tm, false);
     }
     assert(Chassis_Drive.Is_Stalled());
-    assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+    assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_VELOCITY);
     assert(Telemetry_Snapshot.cmd_vx_mm_s < 0);
     assert(Telemetry_Snapshot.max_motor_torque_mNm >= 900U);
     assert(Telemetry_Snapshot.stall_counter_ms >= 1200U);
@@ -985,9 +987,9 @@ int main(int argc, char **argv) {
             Attitude_Sample_Ms = t_now;
             Drive_Control();
         };
-        // Case A: Abrupt reverse abort (stall) with pre-stop CAN IRQs firing right after initial snapshot while still in DISTANCE!
+        // Case A: Abrupt reverse abort (stall) with pre-stop CAN IRQs firing right after initial snapshot while still in VELOCITY!
         irq_after_unmask = [] {
-            assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+            assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_VELOCITY);
             for (unsigned i = 0; i < 2U; ++i) {
                 ++M2006_Feedback_Seq[i];
                 M2006_Last_Feedback_Ms[i] = now_ms;
@@ -1020,8 +1022,15 @@ int main(int argc, char **argv) {
         feed_near_r7(fseq++, 0U, 1U, 0U);
         Step(++tm, false);
         Wait_Backout_Gate_Open_And_Reverse(tm, fseq);
-        // Move wheels the full reverse distance (> separate_backout_m 0.26 m / 0.90 odom scale) so Chassis_Drive completes normally!
-        const float rev_rad = -0.35f / Drive_Wheel_Radius_M;
+        // Complete 0.15 m CCW LEFT_BACKOUT arc -> enters CHASSIS_MODE_DISTANCE for remaining -0.11 m,
+        // then complete remaining reverse distance so Chassis_Drive hits Is_Motion_Done() normally!
+        const float unhook_rev_rad = -0.19f / Drive_Wheel_Radius_M;
+        M2006[0].angle += M2006_Direction[0] * unhook_rev_rad;
+        M2006[1].angle += M2006_Direction[1] * unhook_rev_rad;
+        M2006[0].omega = M2006[1].omega = 0.0f;
+        Step(++tm, false);
+        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
+        const float rev_rad = -0.20f / Drive_Wheel_Radius_M;
         M2006[0].angle += M2006_Direction[0] * rev_rad;
         M2006[1].angle += M2006_Direction[1] * rev_rad;
         M2006[0].omega = M2006[1].omega = 0.0f;
@@ -2034,7 +2043,13 @@ int main(int argc, char **argv) {
         Step(++t, false);
         Wait_Backout_Gate_Open_And_Reverse(t, fseq);
 
-        // Advance active reverse until wheels are visibly reversing (nonzero reverse speed & torque).
+        // Finish 0.15 m CCW LEFT_BACKOUT arc into straight CHASSIS_MODE_DISTANCE, then advance until visibly reversing.
+        const float unhook_rad = -0.19f / Drive_Wheel_Radius_M;
+        M2006[0].angle += M2006_Direction[0] * unhook_rad;
+        M2006[1].angle += M2006_Direction[1] * unhook_rad;
+        M2006[0].omega = M2006[1].omega = 0.0f;
+        Step(++t, false);
+        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE);
         bool saw_active_reverse = false;
         for (int step = 0; step < 300; ++step) {
             ++t;
@@ -2162,6 +2177,180 @@ int main(int argc, char **argv) {
         assert(Rescue_Mission.Get_State() == MISSION_FAULT_STOP);
         Stopped();
         std::puts("PASS: competition CAN TX failure latches MISSION_FAULT_STOP with zero torque");
+        return 0;
+    }
+
+    const bool dhook_csweep = argc > 1 && std::strcmp(argv[1], "dhook_csweep") == 0;
+    if (dhook_csweep) {
+        // Real RTOS end-to-end verification of D_HOOK (early y2=135 hook-mouth trigger -> creep -> CW seat ->
+        // open-gate NEAR HOOK_PULL -> SWEEP_CLEAR -> standstill gate -> closed-gate 3-frame confirm -> FIND_HOME)
+        // and 2-reject escalation into closed-frame nose-LEFT (+omega CCW) C_SWEEP with real servo interlocks.
+        uint32_t tm = 0U;
+        uint16_t fseq = 1U;
+        auto feed_dc = [&](uint8_t view, uint16_t flags, uint8_t tgt, uint16_t y2, uint8_t g, uint8_t c) {
+            Struct_Vision_State vis{};
+            vis.frame_seq = fseq++;
+            vis.camera_view = view;
+            vis.target_type = tgt;
+            vis.flags = flags;
+            vis.target_bottom_y = y2;
+            vis.corral_green_cnt = g;
+            vis.corral_cyan_cnt = c;
+            vis.confidence = 92U;
+            uint8_t frame[RESCUE_PROTO_MAX_FRAME] = {};
+            const size_t n = Rescue_Encode_Vision_State(static_cast<uint8_t>(fseq), vis, frame, sizeof(frame));
+            Vision_Uart_RxCallback(frame, static_cast<uint16_t>(n));
+        };
+        Feed_Config(RESCUE_TEAM_RED, 1U, RESCUE_MODE_COMPETITION);
+        for (int k = 0; k < 420; ++k) {
+            ++tm;
+            if ((tm % 30U) == 0U) {
+                const uint8_t gen = Rescue_Mission.Get_Pre_Match_Settle_Gen();
+                const uint16_t gfl = static_cast<uint16_t>((gen & 0x3U) << VIS_FLAG_PRE_MATCH_GEN_SHIFT);
+                feed_dc(CAMERA_VIEW_FAR, static_cast<uint16_t>(VIS_FLAG_TARGET_VALID | VIS_FLAG_TARGET_HOOK_NEEDED | gfl),
+                        TARGET_GREEN_MATERIAL, 160U, 0U, 0U);
+            }
+            Step(tm, false);
+        }
+        Step(tm += 10U, true);
+        Step(tm += 30U, true);
+        assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+        for (int k = 0; k < 8000 && Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS; ++k) {
+            ++tm;
+            if ((tm % 40U) == 0U) {
+                feed_dc(CAMERA_VIEW_FAR, VIS_FLAG_TARGET_VALID | VIS_FLAG_TARGET_HOOK_NEEDED, TARGET_GREEN_MATERIAL, 160U, 0U, 0U);
+            }
+            Step(tm, false);
+            for (int i = 0; i < 2; ++i) {
+                M2006[i].angle += M2006[i].omega * 0.001f;
+                M2006[i].omega += 40.0f * M2006[i].torque * 0.001f;
+            }
+        }
+        assert(Rescue_Mission.Get_State() == MISSION_SEARCH_TARGET);
+        // Track down to 1000 us and enter D_HOOK at y2=135 (well below normal 211 trigger!).
+        for (int k = 0; k < 1500 && Rescue_Mission.Get_State() != MISSION_INSPECT_CORRAL; ++k) {
+            ++tm;
+            if ((tm % 40U) == 0U) {
+                const uint16_t y2 = (Pitch_Servo.Get_Current_Us() > 1015U) ? 190U : 135U;
+                feed_dc(CAMERA_VIEW_FAR, VIS_FLAG_TARGET_VALID | VIS_FLAG_TARGET_HOOK_NEEDED, TARGET_GREEN_MATERIAL, y2, 0U, 0U);
+            }
+            Step(tm, false);
+            if (Pitch_Servo.Get_Current_Us() < Pitch_Open_Gate_Min_Us) {
+                assert(Gate_Servo.Get_Current_Us() <= Gate_Open_Near_Us);
+            }
+        }
+        assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL && Rescue_Mission.Get_Sub_Phase() == 0U);
+        // Complete Sub 0 creep -> Sub 2 CW seat -> Sub 3 HOOK_PULL!
+        const float creep_rad = 0.12f / (Drive_Wheel_Radius_M * Drive_Odometry_Scale);
+        M2006[0].angle += M2006_Direction[0] * creep_rad;
+        M2006[1].angle += M2006_Direction[1] * creep_rad;
+        M2006[0].omega = M2006[1].omega = 0.0f;
+        for (int k = 0; k < 100 && Rescue_Mission.Get_Sub_Phase() == 0U; ++k) {
+            ++tm;
+            if ((k % 25) == 0) { feed_dc(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE, TARGET_NONE, 0U, 1U, 0U); }
+            Step(tm, false);
+        }
+        assert(Rescue_Mission.Get_Sub_Phase() == 2U && !Rescue_Mission.Is_Gate_Closed_Cmd());
+        // Complete CW seat (-0.21 rad) -> enters Sub 3 HOOK_PULL (v=-0.14, omega=-0.55).
+        Heading_Rad -= 0.21f;
+        Yaw_Rate_Rad_S = 0.0f;
+        for (int k = 0; k < 100 && Rescue_Mission.Get_Sub_Phase() == 2U; ++k) {
+            ++tm;
+            if ((k % 25) == 0) { feed_dc(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE, TARGET_NONE, 0U, 1U, 0U); }
+            Step(tm, false);
+        }
+        assert(Rescue_Mission.Get_Sub_Phase() == 3U && Telemetry_Snapshot.cmd_vx_mm_s < 0 && Telemetry_Snapshot.cmd_omega_mrad_s < 0);
+        // Pull for 500 ms then provide 2 fresh NEAR frames (1G + SWEEP_CLEAR) -> Sub 4 standstill -> Sub 1 closed -> FIND_HOME!
+        for (int k = 0; k < 700 && Rescue_Mission.Get_Sub_Phase() == 3U; ++k) {
+            ++tm;
+            if ((k % 40) == 0) {
+                const uint16_t fl = (k >= 450) ? static_cast<uint16_t>(VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR) : VIS_FLAG_CORRAL_SAFE;
+                feed_dc(CAMERA_VIEW_NEAR, fl, TARGET_NONE, 0U, 1U, 0U);
+            }
+            Step(tm, false);
+        }
+        assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL &&
+               (Rescue_Mission.Get_Sub_Phase() == 4U || Rescue_Mission.Get_Sub_Phase() == 1U));
+        M2006[0].omega = M2006[1].omega = 0.0f;
+        for (int k = 0; k < 1200 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
+            ++tm;
+            if ((k % 40) == 0) {
+                feed_dc(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, TARGET_NONE, 0U, 1U, 0U);
+            }
+            Step(tm, false);
+        }
+        assert(Rescue_Mission.Get_State() == MISSION_FIND_HOME && Gate_Servo.Get_Current_Us() == Gate_Closed_Us);
+
+        // Reset cleanly via Fault_Stop -> PA15 -> verify 2 consecutive rejects escalate to nose-LEFT (+omega CCW) C_SWEEP!
+        Rescue_Mission.Fault_Stop(++tm);
+        Step(++tm, false);
+        Step(tm += 10U, true);
+        Step(tm += 30U, true);
+        Feed_Config(RESCUE_TEAM_RED, 1U, RESCUE_MODE_COMPETITION);
+        for (int k = 0; k < 420; ++k) {
+            ++tm;
+            if ((tm % 30U) == 0U) {
+                const uint8_t gen = Rescue_Mission.Get_Pre_Match_Settle_Gen();
+                const uint16_t gfl = static_cast<uint16_t>((gen & 0x3U) << VIS_FLAG_PRE_MATCH_GEN_SHIFT);
+                feed_dc(CAMERA_VIEW_FAR, static_cast<uint16_t>(VIS_FLAG_TARGET_VALID | gfl), TARGET_GREEN_MATERIAL, 222U, 0U, 0U);
+            }
+            Step(tm, false);
+        }
+        Step(tm += 10U, true);
+        Step(tm += 30U, true);
+        for (int k = 0; k < 8000 && Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS; ++k) {
+            ++tm;
+            if ((tm % 40U) == 0U) { feed_dc(CAMERA_VIEW_FAR, VIS_FLAG_TARGET_VALID, TARGET_GREEN_MATERIAL, 222U, 0U, 0U); }
+            Step(tm, false);
+            for (int i = 0; i < 2; ++i) {
+                M2006[i].angle += M2006[i].omega * 0.001f;
+                M2006[i].omega += 40.0f * M2006[i].torque * 0.001f;
+            }
+        }
+        for (int round = 0; round < 2; ++round) {
+            Advance_To_Inspect_Settled(tm, fseq);
+            for (int k = 0; k < 3; ++k) {
+                feed_dc(CAMERA_VIEW_NEAR, 0U, TARGET_NONE, 0U, 2U, 0U);
+                Step(++tm, false);
+            }
+            assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE);
+            if (round == 0) {
+                assert(Rescue_Mission.Get_Sub_Phase() == 0U);
+                Wait_Backout_Gate_Open_And_Reverse(tm, fseq);
+                const float r1 = -0.19f / Drive_Wheel_Radius_M;
+                M2006[0].angle += M2006_Direction[0] * r1; M2006[1].angle += M2006_Direction[1] * r1;
+                Step(++tm, false);
+                const float r2 = -0.20f / Drive_Wheel_Radius_M;
+                M2006[0].angle += M2006_Direction[0] * r2; M2006[1].angle += M2006_Direction[1] * r2;
+                M2006[0].omega = M2006[1].omega = 0.0f;
+                for (int k = 0; k < 2000 && Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE; ++k) {
+                    ++tm;
+                    if ((k % 40) == 0) { feed_dc(CAMERA_VIEW_FAR, 0U, TARGET_NONE, 0U, 0U, 0U); }
+                    if (Chassis_Drive.Get_Mode() == CHASSIS_MODE_TURN) { Heading_Rad += 0.0015f; }
+                    Step(tm, false);
+                }
+                assert(Rescue_Mission.Get_State() == MISSION_SEARCH_TARGET);
+            }
+        }
+        assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE && Rescue_Mission.Get_Sub_Phase() == 4U);
+        bool saw_nose_left_sweep = false;
+        for (int k = 0; k < 1500 && Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE; ++k) {
+            ++tm;
+            if ((k % 40) == 0) { feed_dc(CAMERA_VIEW_FAR, 0U, TARGET_NONE, 0U, 0U, 0U); }
+            if (Rescue_Mission.Get_Sub_Phase() == 5U) {
+                assert(Gate_Servo.Get_Current_Us() == Gate_Closed_Us);
+                assert(Telemetry_Snapshot.cmd_omega_mrad_s >= 900); // ALWAYS nose-LEFT (+omega CCW)!
+                saw_nose_left_sweep = true;
+                Heading_Rad += 0.004f;
+            } else if (Rescue_Mission.Get_Sub_Phase() == 6U && Chassis_Drive.Get_Mode() == CHASSIS_MODE_VELOCITY) {
+                const float dr = -0.002f / Drive_Wheel_Radius_M;
+                M2006[0].angle += M2006_Direction[0] * dr; M2006[1].angle += M2006_Direction[1] * dr;
+            }
+            Step(tm, false);
+        }
+        assert(saw_nose_left_sweep);
+        assert(Rescue_Mission.Get_State() == MISSION_SEARCH_TARGET && !Rescue_Mission.Is_Gate_Closed_Cmd());
+        std::puts("PASS: RTOS end-to-end D_HOOK left-hook extraction and 2-reject nose-LEFT (+omega) C_SWEEP");
         return 0;
     }
 
@@ -2365,5 +2554,5 @@ cmd = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable
 if os.name == "nt":
     cmd.append("-static")
 subprocess.run(cmd, check=True)
-for mode in ([], ["held"], ["comp"], ["can_fault"], ["frozen"], ["cold_boot"], ["servo_fail"], ["reverse_abort"], ["uart_unhealthy"], ["usb_dual"], ["standstill_can"], ["irq_races"], ["uart_atomic"], ["uart_overflow"], ["resync_drain"], ["gate_blind_abort"], ["home_align"], ["can_tx_complete"], ["can_standstill_hw"], ["bench_exit_settle"], ["adc_race"], ["can_bus_off"], ["remote_ctrl"]):
+for mode in ([], ["held"], ["comp"], ["can_fault"], ["frozen"], ["cold_boot"], ["servo_fail"], ["reverse_abort"], ["uart_unhealthy"], ["usb_dual"], ["standstill_can"], ["irq_races"], ["uart_atomic"], ["uart_overflow"], ["resync_drain"], ["gate_blind_abort"], ["home_align"], ["can_tx_complete"], ["can_standstill_hw"], ["bench_exit_settle"], ["adc_race"], ["can_bus_off"], ["dhook_csweep"], ["remote_ctrl"]):
     subprocess.run([str(exe), *mode], check=True)

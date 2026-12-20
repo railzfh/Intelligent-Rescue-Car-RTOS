@@ -20,6 +20,68 @@ void Class_Rescue_Mission::Abort_Inspect_To_Separate(uint32_t now_ms)
     }
 }
 
+void Class_Rescue_Mission::Start_Cluster_Sweep(const Struct_Mission_Inputs &in, Struct_Mission_Output &out)
+{
+    // 密集堆连续拒收升级：原地闭框（1513 us）用更结实的左侧固定杆向左旋转（+omega CCW）拨散外缘物块，
+    // 再抬杆右后退位回看拨出的单块。若刚从倒车拉离转入，先保持开杆停稳通过 StandstillGate 再落杆。
+    const bool was_reversing = Is_Active_Reverse_State();
+    Cluster_Reject_Count = 0U;
+    Has_Run_Sweep = true;
+    Last_Sweep_Ms = in.now_ms;
+    Gate_Closed_Cmd = false;
+    Camera_Near_Cmd = false;
+    Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
+    Separate_Sweep_Active = true;
+    Sub_Phase = 4U;
+    if (was_reversing || in.chassis_active || !in.wheels_still)
+    {
+        if (was_reversing || in.use_motor_feedback_seq)
+        {
+            Engage_Standstill_Gate(in.now_ms, in);
+        }
+        out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+    }
+    else
+    {
+        Gate_Closed_Cmd = true;
+        out.drive_action = DRIVE_ACTION_SOFT_STOP;
+    }
+}
+
+void Class_Rescue_Mission::Handle_Inspect_Reject(const Struct_Mission_Inputs &in, bool has_cyan,
+                                                 Struct_Mission_Output &out)
+{
+    const bool was_reversing = Is_Active_Reverse_State();
+    if (Drop_Recovery_Mode == DROP_RECOVERY_NONE && Cluster_Reject_Count < 255U)
+    {
+        ++Cluster_Reject_Count;
+    }
+    const bool sweep_cooldown_ok =
+        !Has_Run_Sweep || ((uint32_t)(in.now_ms - Last_Sweep_Ms) >= Config.sweep_cooldown_ms);
+    const bool should_sweep =
+        !has_cyan && (Drop_Recovery_Mode == DROP_RECOVERY_NONE) &&
+        (Config.sweep_reject_threshold > 0U) &&
+        (Cluster_Reject_Count >= Config.sweep_reject_threshold) && sweep_cooldown_ok;
+    if (should_sweep)
+    {
+        Start_Cluster_Sweep(in, out);
+        return;
+    }
+    Abort_Inspect_To_Separate(in.now_ms);
+    if (was_reversing || in.chassis_active || !in.wheels_still)
+    {
+        if (was_reversing || in.use_motor_feedback_seq)
+        {
+            Engage_Standstill_Gate(in.now_ms, in);
+        }
+        out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+    }
+    else
+    {
+        out.drive_action = DRIVE_ACTION_SOFT_STOP;
+    }
+}
+
 void Class_Rescue_Mission::Start_Separate_Turn(uint32_t now_ms, Struct_Mission_Output &out)
 {
     const float sep_turn_rad =
@@ -144,6 +206,22 @@ void Class_Rescue_Mission::Step_Approach_Target(const Struct_Mission_Inputs &in,
         Last_Target_Seen_Ms = in.now_ms;
         Last_Target_Err_Rad = err_rad;
         Has_Last_Target_Err = true;
+        if (Drop_Recovery_Mode == DROP_RECOVERY_NONE)
+        {
+            const bool vis_hook = ((Latest_Vision.flags & VIS_FLAG_TARGET_HOOK_NEEDED) != 0U);
+            if (vis_hook)
+            {
+                Approach_Hook_Latched = true;
+            }
+            else if (!Pitch_Track_Low_Zone)
+            {
+                Approach_Hook_Latched = false;
+            }
+        }
+        else
+        {
+            Approach_Hook_Latched = false;
+        }
 
         // 每收到新的一帧视觉数据，直接按物块底边像素 target_bottom_y 与真实帧间隔 dt，
         // 平滑调节俯仰舵机在 [pitch_track_min_us, pitch_track_max_us] (1000..1310 us) 内追踪（不高于平视基准）。
@@ -228,23 +306,37 @@ void Class_Rescue_Mission::Step_Approach_Target(const Struct_Mission_Inputs &in,
             return;
         }
 
-        // 只有俯仰已经追低到下限附近（<= 1015 us）且物块贴近画面底边（y2 >= 211 px）并水平居中，
-        // 先保持低头与低头开杆位（1928 us）补走一小段进框距离，再停稳放平前杆（1513 us）确认。
+        // 只有俯仰已经追低到下限附近（<= 1015 us）且物块到达触发线并水平居中，才进入吞块/左钩提取：
+        // - 普通孤立块（中心瞄准）：y2 >= 211 px 后补走 8 cm 直接落杆确认；
+        // - 左钩模式（首单或密集/临青堆，MaixCAM 瞄准左钩口 cx=83 px）：y2 >= 125 px（图 2 进钩口位置）即进 D_HOOK。
         const bool pitch_at_low_limit =
             in.gate_settled &&
             Pitch_Track_Target_Us <= static_cast<uint16_t>(Config.pitch_track_min_us + 15U);
+        const uint16_t capture_y =
+            Approach_Hook_Latched ? Config.hook_capture_bottom_y : Config.target_capture_bottom_y;
+        const float creep_m =
+            Approach_Hook_Latched ? Config.hook_creep_distance_m : Config.capture_creep_distance_m;
         if (pitch_at_low_limit &&
-            Latest_Vision.target_bottom_y > 0U && Latest_Vision.target_bottom_y >= Config.target_capture_bottom_y &&
+            Latest_Vision.target_bottom_y > 0U && Latest_Vision.target_bottom_y >= capture_y &&
             abs_err <= Config.approach_forward_err_rad)
         {
+            const bool hook_mode = Approach_Hook_Latched;
             Has_Last_Target_Err = false;
             Enter_State(MISSION_INSPECT_CORRAL, in.now_ms);
-            if (Config.capture_creep_distance_m > 0.01f)
+            Inspect_Hook_Active = hook_mode;
+            if (creep_m > 0.01f)
             {
                 Sub_Phase = 0U;
                 Gate_Closed_Cmd = false;
                 Camera_Near_Cmd = true;
-                Command_Distance_Move(Config.capture_creep_distance_m, Config.capture_creep_speed_mps, 2500U, out);
+                Command_Distance_Move(creep_m, Config.capture_creep_speed_mps, 2500U, out);
+            }
+            else if (Inspect_Hook_Active)
+            {
+                Sub_Phase = 2U;
+                Gate_Closed_Cmd = false;
+                Camera_Near_Cmd = true;
+                Command_Turn_Move(Config.hook_seat_turn_rad, 1500U, out);
             }
             else
             {
@@ -273,24 +365,132 @@ void Class_Rescue_Mission::Step_Inspect_Corral(const Struct_Mission_Inputs &in, 
 {
     if (Sub_Phase == 0U)
     {
-        // 保持低头近视（1000 us）与低头开杆位（1928 us）补走一小段吞块，避免补走前后舵机反复抬头/全抬。
+        // 保持低头近视（1000 us）与低头开杆位（1928 us）补走一小段进框/进左钩槽，避免舵机反复抬头。
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = true;
         if (in.chassis_motion_done || in.chassis_motion_aborted ||
             (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U) ||
             (uint32_t)(in.now_ms - State_Enter_Ms) >= 2500U)
         {
-            Sub_Phase = 1U;
-            State_Enter_Ms = in.now_ms;
-            Reset_Confirm_Streak();
-            Gate_Closed_Cmd = true;
-            Camera_Near_Cmd = true;
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            if (Inspect_Hook_Active)
+            {
+                // D_HOOK Sub 2：保持开杆低头，顺时针轻偏 ~12° 将目标压实到左侧固定壁与 20 mm 内钩后方。
+                Sub_Phase = 2U;
+                State_Enter_Ms = in.now_ms;
+                Reset_Confirm_Streak();
+                Command_Turn_Move(Config.hook_seat_turn_rad, 1500U, out);
+            }
+            else
+            {
+                Sub_Phase = 1U;
+                State_Enter_Ms = in.now_ms;
+                Reset_Confirm_Streak();
+                Gate_Closed_Cmd = true;
+                Camera_Near_Cmd = true;
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
         }
         else
         {
             out.drive_action = DRIVE_ACTION_KEEP;
         }
+        return;
+    }
+    if (Sub_Phase == 2U)
+    {
+        // D_HOOK Sub 2（左钩压紧）：完成顺时针轻偏压实后立即进入 Sub 3 带钩后退右转拉离。
+        Gate_Closed_Cmd = false;
+        Camera_Near_Cmd = true;
+        if (ctx.near_cyan_event ||
+            (Latest_Vision.camera_view == CAMERA_VIEW_NEAR && Latest_Vision.corral_cyan_cnt > 0U))
+        {
+            Handle_Inspect_Reject(in, true, out);
+            return;
+        }
+        if (in.chassis_motion_done || in.chassis_motion_aborted || in.chassis_stalled ||
+            (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U) ||
+            (uint32_t)(in.now_ms - State_Enter_Ms) >= 1500U)
+        {
+            Sub_Phase = 3U;
+            State_Enter_Ms = in.now_ms;
+            Hook_Clear_Streak = 0U;
+            Confirm_Boundary_Accept_Id = Vision_Accept_Counter;
+            out.drive_action = DRIVE_ACTION_VELOCITY;
+            out.linear_mps = Config.hook_pull_speed_mps;
+            out.angular_rad_s = Config.hook_pull_omega_rad_s;
+        }
+        else
+        {
+            out.drive_action = DRIVE_ACTION_KEEP;
+        }
+        return;
+    }
+    if (Sub_Phase == 3U)
+    {
+        // D_HOOK Sub 3（带钩拖离）：开杆（1928 us）+ 低头近视（1000 us）慢速后退右转，把目标拖离密集堆；
+        // 实时监测近视围框合法且右杆扫区净空（VIS_FLAG_SWEEP_CLEAR）连续 2 帧后停稳转入 Sub 1 闭杆复核。
+        Gate_Closed_Cmd = false;
+        Camera_Near_Cmd = true;
+        const uint32_t elapsed_ms = static_cast<uint32_t>(in.now_ms - State_Enter_Ms);
+        if (ctx.near_cyan_event ||
+            (Latest_Vision.camera_view == CAMERA_VIEW_NEAR && Latest_Vision.corral_cyan_cnt > 0U))
+        {
+            Handle_Inspect_Reject(in, true, out);
+            return;
+        }
+        if (in.chassis_stalled || in.chassis_motion_aborted || elapsed_ms >= Config.hook_pull_max_ms)
+        {
+            Handle_Inspect_Reject(in, false, out);
+            return;
+        }
+        if (in.camera_settled && Latest_Vision.camera_view == CAMERA_VIEW_NEAR &&
+            Vision_Accept_Counter != Confirm_Boundary_Accept_Id)
+        {
+            Confirm_Boundary_Accept_Id = Vision_Accept_Counter;
+            const Enum_Corral_Verdict verdict = Validate_Corral(Latest_Vision);
+            const bool cargo_valid = (verdict == CORRAL_VALID_MATERIALS || verdict == CORRAL_VALID_CASUALTY);
+            const bool sweep_clear = ((Latest_Vision.flags & VIS_FLAG_SWEEP_CLEAR) != 0U);
+            if (elapsed_ms >= Config.hook_pull_min_ms && cargo_valid && sweep_clear &&
+                !ctx.near_hazard_event && !ctx.near_non_valid_corral_event)
+            {
+                if (++Hook_Clear_Streak >= Config.hook_clear_frames_required)
+                {
+                    // 拉离成功：先经 Sub 4 刹稳停轮（通过倒车停稳联锁），再在 Sub 1 放平前杆复核。
+                    Enter_Reverse_Standstill(4U, false, in, out);
+                    return;
+                }
+            }
+            else
+            {
+                Hook_Clear_Streak = 0U;
+            }
+        }
+        out.drive_action = DRIVE_ACTION_VELOCITY;
+        out.linear_mps = Config.hook_pull_speed_mps;
+        out.angular_rad_s = Config.hook_pull_omega_rad_s;
+        return;
+    }
+    if (Sub_Phase == 4U)
+    {
+        // D_HOOK Sub 4：等待拖离倒车彻底停稳，再进入 Sub 1 闭杆（1513 us）3 帧复核。
+        Gate_Closed_Cmd = false;
+        Camera_Near_Cmd = true;
+        if (ctx.near_cyan_event ||
+            (Latest_Vision.camera_view == CAMERA_VIEW_NEAR && Latest_Vision.corral_cyan_cnt > 0U))
+        {
+            Handle_Inspect_Reject(in, true, out);
+            return;
+        }
+        if (Wait_Chassis_Still_Or_Fault(in, Standstill_Abrupt_Stop || in.chassis_stalled, out))
+        {
+            return;
+        }
+        Sub_Phase = 1U;
+        State_Enter_Ms = in.now_ms;
+        Reset_Confirm_Streak();
+        Gate_Closed_Cmd = true;
+        Camera_Near_Cmd = true;
+        out.drive_action = DRIVE_ACTION_SOFT_STOP;
         return;
     }
     Gate_Closed_Cmd = true;
@@ -303,13 +503,13 @@ void Class_Rescue_Mission::Step_Inspect_Corral(const Struct_Mission_Inputs &in, 
     }
     if ((uint32_t)(in.now_ms - State_Enter_Ms) >= Config.inspect_timeout_ms)
     {
-        Abort_Inspect_To_Separate(in.now_ms);
+        Handle_Inspect_Reject(in, false, out);
         return;
     }
     if (ctx.near_cyan_event || Latest_Vision.corral_cyan_cnt > 0U)
     {
-        // 围框内发现浅蓝危险块：单帧即刻开杆分离，零容忍。
-        Abort_Inspect_To_Separate(in.now_ms);
+        // 围框内发现浅蓝危险块：单帧即刻开杆分离，零容忍（绝不闭框扫堆）。
+        Handle_Inspect_Reject(in, true, out);
         return;
     }
     if (ctx.non_near_view_event || Latest_Vision.camera_view != CAMERA_VIEW_NEAR)
@@ -333,6 +533,7 @@ void Class_Rescue_Mission::Step_Inspect_Corral(const Struct_Mission_Inputs &in, 
             }
             if (++Confirm_Count >= Config.confirm_frames_required)
             {
+                Cluster_Reject_Count = 0U;
                 Cargo_Is_Casualty = (verdict == CORRAL_VALID_CASUALTY);
                 Cargo_Green = Latest_Vision.corral_green_cnt;
                 Cargo_Black = Latest_Vision.corral_black_cnt;
@@ -369,7 +570,7 @@ void Class_Rescue_Mission::Step_Inspect_Corral(const Struct_Mission_Inputs &in, 
             Confirm_Count = 0U;
             if (++Inspect_Excess_Count >= Config.confirm_frames_required)
             {
-                Abort_Inspect_To_Separate(in.now_ms);
+                Handle_Inspect_Reject(in, false, out);
             }
         }
         else
@@ -383,6 +584,121 @@ void Class_Rescue_Mission::Step_Inspect_Corral(const Struct_Mission_Inputs &in, 
 void Class_Rescue_Mission::Step_Back_Out_Separate(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
                                                   Struct_Mission_Output &out)
 {
+    if (Sub_Phase == 4U)
+    {
+        // C_SWEEP Sub 4：闭框左扫前先确保彻底停稳，再闭合前杆（1513 us）并抬头平视（1310 us）。
+        Camera_Near_Cmd = false;
+        if (!Gate_Closed_Cmd)
+        {
+            if (Wait_Chassis_Still_Or_Fault(in, true, out))
+            {
+                return;
+            }
+            Gate_Closed_Cmd = true;
+            State_Enter_Ms = in.now_ms;
+            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            return;
+        }
+        if (!in.gate_settled && (uint32_t)(in.now_ms - State_Enter_Ms) < 1500U)
+        {
+            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            return;
+        }
+        Sub_Phase = 5U;
+        State_Enter_Ms = in.now_ms;
+        Separate_Sweep_Turned_Rad = 0.0f;
+        out.drive_action = DRIVE_ACTION_VELOCITY;
+        out.linear_mps = Config.sweep_linear_mps;
+        out.angular_rad_s = std::fabs(Config.sweep_omega_rad_s);
+        return;
+    }
+    if (Sub_Phase == 5U)
+    {
+        // C_SWEEP Sub 5：保持闭框（1513 us），车头始终向左旋转（+omega CCW），用更结实的左侧固定杆拨散外缘物块。
+        Gate_Closed_Cmd = true;
+        Camera_Near_Cmd = false;
+        Separate_Sweep_Turned_Rad += std::fabs(ctx.yaw_d);
+        const uint32_t elapsed_ms = static_cast<uint32_t>(in.now_ms - State_Enter_Ms);
+        if (Separate_Sweep_Turned_Rad >= Config.sweep_turn_rad ||
+            elapsed_ms >= Config.sweep_turn_timeout_ms ||
+            in.chassis_stalled || in.chassis_motion_aborted)
+        {
+            Gate_Closed_Cmd = false;
+            Camera_Near_Cmd = false;
+            Sub_Phase = 6U;
+            State_Enter_Ms = in.now_ms;
+            Separate_Sweep_Retreat_Started = false;
+            Separate_Sweep_Retreat_M = 0.0f;
+            out.drive_action = in.chassis_stalled ? DRIVE_ACTION_EMERGENCY_STOP : DRIVE_ACTION_SOFT_STOP;
+        }
+        else
+        {
+            out.drive_action = DRIVE_ACTION_VELOCITY;
+            out.linear_mps = Config.sweep_linear_mps;
+            out.angular_rad_s = std::fabs(Config.sweep_omega_rad_s);
+        }
+        return;
+    }
+    if (Sub_Phase == 6U)
+    {
+        // C_SWEEP Sub 6：先停稳并等抬杆到位，再倒退微右转回看刚拨出的外缘单块。
+        Gate_Closed_Cmd = false;
+        Camera_Near_Cmd = false;
+        if (!Separate_Sweep_Retreat_Started)
+        {
+            if (Wait_Chassis_Still_Or_Fault(in, in.chassis_stalled, out))
+            {
+                return;
+            }
+            if (!in.gate_settled && (uint32_t)(in.now_ms - State_Enter_Ms) < 1500U)
+            {
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                return;
+            }
+            Separate_Sweep_Retreat_Started = true;
+            State_Enter_Ms = in.now_ms;
+            Separate_Sweep_Retreat_M = 0.0f;
+            out.drive_action = DRIVE_ACTION_VELOCITY;
+            out.linear_mps = Config.sweep_retreat_speed_mps;
+            out.angular_rad_s = Config.sweep_retreat_omega_rad_s;
+            return;
+        }
+        if (ctx.fwd_d < 0.0f)
+        {
+            Separate_Sweep_Retreat_M += -ctx.fwd_d;
+        }
+        const uint32_t elapsed_ms = static_cast<uint32_t>(in.now_ms - State_Enter_Ms);
+        if (in.chassis_stalled || in.chassis_motion_aborted || ctx.opponent_alert)
+        {
+            Enter_Reverse_Standstill(7U, true, in, out);
+        }
+        else if (Separate_Sweep_Retreat_M >= Config.sweep_retreat_distance_m ||
+                 elapsed_ms >= Config.sweep_retreat_timeout_ms)
+        {
+            Enter_Reverse_Standstill(7U, false, in, out);
+        }
+        else
+        {
+            out.drive_action = DRIVE_ACTION_VELOCITY;
+            out.linear_mps = Config.sweep_retreat_speed_mps;
+            out.angular_rad_s = Config.sweep_retreat_omega_rad_s;
+        }
+        return;
+    }
+    if (Sub_Phase == 7U)
+    {
+        // C_SWEEP Sub 7：退位刹停确认后回到 SEARCH_TARGET 重新锁定拨散后的单块。
+        Gate_Closed_Cmd = false;
+        Camera_Near_Cmd = false;
+        const bool hard_stop = Standstill_Abrupt_Stop || ctx.opponent_alert || in.chassis_stalled;
+        if (!Wait_Chassis_Still_Or_Fault(in, hard_stop, out))
+        {
+            Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+        }
+        return;
+    }
+
     Gate_Closed_Cmd = false;
     Camera_Near_Cmd = false;
     if (Sub_Phase == 0U)
@@ -403,7 +719,22 @@ void Class_Rescue_Mission::Step_Back_Out_Separate(const Struct_Mission_Inputs &i
         {
             Sub_Phase = 1U;
             State_Enter_Ms = in.now_ms;
-            Command_Distance_Move(-rev_m, Config.drop_backout_speed_mps, 4000U, out);
+            Separate_Backout_Target_M = rev_m;
+            Separate_Backout_Travelled_M = 0.0f;
+            const float unhook_m = std::min(rev_m, std::max(0.0f, Config.separate_unhook_distance_m));
+            if (unhook_m > 0.01f && std::fabs(Config.separate_unhook_omega_rad_s) > 1e-3f)
+            {
+                // LEFT_BACKOUT 前段右后弯退（v < 0, +omega CCW）：车头左摆 ~15°，将物块干净甩离左侧 20 mm 内钩。
+                Separate_Backout_Straight_Started = false;
+                out.drive_action = DRIVE_ACTION_VELOCITY;
+                out.linear_mps = -std::fabs(Config.drop_backout_speed_mps);
+                out.angular_rad_s = Config.separate_unhook_omega_rad_s;
+            }
+            else
+            {
+                Separate_Backout_Straight_Started = true;
+                Command_Distance_Move(-rev_m, Config.drop_backout_speed_mps, 4000U, out);
+            }
         }
         else
         {
@@ -417,6 +748,39 @@ void Class_Rescue_Mission::Step_Back_Out_Separate(const Struct_Mission_Inputs &i
         {
             // Cancel reverse immediately (zero torque) and engage global standstill gate before turning.
             Enter_Reverse_Standstill(2U, true, in, out);
+        }
+        else if (!Separate_Backout_Straight_Started)
+        {
+            if (ctx.fwd_d < 0.0f)
+            {
+                Separate_Backout_Travelled_M += -ctx.fwd_d;
+            }
+            const float unhook_target_m = std::min(Separate_Backout_Target_M, Config.separate_unhook_distance_m);
+            const uint32_t elapsed_ms = static_cast<uint32_t>(in.now_ms - State_Enter_Ms);
+            if (elapsed_ms >= 3500U)
+            {
+                Enter_Reverse_Standstill(2U, false, in, out);
+            }
+            else if (Separate_Backout_Travelled_M >= unhook_target_m)
+            {
+                const float rem_m = Separate_Backout_Target_M - Separate_Backout_Travelled_M;
+                if (rem_m >= Config.min_proven_reverse_m)
+                {
+                    Separate_Backout_Straight_Started = true;
+                    State_Enter_Ms = in.now_ms;
+                    Command_Distance_Move(-rem_m, Config.drop_backout_speed_mps, 4000U, out);
+                }
+                else
+                {
+                    Enter_Reverse_Standstill(2U, false, in, out);
+                }
+            }
+            else
+            {
+                out.drive_action = DRIVE_ACTION_VELOCITY;
+                out.linear_mps = -std::fabs(Config.drop_backout_speed_mps);
+                out.angular_rad_s = Config.separate_unhook_omega_rad_s;
+            }
         }
         else if (in.chassis_motion_done)
         {

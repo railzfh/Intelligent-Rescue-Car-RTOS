@@ -736,6 +736,8 @@ def run_maixcam(config_path: Path | None = None) -> None:
                 vx_mm_s=telemetry.vx_mm_s,
                 now_ms=uptime_ms,
                 build_plan_overlay=False,
+                pitch_target_us=telemetry.pitch_target_us,
+                drop_recovery_mode=telemetry.drop_recovery_mode,
             )
 
             # 3. Transmit fresh VisionState immediately before debug JPEG/meta serialization
