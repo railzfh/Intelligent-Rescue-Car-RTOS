@@ -355,6 +355,63 @@ static void Test_Ramp_Anti_Windup_And_Distance_Heading_Authority()
         assert(chassis.Is_Motion_Done() && !chassis.Is_Motion_Aborted());
         assert(max_abs_heading < 0.30f);
     }
+
+    // 3. Stage-1 speed-up profile (110 rpm max wheel, 220 rpm/s ramp): startup turn at 1.35 rad/s stays
+    //    well-damped (< 1.46 rad/s peak) and 0.23 m/s ramp push holds heading under lateral disturbance.
+    {
+        Struct_Chassis_Config stage1_cfg = Default_Config;
+        stage1_cfg.max_wheel_rad_s = 11.519f;    // 110 rpm (~0.301 m/s)
+        stage1_cfg.wheel_ramp_rad_s2 = 23.038f;  // 220 rpm/s (~0.60 m/s^2)
+
+        Class_Chassis_Drive chassis(stage1_cfg, 40.0f, 40.0f);
+        std::array<float, 2> angle{};
+        std::array<float, 2> speed{};
+        float yaw_rate = 0.0f;
+        float peak_yaw_rate = 0.0f;
+        assert(chassis.Set_Velocity(0.0f, 1.35f, speed, 0U));
+        for (uint32_t ms = 1U; ms <= 2000U; ++ms)
+        {
+            const auto torque = chassis.Update(angle, speed, 0.0f, yaw_rate, ms, false);
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                angle[i] += speed[i] * 0.001f;
+                speed[i] += 40.0f * torque[i] * 0.001f;
+            }
+            yaw_rate = 1.08f * chassis.Get_Angular_Speed_Rad_S(speed);
+            if (yaw_rate > peak_yaw_rate)
+            {
+                peak_yaw_rate = yaw_rate;
+            }
+        }
+        assert(peak_yaw_rate < 1.46f);
+        assert(std::fabs(yaw_rate - 1.35f) < 0.04f);
+
+        Class_Chassis_Drive push_chassis(stage1_cfg, 40.0f, 40.0f);
+        angle = {};
+        speed = {};
+        float heading = 0.0f;
+        yaw_rate = 0.0f;
+        float max_abs_heading = 0.0f;
+        assert(push_chassis.Start_Distance(0.40f, 0.23f, angle, speed, heading, 0U, 8000U));
+        for (uint32_t ms = 1U; ms < 8000U && push_chassis.Is_Active(); ++ms)
+        {
+            const auto torque = push_chassis.Update(angle, speed, heading, yaw_rate, ms, false);
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                angle[i] += speed[i] * 0.001f;
+                speed[i] += 40.0f * torque[i] * 0.001f;
+            }
+            const float dist_rad_s = (ms >= 300U && ms <= 1400U) ? -0.32f : 0.0f;
+            yaw_rate = push_chassis.Get_Angular_Speed_Rad_S(speed) + dist_rad_s;
+            heading += yaw_rate * 0.001f;
+            if (std::fabs(heading) > max_abs_heading)
+            {
+                max_abs_heading = std::fabs(heading);
+            }
+        }
+        assert(push_chassis.Is_Motion_Done() && !push_chassis.Is_Motion_Aborted());
+        assert(max_abs_heading < 0.30f);
+    }
 }
 
 int main()

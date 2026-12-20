@@ -620,9 +620,9 @@ class GroundPlannerTest(unittest.TestCase):
                         reached = True
                         break
                     fwd_cone = 0.32 if (st.flags & VIS_FLAG_HOME_PLANNED) else 0.18
-                    v_cm_s = (0.15 - (0.15 - 0.052) * (abs(err) / fwd_cone)) * 100.0 if abs(err) <= fwd_cone else 0.0
+                    v_cm_s = (0.22 - (0.22 - 0.075) * (abs(err) / fwd_cone)) * 100.0 if abs(err) <= fwd_cone else 0.0
                     omega = (
-                        max(0.08 if v_cm_s > 0.0 else 0.20, min(0.95, 1.60 * abs(err))) * (1.0 if err >= 0.0 else -1.0)
+                        max(0.08 if v_cm_s > 0.0 else 0.20, min(1.35, 1.95 * abs(err))) * (1.0 if err >= 0.0 else -1.0)
                         if abs(err) > 0.07
                         else 0.0
                     )

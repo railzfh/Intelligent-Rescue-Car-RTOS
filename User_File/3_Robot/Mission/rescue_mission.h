@@ -56,15 +56,15 @@ struct Struct_Mission_Config
     uint8_t confirm_frames_required = 3U;
 
     float bump_cross_distance_m = 0.75f;       // Cross 3x 10 mm speed bumps out of start zone (with track slip margin)
-    float bump_cross_speed_mps = 0.20f;
+    float bump_cross_speed_mps = 0.28f;
     uint8_t launch_bump_max_retries = 2U;      // Bounded resume retries if bump crossing is interrupted early
-    float approach_max_speed_mps = 0.15f;
-    float approach_min_speed_mps = 0.052f;
-    float search_omega_rad_s = 0.95f;          // Faster in-place search (~54 deg/s) with IMU yaw-rate PI control
-    float align_kp_omega = 1.60f;
+    float approach_max_speed_mps = 0.22f;
+    float approach_min_speed_mps = 0.075f;
+    float search_omega_rad_s = 1.25f;          // Faster in-place search (~72 deg/s, ~4.8 deg/frame at 15 FPS) with IMU yaw-rate PI control
+    float align_kp_omega = 1.95f;
     float align_min_omega_rad_s = 0.20f;       // Minimum in-place turn floor to break static friction
     float align_move_min_omega_rad_s = 0.08f;  // Gentler turn floor while rolling forward in APPROACH_HOME
-    float align_max_omega_rad_s = 0.95f;
+    float align_max_omega_rad_s = 1.35f;
     float align_deadband_rad = 0.07f;          // ~4 deg center deadband to absorb camera/YOLO latency
     float approach_forward_err_rad = 0.18f;    // ~10 deg cone: center target first, then advance while tracking
     float planned_home_forward_err_rad = 0.32f;// ~18.3 deg rolling detour cone when VIS_FLAG_HOME_PLANNED is active
@@ -76,12 +76,12 @@ struct Struct_Mission_Config
     float pitch_target_bottom_y = 130.0f;      // Desired block bottom_y in 224-px frame (keeps block centered)
     float pitch_deadband_px = 18.0f;           // Vertical center deadband (+/-18 px) to prevent nodding
     float pitch_kp_us_per_px = 1.0f;           // Responsive per-frame pitch step gain
-    float pitch_max_step_us = 38.0f;           // Baseline per-frame step at 20 Hz (~760 us/s)
-    float pitch_max_rate_us_per_s = 760.0f;    // Time-based slew cap so low-FPS vision never throttles pitch tracking
+    float pitch_max_step_us = 52.0f;           // Baseline per-frame step at 20 Hz (~1050 us/s)
+    float pitch_max_rate_us_per_s = 1050.0f;   // Time-based slew cap matched to 0.22 m/s approach (well within 1800 us/s servo limit)
     float pitch_track_sign = 1.0f;             // +1: target above center -> increase pulse (tilt up)
     uint16_t target_capture_bottom_y = 211U;   // Trigger capture creep once target bottom_y >= 211 px (in 224-px frame)
     float capture_creep_distance_m = 0.08f;    // Extra forward creep (8 cm) after target hits bottom edge before closing gate
-    float capture_creep_speed_mps = 0.105f;
+    float capture_creep_speed_mps = 0.14f;
     uint16_t home_drop_bottom_y = 198U;        // Trigger drop pre-check once home bottom_y >= 198 px (in 224-px frame)
     float home_drop_max_yaw_rate_rad_s = 0.35f;// Hold soft-stop before drop pre-check if spinning > ~20 deg/s
     float home_drop_max_oblique_rad = 0.56f;   // ~32 deg max heading offset from entry normal for direct ramp push
@@ -97,9 +97,9 @@ struct Struct_Mission_Config
     float separate_backout_m = -0.26f;         // Clear the ~26.6 cm FAR blind zone so rejected blocks are never re-scooped
     float separate_turn_rad = 1.50f;           // ~86 deg turn swings rejected pairs completely outside 57 deg camera FOV
     float drop_push_distance_m = 0.40f;
-    float drop_push_speed_mps = 0.165f;
+    float drop_push_speed_mps = 0.23f;
     float drop_backout_distance_m = -0.35f;
-    float drop_backout_speed_mps = 0.135f;
+    float drop_backout_speed_mps = 0.20f;
     float drop_turn_away_rad = 2.617994f;      // ~150 deg in-place turn away from safe zone after backout
     float escape_backout_m = -0.18f;
     float escape_wiggle_omega_rad_s = 0.45f;   // Gentle left/right wiggle overlaid on dominant reverse during escape
@@ -108,8 +108,8 @@ struct Struct_Mission_Config
     float escape_turn_rad = 0.785398f;         // 45 deg alternating escape turn
     float drop_detour_backout_m = -0.30f;          // Straight closed-gate backout before curved detour arc
     float drop_detour_turn_rad = 1.134464f;        // ~65 deg initial tangent turn toward clear side
-    float drop_detour_arc_speed_mps = 0.14f;       // Smooth forward arc speed (both tracks rolling forward)
-    float drop_detour_arc_omega_rad_s = 0.50f;     // Curvature back toward safe zone (R ~ 0.28 m)
+    float drop_detour_arc_speed_mps = 0.20f;       // Smooth forward arc speed (both tracks rolling forward)
+    float drop_detour_arc_omega_rad_s = 0.71f;     // Curvature back toward safe zone (R ~ 0.28 m preserved)
     float drop_detour_arc_min_m = 0.22f;           // Min arc travel before seamless visual handoff to APPROACH_HOME
     float drop_detour_arc_distance_m = 0.36f;      // Full curved arc travel (~17-20 cm lateral shift)
     float drop_detour_arc_handoff_err_rad = 0.26f; // ~15 deg home bearing window for seamless arc handoff

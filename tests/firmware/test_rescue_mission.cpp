@@ -789,7 +789,7 @@ static void Test_Closed_Gate_Find_Home_Turn_Speed_And_Escape_Returns_Find_Home()
         assert(h.far(TARGET_NONE, 0U, 100U, 0));
         auto out = h.tick(40U);
         assert(out.drive_action == DRIVE_ACTION_VELOCITY);
-        assert(std::fabs(std::fabs(out.angular_rad_s) - 0.95f) < 0.001f);
+        assert(std::fabs(std::fabs(out.angular_rad_s) - 1.25f) < 0.001f);
 
         // Stall during FIND_HOME -> ESCAPE_RECOVERY -> reverse -> turn -> back directly to FIND_HOME (FAR, closed).
         h.in.chassis_active = true;
@@ -810,7 +810,7 @@ static void Test_Closed_Gate_Find_Home_Turn_Speed_And_Escape_Returns_Find_Home()
         assert(h.far(TARGET_NONE, 0U, 100U, 0));
         out = h.tick(40U);
         assert(out.drive_action == DRIVE_ACTION_START_TURN);
-        assert(std::fabs(out.angular_rad_s - 0.95f) < 0.001f);
+        assert(std::fabs(out.angular_rad_s - 1.35f) < 0.001f);
         h.in.forward_delta_m = 0.0f;
 
         h.in.chassis_motion_done = true;
@@ -861,7 +861,7 @@ static void Test_Closed_Gate_Find_Home_Turn_Speed_And_Escape_Returns_Find_Home()
 
 static void Test_Launch_Bump_Resume_And_Drop_Push_Stall_Finishes_Delivery()
 {
-    // 1. LAUNCH_CROSS_BUMPS uses 0.75 m / 0.20 m/s, ignores stall (no ESCAPE_RECOVERY in start zone),
+    // 1. LAUNCH_CROSS_BUMPS uses 0.75 m / 0.28 m/s, ignores stall (no ESCAPE_RECOVERY in start zone),
     //    and resumes remaining distance after heading-drift abort or transient vision stop (up to 2 retries).
     {
         Mission_Harness h;
@@ -872,7 +872,7 @@ static void Test_Launch_Bump_Resume_And_Drop_Push_Stall_Finishes_Delivery()
         assert(h.m.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
         assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
         assert(std::fabs(out.distance_m - 0.75f) < 0.001f);
-        assert(std::fabs(out.speed_mps - 0.20f) < 0.001f);
+        assert(std::fabs(out.speed_mps - 0.28f) < 0.001f);
         h.in.button_pressed = false;
 
         // Stall on speed bumps MUST NOT jump into ESCAPE_RECOVERY.
@@ -1172,7 +1172,7 @@ static void Test_Home_Runway_Alignment_With_BMI088_Heading()
             hh.in.heading_rad = half_pi + 0.30f;
             assert(hh.far(TARGET_NONE, VIS_FLAG_HOME_VALID, 83U, 200)); // raw_alpha = 0.50 -> filtered = 0.34, bias = 0.17, steer = 0.37
             const auto out_jit = hh.tick(50U);
-            const float expect_jit = 0.20f + 1.60f * (0.37f - 0.07f);
+            const float expect_jit = 0.20f + 1.95f * (0.37f - 0.07f);
             assert(std::fabs(out_jit.angular_rad_s - expect_jit) < 1e-3f);
         }
 
@@ -1220,7 +1220,7 @@ static void Test_Home_Runway_Alignment_With_BMI088_Heading()
             (void)hm.tick(1U); // FIND_HOME -> APPROACH_HOME
             const auto out_stop = hm.tick(1U);
             assert(out_stop.linear_mps == 0.0f);
-            assert(std::fabs(out_stop.angular_rad_s + (0.20f + 1.60f * (0.08f - 0.07f))) < 1e-3f);
+            assert(std::fabs(out_stop.angular_rad_s + (0.20f + 1.95f * (0.08f - 0.07f))) < 1e-3f);
 
             // vis_err = -0.36 rad passes guardrail (bias=+0.30 -> steer_err=-0.06 inside deadband) -> drives forward.
             Mission_Harness hm2;
@@ -1239,7 +1239,7 @@ static void Test_Home_Runway_Alignment_With_BMI088_Heading()
             (void)hm3.tick(1U); // FIND_HOME -> APPROACH_HOME
             const auto out_mv = hm3.tick(1U);
             assert(out_mv.linear_mps > 0.05f);
-            const float expect_mv = 0.08f + 1.60f * (0.12f - 0.07f);
+            const float expect_mv = 0.08f + 1.95f * (0.12f - 0.07f);
             assert(std::fabs(out_mv.angular_rad_s - expect_mv) < 1e-3f);
         }
         // 4. VIS_FLAG_HOME_PLANNED zeroes out STM32's old runway bias; clearing it restores the bias.
@@ -1547,15 +1547,15 @@ static void Test_Pre_Drop_Curved_Arc_Detour_And_Seamless_Handoff()
         assert(out.drive_action == DRIVE_ACTION_START_TURN);
         assert(out.delta_yaw_rad > 1.05f && out.delta_yaw_rad < 1.25f);
 
-        // Turn completes -> immediately starts smooth forward curved arc (v=+0.14, omega=-0.50).
+        // Turn completes -> immediately starts smooth forward curved arc (v=+0.20, omega=-0.71, R~0.28 m).
         h.in.chassis_motion_done = true;
         assert(h.far(TARGET_NONE, 0U, 0U, 0));
         out = h.tick(40U);
         h.in.chassis_motion_done = false;
         assert(h.m.Get_State() == MISSION_ESCAPE_RECOVERY && out.gate_closed && !out.camera_near);
         assert(out.drive_action == DRIVE_ACTION_VELOCITY);
-        assert(std::fabs(out.linear_mps - 0.14f) < 0.005f);
-        assert(std::fabs(out.angular_rad_s + 0.50f) < 0.005f);
+        assert(std::fabs(out.linear_mps - 0.20f) < 0.005f);
+        assert(std::fabs(out.angular_rad_s + 0.71f) < 0.005f);
 
         // Early in arc (0.10 m < 0.22 m): even if home appears centered, keep curving to gain lateral offset.
         h.in.forward_delta_m = 0.10f;
