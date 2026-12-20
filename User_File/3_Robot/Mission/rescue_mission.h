@@ -82,11 +82,12 @@ struct Struct_Mission_Config
     uint16_t target_capture_bottom_y = 211U;   // Trigger capture creep once target bottom_y >= 211 px (in 224-px frame)
     float capture_creep_distance_m = 0.08f;    // Extra forward creep (8 cm) after target hits bottom edge before closing gate
     float capture_creep_speed_mps = 0.14f;
-    uint16_t home_drop_bottom_y = 198U;        // Trigger drop pre-check once home bottom_y >= 198 px (in 224-px frame)
-    float home_drop_max_yaw_rate_rad_s = 0.35f;// Hold soft-stop before drop pre-check if spinning > ~20 deg/s
-    float home_drop_max_oblique_rad = 0.56f;   // ~32 deg max heading offset from entry normal for direct ramp push
-    float home_drop_realign_backout_m = 0.26f; // Straight closed-gate retreat when arriving >32 deg oblique at ramp foot
-    uint8_t home_drop_max_realign_attempts = 2U;// Bounded per-trip oblique realign retries
+    uint16_t home_drop_bottom_y = 198U;        // Trigger drop push once home bottom_y >= 198 px (in 224-px frame)
+    float home_drop_max_yaw_rate_rad_s = 0.35f;// Hold soft-stop before drop push if spinning > ~20 deg/s
+    float home_drop_max_oblique_rad = 0.56f;   // ~32 deg oblique threshold (active only when realign attempts > 0)
+    float home_drop_realign_backout_m = 0.26f; // Straight closed-gate retreat when oblique realign is enabled
+    uint8_t home_drop_max_realign_attempts = 0U;// Disabled by default: rely on ground planner + 0.62 inward aim and push directly
+    bool drop_precheck_enabled = false;        // Disabled by default: skip NEAR precheck at ramp foot (avoids delivered blocks/blue-mat false blocks)
     float home_align_gain = 0.50f;             // Runway-approach alignment gain from off-normal approach angle
     float home_align_max_bias_rad = 0.30f;     // ~17.2 deg max aim offset (leaves margin inside +/-28.5 deg real 57 deg half-HFOV)
     uint16_t home_align_near_bottom_y = 176U;  // Bias tapers to zero at or below this bottom_y (closer) for visual centering
@@ -100,6 +101,8 @@ struct Struct_Mission_Config
     float drop_push_speed_mps = 0.23f;
     float drop_backout_distance_m = -0.35f;
     float drop_backout_speed_mps = 0.20f;
+    float drop_backout_unhook_distance_m = 0.15f;  // Initial right-rear curved backout segment to pull left fixed hook clear of block
+    float drop_backout_unhook_omega_rad_s = 0.40f; // +omega (CCW): nose swings left (~15 deg), tail backs right-rear to unhook left fork
     float drop_turn_away_rad = 2.617994f;      // ~150 deg in-place turn away from safe zone after backout
     float escape_backout_m = -0.18f;
     float escape_wiggle_omega_rad_s = 0.45f;   // Gentle left/right wiggle overlaid on dominant reverse during escape
@@ -418,6 +421,9 @@ private:
     bool Escape_Relocate_On_Done = false;
     float Pending_Separate_Turn_Rad = 0.0f;
     float Pending_Separate_Turn_Sign = 0.0f;
+    float Drop_Backout_Target_M = 0.0f;
+    float Drop_Backout_Travelled_M = 0.0f;
+    bool Drop_Backout_Straight_Started = false;
     float Escape_Arc_Travelled_M = 0.0f;
     float Escape_Arc_Turned_Rad = 0.0f;
     float Launch_Travelled_M = 0.0f;

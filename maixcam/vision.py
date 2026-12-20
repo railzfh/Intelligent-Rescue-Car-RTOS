@@ -402,11 +402,488 @@ _TARGET_HAZARD_CLEARANCE_CM = 20.0
 _TARGET_HAZARD_MIN_SCORE = 0.45
 _TARGET_LOCK_RADIUS_PX = 60.0
 _TARGET_LOCK_BONUS_PX = 50.0
+_TARGET_CLOSE_LOCK_MIN_Y2 = 140
+_TARGET_CLOSE_LOCK_Y2_MARGIN = 25
+_HOME_HALF_AIM_INWARD_FRAC = 0.62
 _GROUND_CORRIDOR_CAND_MARGIN_CM = 35.0
 _GROUND_STANDOFF_MAX_STEER_NEAR_RAD = 0.26
 _GROUND_STANDOFF_MAX_STEER_FAR_RAD = 0.28
 _RESIDUAL_MAX_DX_CM = 85.0
 _RESIDUAL_MAX_ABS_DY_CM = 45.0
+
+# Physical safe-zone geometry (660 x 360 mm outer purple ramp, 20 x 300 mm center black divider)
+_SAFE_ZONE_OUTER_W_CM = 66.0
+_SAFE_ZONE_OUTER_D_CM = 36.0
+_SAFE_ZONE_DIVIDER_HALF_W_CM = 1.0
+_SAFE_ZONE_DIVIDER_HALF_D_CM = 15.0
+_SAFE_ZONE_SOLVE_MAX_THETA_RAD = math.radians(82.0)
+_SAFE_ZONE_SIDE_CLIP_PX = 9.0
+_SAFE_ZONE_VERT_CLIP_PX = 4.0
+_SAFE_ZONE_SINGLE_CLIP_MIN_W_PX = 55.0
+_SAFE_ZONE_CAM_BOTTOM_DX_CM = 26.6
+
+
+def _clip_poly_dx_min(
+    pts: Sequence[Tuple[float, float]],
+    dmin: float = 5.0,
+) -> List[Tuple[float, float]]:
+    """Sutherland-Hodgman clip a ground-plane polygon to ``dx >= dmin`` ahead of the camera."""
+    if not pts:
+        return []
+    out: List[Tuple[float, float]] = []
+    px, py = pts[-1]
+    pin = px >= dmin
+    for cx, cy in pts:
+        cin = cx >= dmin
+        if cin != pin:
+            t = (dmin - px) / (cx - px)
+            out.append((dmin, py + t * (cy - py)))
+        if cin:
+            out.append((cx, cy))
+        px, py, pin = cx, cy, cin
+    return out
+
+
+def _clip_poly_rect(
+    pts: Sequence[Tuple[float, float]],
+    fw: float,
+    fh: float,
+) -> List[Tuple[float, float]]:
+    """Sutherland-Hodgman clip a 2D pixel polygon against ``[0, fw] x [0, fh]``."""
+    cur_pts: List[Tuple[float, float]] = list(pts)
+    for edge in range(4):
+        if not cur_pts:
+            return cur_pts
+        out: List[Tuple[float, float]] = []
+        px, py = cur_pts[-1]
+        if edge == 0:
+            pin = px >= 0.0
+        elif edge == 1:
+            pin = px <= fw
+        elif edge == 2:
+            pin = py >= 0.0
+        else:
+            pin = py <= fh
+        for cx, cy in cur_pts:
+            if edge == 0:
+                cin = cx >= 0.0
+            elif edge == 1:
+                cin = cx <= fw
+            elif edge == 2:
+                cin = cy >= 0.0
+            else:
+                cin = cy <= fh
+            if cin != pin:
+                if edge == 0:
+                    t = (0.0 - px) / (cx - px)
+                    out.append((0.0, py + t * (cy - py)))
+                elif edge == 1:
+                    t = (fw - px) / (cx - px)
+                    out.append((fw, py + t * (cy - py)))
+                elif edge == 2:
+                    t = (0.0 - py) / (cy - py)
+                    out.append((px + t * (cx - px), 0.0))
+                else:
+                    t = (fh - py) / (cy - py)
+                    out.append((px + t * (cx - px), fh))
+            if cin:
+                out.append((cx, cy))
+            px, py, pin = cx, cy, cin
+        cur_pts = out
+    return cur_pts
+
+
+def _clip_segment_dx_min(
+    a: Tuple[float, float],
+    b: Tuple[float, float],
+    dmin: float = 5.0,
+) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    ax, ay = a
+    bx, by = b
+    if ax < dmin and bx < dmin:
+        return None
+    if ax < dmin <= bx:
+        t = (dmin - ax) / max(1e-9, bx - ax)
+        ax, ay = dmin, ay + t * (by - ay)
+    elif bx < dmin <= ax:
+        t = (dmin - ax) / min(-1e-9, bx - ax)
+        bx, by = dmin, ay + t * (by - ay)
+    return (ax, ay), (bx, by)
+
+
+def _clip_segment_rect(
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    fw: float,
+    fh: float,
+) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """Liang-Barsky clip of a 2D pixel segment against ``[0, fw] x [0, fh]``."""
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    t0 = 0.0
+    t1 = 1.0
+    for p, q in (
+        (-dx, p0[0]),
+        (dx, fw - p0[0]),
+        (-dy, p0[1]),
+        (dy, fh - p0[1]),
+    ):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    return (
+        (p0[0] + t0 * dx, p0[1] + t0 * dy),
+        (p0[0] + t1 * dx, p0[1] + t1 * dy),
+    )
+
+
+def _box_iou_xyxy(
+    a: Tuple[float, float, float, float],
+    b: Tuple[float, float, float, float],
+) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
+def _project_zone_overlay_px(
+    corners_cm: Sequence[Tuple[float, float]],
+    divider_cm: Tuple[Tuple[float, float], Tuple[float, float]],
+    h_cm_to_px: Sequence[Sequence[float]],
+    fw: float,
+    fh: float,
+) -> Tuple[List[List[float]], List[List[float]], List[List[float]]]:
+    """Project solved 66x36 cm safe-zone quad, front ramp edge, and center divider to viewport pixels."""
+    quad_px: List[List[float]] = []
+    poly_cm = _clip_poly_dx_min(corners_cm, 5.0)
+    if len(poly_cm) >= 3:
+        raw_px: List[Tuple[float, float]] = []
+        ok = True
+        for gx, gy in poly_cm:
+            p = _project_h(h_cm_to_px, gx, gy)
+            if p is None:
+                ok = False
+                break
+            raw_px.append(p)
+        if ok:
+            clipped = _clip_poly_rect(raw_px, fw, fh)
+            if len(clipped) >= 3:
+                quad_px = [[round(u, 1), round(v, 1)] for u, v in clipped]
+
+    front_px: List[List[float]] = []
+    if len(corners_cm) >= 2:
+        fseg_cm = _clip_segment_dx_min(corners_cm[0], corners_cm[1], 5.0)
+        if fseg_cm is not None:
+            p0 = _project_h(h_cm_to_px, fseg_cm[0][0], fseg_cm[0][1])
+            p1 = _project_h(h_cm_to_px, fseg_cm[1][0], fseg_cm[1][1])
+            if p0 is not None and p1 is not None:
+                fseg_px = _clip_segment_rect(p0, p1, fw, fh)
+                if fseg_px is not None:
+                    front_px = [
+                        [round(fseg_px[0][0], 1), round(fseg_px[0][1], 1)],
+                        [round(fseg_px[1][0], 1), round(fseg_px[1][1], 1)],
+                    ]
+
+    div_px: List[List[float]] = []
+    dseg_cm = _clip_segment_dx_min(divider_cm[0], divider_cm[1], 5.0)
+    if dseg_cm is not None:
+        d0 = _project_h(h_cm_to_px, dseg_cm[0][0], dseg_cm[0][1])
+        d1 = _project_h(h_cm_to_px, dseg_cm[1][0], dseg_cm[1][1])
+        if d0 is not None and d1 is not None:
+            dseg_px = _clip_segment_rect(d0, d1, fw, fh)
+            if dseg_px is not None:
+                div_px = [
+                    [round(dseg_px[0][0], 1), round(dseg_px[0][1], 1)],
+                    [round(dseg_px[1][0], 1), round(dseg_px[1][1], 1)],
+                ]
+    return quad_px, front_px, div_px
+
+
+def _solve_safe_zone_pose_2dof(
+    home: Blob,
+    theta_in: float,
+    h_px_to_cm: Sequence[Sequence[float]],
+    h_cm_to_px: Sequence[Sequence[float]],
+    fw: float,
+    fh: float,
+    *,
+    blackbar: Optional[Blob] = None,
+    warm_center_cm: Optional[Tuple[float, float]] = None,
+) -> Optional[
+    Tuple[
+        float,
+        float,
+        Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+        Tuple[Tuple[float, float], Tuple[float, float]],
+        float,
+        float,
+        bool,
+    ]
+]:
+    """Invert the physical 66x36 cm safe-zone center ``(cx, cy)`` from IMU normal + YOLO bbox.
+
+    Uses pure-Python 2-DOF damped Gauss-Newton (Levenberg-Marquardt) matching the viewport-clipped
+    bounding box of the known 66x36 cm safe-zone outer ramp (and optional 2x30 cm center blackbar)
+    projected through calibrated homography ``h_cm_to_px``. Returns
+    ``(cx_cm, cy_cm, (FL, FR, BR, BL), (DF, DB), rms_px, iou, used_blackbar)`` or ``None`` when
+    the view is ill-conditioned or inconsistent with physical safe-zone geometry.
+    """
+    if abs(theta_in) > _SAFE_ZONE_SOLVE_MAX_THETA_RAD:
+        return None
+    x1 = float(home.x)
+    y1 = float(home.y)
+    x2 = float(home.x2)
+    y2 = float(home.y2)
+    lclip = x1 <= _SAFE_ZONE_SIDE_CLIP_PX
+    rclip = x2 >= fw - _SAFE_ZONE_SIDE_CLIP_PX
+    tclip = y1 <= _SAFE_ZONE_VERT_CLIP_PX
+    bclip = y2 >= fh - _SAFE_ZONE_VERT_CLIP_PX
+
+    bb_ok = bool(
+        blackbar is not None
+        and blackbar.w > 0
+        and blackbar.h > 0
+        and (float(blackbar.x) > 6.0 or float(blackbar.x2) < fw - 6.0)
+    )
+    if lclip and rclip and not bb_ok:
+        return None
+
+    nx = math.cos(theta_in)
+    ny = math.sin(theta_in)
+    tx = ny
+    ty = -nx
+    hw = 0.5 * _SAFE_ZONE_OUTER_W_CM
+    hd = 0.5 * _SAFE_ZONE_OUTER_D_CM
+    offs = (
+        (-hd * nx - hw * tx, -hd * ny - hw * ty),  # FL (front-left)
+        (-hd * nx + hw * tx, -hd * ny + hw * ty),  # FR (front-right)
+        (hd * nx + hw * tx, hd * ny + hw * ty),    # BR (back-right)
+        (hd * nx - hw * tx, hd * ny - hw * ty),    # BL (back-left)
+    )
+    bb_hw = _SAFE_ZONE_DIVIDER_HALF_W_CM
+    bb_hd = _SAFE_ZONE_DIVIDER_HALF_D_CM
+    bb_offs = (
+        (-bb_hd * nx - bb_hw * tx, -bb_hd * ny - bb_hw * ty),
+        (-bb_hd * nx + bb_hw * tx, -bb_hd * ny + bb_hw * ty),
+        (bb_hd * nx + bb_hw * tx, bb_hd * ny + bb_hw * ty),
+        (bb_hd * nx - bb_hw * tx, bb_hd * ny - bb_hw * ty),
+    )
+
+    def _run(use_bb: bool):
+        if lclip and rclip and not use_bb:
+            return None
+        if (lclip or rclip) and not use_bb and float(home.w) < _SAFE_ZONE_SINGLE_CLIP_MIN_W_PX:
+            return None
+        w_bot = 0.85 if (not lclip and not rclip) else 0.30
+        w_top = 1.1 if use_bb else 1.5
+        if use_bb and blackbar is not None:
+            bb_x1 = float(blackbar.x)
+            bb_y1 = float(blackbar.y)
+            bb_x2 = float(blackbar.x2)
+            bb_y2 = float(blackbar.y2)
+            bb_lc = bb_x1 <= 6.0
+            bb_rc = bb_x2 >= fw - 6.0
+            bb_tc = bb_y1 <= _SAFE_ZONE_VERT_CLIP_PX
+            bb_bc = bb_y2 >= fh - _SAFE_ZONE_VERT_CLIP_PX
+        else:
+            bb_x1 = bb_y1 = bb_x2 = bb_y2 = 0.0
+            bb_lc = bb_rc = bb_tc = bb_bc = True
+
+        def eval_r(cx: float, cy: float):
+            poly_cm = _clip_poly_dx_min([(cx + dx, cy + dy) for dx, dy in offs], 5.0)
+            if len(poly_cm) < 3:
+                return None
+            px_pts: List[Tuple[float, float]] = []
+            for gx, gy in poly_cm:
+                p = _project_h(h_cm_to_px, gx, gy)
+                if p is None:
+                    return None
+                px_pts.append(p)
+            clipped = _clip_poly_rect(px_pts, fw, fh)
+            if len(clipped) < 3:
+                return None
+            ux1 = ux2 = px_pts[0][0]
+            uy1 = uy2 = px_pts[0][1]
+            for u, v in px_pts[1:]:
+                if u < ux1:
+                    ux1 = u
+                elif u > ux2:
+                    ux2 = u
+                if v < uy1:
+                    uy1 = v
+                elif v > uy2:
+                    uy2 = v
+            px1 = px2 = clipped[0][0]
+            py1 = py2 = clipped[0][1]
+            for u, v in clipped[1:]:
+                if u < px1:
+                    px1 = u
+                elif u > px2:
+                    px2 = u
+                if v < py1:
+                    py1 = v
+                elif v > py2:
+                    py2 = v
+            # For unclipped horizontal edges, compare against unclipped extrema so the solver
+            # cannot cheat by sliding the zone off-screen where viewport clipping saturates to 0/fw.
+            r: List[float] = []
+            if not lclip:
+                r.append(min(px1, ux1) - x1)
+            if not rclip:
+                r.append(max(px2, ux2) - x2)
+            if not tclip:
+                r.append((min(py1, uy1) - y1) * w_top)
+            if not bclip:
+                b_edge = max(py2, uy2) if (not lclip and not rclip) else py2
+                r.append((b_edge - y2) * w_bot)
+            bb_err = 0.0
+            if use_bb:
+                bpoly = _clip_poly_dx_min([(cx + dx, cy + dy) for dx, dy in bb_offs], 5.0)
+                if len(bpoly) < 3:
+                    return None
+                bpx: List[Tuple[float, float]] = []
+                for gx, gy in bpoly:
+                    p = _project_h(h_cm_to_px, gx, gy)
+                    if p is None:
+                        return None
+                    bpx.append(p)
+                bc = _clip_poly_rect(bpx, fw, fh)
+                if len(bc) < 3:
+                    return None
+                bu1 = bu2 = bc[0][0]
+                bv1 = bv2 = bc[0][1]
+                for u, v in bc[1:]:
+                    if u < bu1:
+                        bu1 = u
+                    elif u > bu2:
+                        bu2 = u
+                    if v < bv1:
+                        bv1 = v
+                    elif v > bv2:
+                        bv2 = v
+                br: List[float] = []
+                if not bb_lc:
+                    br.append((bu1 - bb_x1) * 1.4)
+                if not bb_rc:
+                    br.append((bu2 - bb_x2) * 1.4)
+                if not bb_tc:
+                    br.append((bv1 - bb_y1) * 1.4)
+                if not bb_bc:
+                    br.append((bv2 - bb_y2) * 1.4)
+                if br:
+                    bb_err = math.sqrt(sum((v / 1.4) ** 2 for v in br) / float(len(br)))
+                    r.extend(br)
+            return r, (px1, py1, px2, py2), bb_err
+
+        if use_bb and blackbar is not None:
+            init_pt = _project_h(h_px_to_cm, 0.5 * (bb_x1 + bb_x2), 0.5 * (bb_y1 + bb_y2))
+        else:
+            init_pt = _project_h(h_px_to_cm, 0.5 * (x1 + x2), 0.5 * (y1 + y2))
+        if init_pt is None or not (10.0 <= init_pt[0] <= 240.0):
+            init_pt = (70.0, 0.0)
+        cx, cy = init_pt
+        best = eval_r(cx, cy)
+        if warm_center_cm is not None and 10.0 <= warm_center_cm[0] <= 240.0:
+            warm_eval = eval_r(warm_center_cm[0], warm_center_cm[1])
+            if warm_eval is not None and (
+                best is None
+                or sum(v * v for v in warm_eval[0]) < sum(v * v for v in best[0])
+            ):
+                cx, cy = warm_center_cm
+                best = warm_eval
+        if best is None or len(best[0]) < 2:
+            return None
+
+        lam = 0.01
+        for _ in range(10):
+            r0 = best[0]
+            cost0 = sum(v * v for v in r0)
+            eps = 0.05
+            resx = eval_r(cx + eps, cy)
+            resy = eval_r(cx, cy + eps)
+            if resx is None or resy is None or len(resx[0]) != len(r0) or len(resy[0]) != len(r0):
+                break
+            a00 = a01 = a11 = b0 = b1 = 0.0
+            inv_e = 1.0 / eps
+            for v0, vx, vy in zip(r0, resx[0], resy[0]):
+                jx = (vx - v0) * inv_e
+                jy = (vy - v0) * inv_e
+                a00 += jx * jx
+                a01 += jx * jy
+                a11 += jy * jy
+                b0 -= jx * v0
+                b1 -= jy * v0
+            a00 += lam
+            a11 += lam
+            det = a00 * a11 - a01 * a01
+            if abs(det) < 1e-10:
+                break
+            dx = (a11 * b0 - a01 * b1) / det
+            dy = (-a01 * b0 + a00 * b1) / det
+            sn = math.hypot(dx, dy)
+            if sn > 25.0:
+                scale_step = 25.0 / sn
+                dx *= scale_step
+                dy *= scale_step
+            res1 = eval_r(cx + dx, cy + dy)
+            if res1 is not None and len(res1[0]) == len(r0) and sum(v * v for v in res1[0]) < cost0:
+                cx += dx
+                cy += dy
+                best = res1
+                lam = max(1e-4, lam * 0.5)
+                if sn < 0.05:
+                    break
+            else:
+                lam = min(1e3, lam * 4.0)
+
+        r_fin, fbox, bb_err = best
+        if not (12.0 <= cx <= 260.0 and abs(cy) <= 170.0):
+            return None
+        iou = _box_iou_xyxy((x1, y1, x2, y2), fbox)
+        rms = math.sqrt(sum(v * v for v in r_fin) / float(len(r_fin)))
+        if use_bb:
+            if iou < 0.30 or rms > 28.0 or bb_err > 16.0:
+                return None
+        else:
+            if iou < 0.35 or rms > 16.0:
+                return None
+
+        corners = (
+            (cx + offs[0][0], cy + offs[0][1]),
+            (cx + offs[1][0], cy + offs[1][1]),
+            (cx + offs[2][0], cy + offs[2][1]),
+            (cx + offs[3][0], cy + offs[3][1]),
+        )
+        divider = (
+            (cx - bb_hd * nx, cy - bb_hd * ny),
+            (cx + bb_hd * nx, cy + bb_hd * ny),
+        )
+        return (cx, cy, corners, divider, rms, iou, use_bb)
+
+    if bb_ok:
+        res_bb = _run(True)
+        if res_bb is not None:
+            return res_bb
+    return _run(False)
 
 
 def resolve_zone_divider_x(
@@ -444,6 +921,7 @@ class RescueVisionProcessor:
         self._obs_memory: List[Tuple[float, float, float, str, bool, float, int]] = []
         self._prev_ground_now_ms: Optional[int] = None
         self._prev_ground_yaw_rad: Optional[float] = None
+        self._prev_zone_center_cm: Optional[Tuple[float, float]] = None
         self._last_target_hint: Optional[Tuple[str, float, float]] = None
         self._last_plan_overlay_ctx: Optional[
             Tuple[
@@ -453,6 +931,12 @@ class RescueVisionProcessor:
                 Tuple[float, float],
                 Tuple[float, float],
                 Sequence[Sequence[float]],
+                Optional[
+                    Tuple[
+                        Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+                        Tuple[Tuple[float, float], Tuple[float, float]],
+                    ]
+                ],
             ]
         ] = None
         self.last_ground_plan: Optional[Dict[str, Any]] = None
@@ -464,14 +948,15 @@ class RescueVisionProcessor:
         self._obs_memory.clear()
         self._prev_ground_now_ms = None
         self._prev_ground_yaw_rad = None
+        self._prev_zone_center_cm = None
 
     def materialize_ground_plan_overlay(self) -> Optional[Dict[str, Any]]:
-        """Lazily populate GUI-only pixel rings/polylines on ``last_ground_plan`` when polled."""
+        """Lazily populate GUI-only pixel rings/polylines/zone-quad on ``last_ground_plan`` when polled."""
         plan = self.last_ground_plan
         ctx = self._last_plan_overlay_ctx
         if plan is None or ctx is None:
             return plan
-        best_pts, obstacles, (hx, hy), (sx, sy), (lx, ly), h_cm_to_px = ctx
+        best_pts, obstacles, (hx, hy), (sx, sy), (lx, ly), h_cm_to_px, zone_geom = ctx
         home_px_pt = _project_h(h_cm_to_px, hx, hy)
         standoff_px_pt = _project_h(h_cm_to_px, sx, sy) if sx >= 10.0 else None
         lookahead_px_pt = _project_h(h_cm_to_px, lx, ly) if lx >= 10.0 else None
@@ -483,6 +968,17 @@ class RescueVisionProcessor:
             [round(lookahead_px_pt[0], 1), round(lookahead_px_pt[1], 1)] if lookahead_px_pt is not None else None
         )
         plan["path_px"] = _sample_polyline_px(best_pts, h_cm_to_px)
+        if zone_geom is not None:
+            q_px, f_px, d_px = _project_zone_overlay_px(
+                zone_geom[0],
+                zone_geom[1],
+                h_cm_to_px,
+                float(self.cfg.frame_width),
+                float(self.cfg.frame_height),
+            )
+            plan["zone_quad_px"] = q_px
+            plan["zone_front_edge_px"] = f_px
+            plan["zone_divider_px"] = d_px
         obs_meta = plan.get("obstacles") or []
         for idx, (ox, oy, r_cm, _kind, _is_hard) in enumerate(obstacles):
             if idx >= len(obs_meta):
@@ -585,6 +1081,7 @@ class RescueVisionProcessor:
         all_blocks: Sequence[Blob] = (),
         aligned_img=None,
         floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
+        inside_cache: Optional[Dict[int, bool]] = None,
     ) -> bool:
         """Check whether a block rests inside a red/blue safe zone rather than on the outer white floor.
 
@@ -595,16 +1092,25 @@ class RescueVisionProcessor:
         to pure-YOLO 2D inset (``bot >= 35%`` and ``side >= 8%``) when ``zone_inside_sat_th == 0``
         or no RGB888 image crop is available.
         """
+        blk_key = id(block)
+        if inside_cache is not None and blk_key in inside_cache:
+            return inside_cache[blk_key]
+
+        def _finish(result: bool) -> bool:
+            if inside_cache is not None:
+                inside_cache[blk_key] = result
+            return result
+
         if any(r.x <= block.cx <= r.x2 and r.y <= block.y2 <= r.y2 for r in ramps):
-            return True
+            return _finish(True)
 
         hit_zones = [z for z in zone_blobs if z.x <= block.cx <= z.x2 and z.y <= block.y2 <= z.y2]
         if not hit_zones:
-            return False
+            return _finish(False)
 
         sat_th = float(self.cfg.zone_inside_sat_th)
         if sat_th <= 0.0 or aligned_img is None or not callable(getattr(aligned_img, "crop", None)):
-            return any(self._inside_zone_2d_inset(block, z) for z in hit_zones)
+            return _finish(any(self._inside_zone_2d_inset(block, z) for z in hit_zones))
 
         fw = int(self.cfg.frame_width)
         fh = int(self.cfg.frame_height)
@@ -641,7 +1147,7 @@ class RescueVisionProcessor:
             raw = _read_rgb888_crop(aligned_img, cx1, cy1, cw, ch)
             if raw is None:
                 if self._inside_zone_2d_inset(block, z):
-                    return True
+                    return _finish(True)
                 continue
 
             z_key = id(z)
@@ -653,12 +1159,20 @@ class RescueVisionProcessor:
             inv_bg = 1.0 / wb[1]
 
             local_excl = [r for r in other_excl if r[0] < cx2 and r[2] > cx1 and r[1] < cy2 and r[3] > cy1]
+            # Adaptive subsampling keeps SG2002 pure-Python scan <= ~150 pixels even on close-up zones
+            # while keeping y_step <= 3*step so thin purple ramp rims are never skipped.
+            x_step = max(step, cw // 8)
+            y_step = max(step, min(3 * step, ch // 18))
+            sw_eff = (cw + x_step - 1) // x_step
+            min_valid = max(4, sw_eff)
+            min_hits = max(4, int(round(max(1.0, 1.5 * scale / float(y_step)) * sw_eff)))
+
             n_valid = 0
             hits = 0
-            for dy in range(0, ch, step):
+            for dy in range(0, ch, y_step):
                 py = cy1 + dy
                 row_off = dy * cw
-                for dx in range(0, cw, step):
+                for dx in range(0, cw, x_step):
                     if local_excl and _point_in_any_rect(cx1 + dx, py, local_excl):
                         continue
                     n_valid += 1
@@ -680,20 +1194,19 @@ class RescueVisionProcessor:
                     if gn > rn * 1.18 and gn > bn * 1.18:
                         continue
                     hits += 1
+                if hits >= min_hits and n_valid >= min_valid:
+                    return _finish(True)
 
-            sw_eff = (cw + step - 1) // step
-            min_valid = max(4, sw_eff)
             if n_valid < min_valid:
                 # Fully occluded below by another block -> fallback to deep-inside 2D geometry.
                 if self._inside_zone_2d_inset(block, z, bot_frac=0.45, side_frac=0.12):
-                    return True
+                    return _finish(True)
                 continue
 
-            min_hits = max(5, int(round(1.5 * sw_eff * (scale / float(step)))))
             if hits >= min_hits:
-                return True
+                return _finish(True)
 
-        return False
+        return _finish(False)
 
     def _collect_front_residual_blocks(
         self,
@@ -706,6 +1219,7 @@ class RescueVisionProcessor:
         carrying_casualty: bool,
         aligned_img=None,
         floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
+        zone_inside_cache: Optional[Dict[int, bool]] = None,
     ) -> List[Blob]:
         """Collect un-pushed cargo-colored blocks still outside the safe zone ahead of the robot."""
         if not first_green_unlocked:
@@ -733,7 +1247,9 @@ class RescueVisionProcessor:
                     continue
             elif b.y2 < min_y2_fallback:
                 continue
-            if self._is_block_inside_safe_zone(b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache):
+            if self._is_block_inside_safe_zone(
+                b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache, zone_inside_cache
+            ):
                 continue
             residuals.append(b)
         return residuals
@@ -749,6 +1265,8 @@ class RescueVisionProcessor:
         floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
         max_materials_per_trip: int = 1,
         unknowns: Sequence[Blob] = (),
+        allow_close_cross_class_lock: bool = False,
+        zone_inside_cache: Optional[Dict[int, bool]] = None,
     ) -> Optional[Blob]:
         # Rule priority: before unlock ONLY green; after unlock orange (15) > black (10) > green (5).
         priority = {"orange": 3, "black": 2, "green": 1}
@@ -756,7 +1274,9 @@ class RescueVisionProcessor:
         floor_neighbors = [
             o
             for o in (list(blocks) + list(unknowns))
-            if not self._is_block_inside_safe_zone(o, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache)
+            if not self._is_block_inside_safe_zone(
+                o, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache, zone_inside_cache
+            )
         ]
         penalize_crowded = (not first_green_unlocked) or (int(max_materials_per_trip) <= 1)
         h_px_to_cm = self.cfg.ground_h_front_px_to_cm
@@ -773,7 +1293,8 @@ class RescueVisionProcessor:
             else:
                 hazard_cms.append(None)
         prev_hint = self._last_target_hint
-        candidates: List[Tuple[int, int, int, float, Blob]] = []
+        scored_candidates: List[Tuple[bool, int, int, int, float, Blob]] = []
+        locked_close_y2: Optional[int] = None
         for b in blocks:
             if b.label not in priority:
                 continue
@@ -781,7 +1302,9 @@ class RescueVisionProcessor:
                 continue
             # Use bottom-center ground-contact point (refined via white-floor adaptive RGB column)
             # so foreground blocks standing in front of a safe zone aren't falsely excluded.
-            if self._is_block_inside_safe_zone(b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache):
+            if self._is_block_inside_safe_zone(
+                b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache, zone_inside_cache
+            ):
                 continue
             is_locked = bool(
                 prev_hint is not None
@@ -829,8 +1352,17 @@ class RescueVisionProcessor:
             dist_cost = y_dist_px + 0.5 * x_off_px
             if is_locked:
                 dist_cost -= _TARGET_LOCK_BONUS_PX
-            candidates.append(
+                if (
+                    allow_close_cross_class_lock
+                    and hazard_penalty == 0
+                    and crowd_penalty == 0
+                    and int(b.y2) >= _TARGET_CLOSE_LOCK_MIN_Y2
+                ):
+                    if locked_close_y2 is None or int(b.y2) > locked_close_y2:
+                        locked_close_y2 = int(b.y2)
+            scored_candidates.append(
                 (
+                    is_locked,
                     -priority[b.label],
                     hazard_penalty,
                     crowd_penalty,
@@ -838,10 +1370,25 @@ class RescueVisionProcessor:
                     b,
                 )
             )
-        if not candidates:
+        if not scored_candidates:
             return None
-        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-        return candidates[0][4]
+        candidates: List[Tuple[int, int, int, int, float, Blob]] = []
+        for _is_locked, neg_prio, hazard_penalty, crowd_penalty, dist_cost, b in scored_candidates:
+            # Once a safe target is locked close to the bumper (y2 >= 140), do not let a farther
+            # higher-priority class snatch steering away at the last moment and shove the block into the gate arm.
+            cross_class_far_defer = (
+                1
+                if (
+                    locked_close_y2 is not None
+                    and prev_hint is not None
+                    and b.label != prev_hint[0]
+                    and int(b.y2) < locked_close_y2 - _TARGET_CLOSE_LOCK_Y2_MARGIN
+                )
+                else 0
+            )
+            candidates.append((cross_class_far_defer, neg_prio, hazard_penalty, crowd_penalty, dist_cost, b))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+        return candidates[0][5]
 
     def _target_half_bounds(self, home: Blob, team: int, carrying_casualty: bool) -> Tuple[float, float, float]:
         """Return (target_x1, target_x2, aim_x) past the 20 mm divider for the active cargo half."""
@@ -854,8 +1401,10 @@ class RescueVisionProcessor:
         )
         margin = float(self.cfg.half_match_margin_px)
         if want_left:
-            return float(home.x), divider_x - margin, 0.5 * (home.x + divider_x)
-        return divider_x + margin, float(home.x2), 0.5 * (divider_x + home.x2)
+            aim_x = float(home.x) + _HOME_HALF_AIM_INWARD_FRAC * (divider_x - float(home.x))
+            return float(home.x), divider_x - margin, aim_x
+        aim_x = float(home.x2) - _HOME_HALF_AIM_INWARD_FRAC * (float(home.x2) - divider_x)
+        return divider_x + margin, float(home.x2), aim_x
 
     def _select_own_home_blob(self, own_zones: List[Blob]) -> Optional[Blob]:
         """Select the highest-confidence valid YOLO safe-zone blob."""
@@ -952,6 +1501,7 @@ class RescueVisionProcessor:
         carrying_casualty: bool,
         aligned_img=None,
         floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
+        zone_inside_cache: Optional[Dict[int, bool]] = None,
     ) -> List[Blob]:
         """Collect conflicting blocks in near_drop_roi outside the corral and safe zones/ramps."""
         if not first_green_unlocked:
@@ -973,7 +1523,9 @@ class RescueVisionProcessor:
                 continue
             # Use bottom-center ground contact so a block standing on the floor in front of
             # the ramp is still caught even when its upper edge overlaps the zone/ramp box.
-            if self._is_block_inside_safe_zone(b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache):
+            if self._is_block_inside_safe_zone(
+                b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache, zone_inside_cache
+            ):
                 continue
             blocking.append(b)
         return blocking
@@ -1127,24 +1679,29 @@ class RescueVisionProcessor:
         opponents: Sequence[Blob],
         zone_blobs: Sequence[Blob],
         ramps: Sequence[Blob],
+        blackbars: Sequence[Blob] = (),
         aligned_img=None,
         floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
+        zone_inside_cache: Optional[Dict[int, bool]] = None,
         build_overlay: bool = True,
-    ) -> Optional[Tuple[int, Dict[str, Any]]]:
-        """Plan a ground-plane safe-zone approach and return (planned_err_mrad, plan_meta)."""
+    ) -> Optional[Tuple[int, Dict[str, Any], Optional[int]]]:
+        """Plan a ground-plane safe-zone approach and return (planned_err_mrad, plan_meta, solved_home_bottom_y)."""
         h_px_to_cm = self.cfg.ground_h_front_px_to_cm
         h_cm_to_px = self.cfg.ground_h_front_cm_to_px
+        fw = float(self.cfg.frame_width)
+        fh = float(self.cfg.frame_height)
         _half_x1, _half_x2, aim_x = self._target_half_bounds(home, team, carrying_casualty)
-        home_cm = _project_px_to_cm(h_px_to_cm, aim_x, float(home.y2))
-        if home_cm is None:
-            return None
-        hx, hy = home_cm
-        if hx < 12.0 or hx > 240.0:
-            return None
+        bbox_home_cm = _project_px_to_cm(h_px_to_cm, aim_x, float(home.y2))
 
         # Ramp inward normal direction theta_in in robot frame (+X forward, +Y left, +yaw CCW).
-        radial_theta = math.atan2(hy, hx)
+        radial_ref = bbox_home_cm if bbox_home_cm is not None else _project_h(h_px_to_cm, home.cx, float(home.y2))
+        radial_theta = (
+            math.atan2(radial_ref[1], radial_ref[0])
+            if (radial_ref is not None and radial_ref[0] > 1.0)
+            else (float(raw_home_err_mrad) * 0.001)
+        )
         theta_in = radial_theta
+        imu_theta_valid = False
         if (
             self._launch_yaw_rad is not None
             and self._home_entry_yaw_rad is not None
@@ -1156,6 +1713,89 @@ class RescueVisionProcessor:
             cand_theta = _wrap_angle_rad(self._home_entry_yaw_rad - cur_yaw_rad)
             if abs(_wrap_angle_rad(radial_theta - cand_theta)) <= _GROUND_ANTI_FLIP_MAX_RAD:
                 theta_in = cand_theta
+                imu_theta_valid = True
+
+        # Match optional YOLO blackbar divider inside this home zone for tighter 2-DOF pose fitting.
+        matched_bb: Optional[Blob] = None
+        if blackbars:
+            cand_bbs = [
+                bb
+                for bb in blackbars
+                if bb.w > 0
+                and bb.h > 0
+                and bb.x < home.x2
+                and bb.x2 > home.x
+                and bb.y < home.y2
+                and bb.y2 > home.y
+            ]
+            if cand_bbs:
+                if home.divider_x is not None:
+                    matched_bb = min(
+                        cand_bbs,
+                        key=lambda bb: (abs(bb.cx - float(home.divider_x)), -(bb.score or 0.0)),
+                    )
+                else:
+                    matched_bb = max(cand_bbs, key=lambda bb: (bb.score or 0.0, bb.pixels))
+
+        # 2-DOF physical 66x36 cm safe-zone true-edge inverse solver (requires IMU ramp orientation).
+        zone_fit = None
+        if imu_theta_valid:
+            zone_fit = _solve_safe_zone_pose_2dof(
+                home,
+                theta_in,
+                h_px_to_cm,
+                h_cm_to_px,
+                fw,
+                fh,
+                blackbar=matched_bb,
+                warm_center_cm=self._prev_zone_center_cm,
+            )
+
+        solved_home_bottom_y: Optional[int] = None
+        zone_geom_ctx: Optional[
+            Tuple[
+                Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+                Tuple[Tuple[float, float], Tuple[float, float]],
+            ]
+        ] = None
+        if zone_fit is not None:
+            zcx, zcy, z_corners, z_divider, z_rms, z_iou, z_used_bb = zone_fit
+            nx_z = math.cos(theta_in)
+            ny_z = math.sin(theta_in)
+            tx_z = ny_z
+            ty_z = -nx_z
+            material_left = (
+                self.cfg.material_half_on_left_red if team == TEAM_RED else self.cfg.material_half_on_left_blue
+            )
+            want_left = (not carrying_casualty) if material_left else carrying_casualty
+            half_span = 0.5 * _SAFE_ZONE_OUTER_W_CM
+            inward_t = (1.0 - _HOME_HALF_AIM_INWARD_FRAC) * half_span
+            s_t = -inward_t if want_left else inward_t
+            half_d = 0.5 * _SAFE_ZONE_OUTER_D_CM
+            fit_hx = zcx - half_d * nx_z + s_t * tx_z
+            fit_hy = zcy - half_d * ny_z + s_t * ty_z
+            if 10.0 <= fit_hx <= 240.0:
+                hx, hy = fit_hx, fit_hy
+                self._prev_zone_center_cm = (zcx, zcy)
+                zone_geom_ctx = (z_corners, z_divider)
+                if hx <= _SAFE_ZONE_CAM_BOTTOM_DX_CM:
+                    solved_home_bottom_y = int(self.cfg.frame_height)
+                else:
+                    aim_px = _project_h(h_cm_to_px, hx, hy)
+                    if aim_px is not None:
+                        solved_home_bottom_y = max(0, min(int(self.cfg.frame_height), int(round(aim_px[1]))))
+                    else:
+                        solved_home_bottom_y = int(self.cfg.frame_height)
+            else:
+                zone_fit = None
+
+        if zone_fit is None:
+            self._prev_zone_center_cm = None
+            if bbox_home_cm is None:
+                return None
+            hx, hy = bbox_home_cm
+            if hx < 12.0 or hx > 240.0:
+                return None
 
         # Stand-off runway entry point along the ramp inward normal:
         # Far (> standoff + 12 cm) uses full standoff along the ramp normal (no extra lateral
@@ -1219,7 +1859,7 @@ class RescueVisionProcessor:
             if radius_cm <= 0.0:
                 return
             if check_zone and self._is_block_inside_safe_zone(
-                blob, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache
+                blob, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache, zone_inside_cache
             ):
                 return
             pt = _project_px_to_cm(h_px_to_cm, blob.cx, float(blob.y2))
@@ -1393,10 +2033,21 @@ class RescueVisionProcessor:
         planned_err_mrad = max(-600, min(600, planned_err_mrad))
 
         obs_meta: List[Dict[str, Any]] = []
+        zone_quad_px: List[List[float]] = []
+        zone_front_edge_px: List[List[float]] = []
+        zone_divider_px: List[List[float]] = []
         if build_overlay:
             home_px_pt = _project_h(h_cm_to_px, hx, hy)
             standoff_px_pt = _project_h(h_cm_to_px, sx, sy) if sx >= 10.0 else None
             lookahead_px_pt = _project_h(h_cm_to_px, lx, ly) if lx >= 10.0 else None
+            if zone_geom_ctx is not None:
+                zone_quad_px, zone_front_edge_px, zone_divider_px = _project_zone_overlay_px(
+                    zone_geom_ctx[0],
+                    zone_geom_ctx[1],
+                    h_cm_to_px,
+                    fw,
+                    fh,
+                )
             for idx, (ox, oy, r_cm, kind, is_hard) in enumerate(obstacles):
                 c_px = _project_h(h_cm_to_px, ox, oy) if ox >= 10.0 else None
                 obs_meta.append(
@@ -1438,6 +2089,7 @@ class RescueVisionProcessor:
                 (sx, sy),
                 (lx, ly),
                 h_cm_to_px,
+                zone_geom_ctx,
             )
 
         plan_meta: Dict[str, Any] = {
@@ -1459,8 +2111,16 @@ class RescueVisionProcessor:
             else None,
             "path_px": path_px,
             "obstacles": obs_meta,
+            "zone_fit_ok": bool(zone_fit is not None),
+            "zone_center_cm": [round(zone_fit[0], 2), round(zone_fit[1], 2)] if zone_fit is not None else None,
+            "zone_fit_rms_px": round(zone_fit[4], 2) if zone_fit is not None else None,
+            "zone_fit_iou": round(zone_fit[5], 3) if zone_fit is not None else None,
+            "zone_fit_used_bb": bool(zone_fit[6]) if zone_fit is not None else False,
+            "zone_quad_px": zone_quad_px,
+            "zone_front_edge_px": zone_front_edge_px,
+            "zone_divider_px": zone_divider_px,
         }
-        return planned_err_mrad, plan_meta
+        return planned_err_mrad, plan_meta, solved_home_bottom_y
 
     def process(
         self,
@@ -1512,6 +2172,7 @@ class RescueVisionProcessor:
         opponents: List[Blob] = []
         zones: List[Blob] = []
         ramps: List[Blob] = []
+        blackbars: List[Blob] = []
         opponent_near = False
         yolo_min_px = self.cfg.yolo_min_box_pixels
         opp_near_y = self.cfg.opponent_near_y
@@ -1533,6 +2194,9 @@ class RescueVisionProcessor:
             elif lbl == "purple_ramp":
                 if b.pixels >= yolo_min_px:
                     ramps.append(b)
+            elif lbl == "blackbar":
+                if b.w > 0 and b.h > 0:
+                    blackbars.append(b)
             elif lbl == "opponent":
                 if b.pixels >= yolo_min_px:
                     opponents.append(b)
@@ -1564,6 +2228,7 @@ class RescueVisionProcessor:
                 flags |= VIS_FLAG_HOME_HALF_MATCH
 
         floor_wb_cache: Dict[int, Tuple[float, float]] = {}
+        zone_inside_cache: Dict[int, bool] = {}
 
         if view == CAMERA_VIEW_FAR:
             if (
@@ -1594,13 +2259,17 @@ class RescueVisionProcessor:
                     opponents=opponents,
                     zone_blobs=zone_blobs,
                     ramps=ramps,
+                    blackbars=blackbars,
                     aligned_img=aligned_img,
                     floor_wb_cache=floor_wb_cache,
+                    zone_inside_cache=zone_inside_cache,
                     build_overlay=build_plan_overlay,
                 )
                 if plan_res is not None:
-                    planned_err, plan_meta = plan_res
+                    planned_err, plan_meta, solved_home_bottom_y = plan_res
                     state.home_err_x_mrad = planned_err
+                    if solved_home_bottom_y is not None:
+                        state.home_bottom_y = solved_home_bottom_y
                     flags |= VIS_FLAG_HOME_PLANNED
                     if home_err < 0:
                         flags |= VIS_FLAG_HOME_RAW_RIGHT
@@ -1617,6 +2286,7 @@ class RescueVisionProcessor:
                     carrying_casualty=carrying_casualty,
                     aligned_img=aligned_img,
                     floor_wb_cache=floor_wb_cache,
+                    zone_inside_cache=zone_inside_cache,
                 )
                 if not residuals:
                     flags |= VIS_FLAG_DROP_CONFIRMED
@@ -1641,6 +2311,8 @@ class RescueVisionProcessor:
                     floor_wb_cache=floor_wb_cache,
                     max_materials_per_trip=max_materials_per_trip,
                     unknowns=unknowns,
+                    allow_close_cross_class_lock=(mission_state == MISSION_APPROACH_TARGET),
+                    zone_inside_cache=zone_inside_cache,
                 )
             if best is not None:
                 if mission_state is None or mission_state in _TARGET_LOCK_STATES:
@@ -1725,6 +2397,7 @@ class RescueVisionProcessor:
                     carrying_casualty=carrying_casualty,
                     aligned_img=aligned_img,
                     floor_wb_cache=floor_wb_cache,
+                    zone_inside_cache=zone_inside_cache,
                 )
             if not blocking_hazards and not blocking_conflicts:
                 flags |= VIS_FLAG_DROP_PATH_CLEAR

@@ -469,6 +469,9 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     Escape_Relocate_On_Done = false;
     Pending_Separate_Turn_Rad = 0.0f;
     Pending_Separate_Turn_Sign = 0.0f;
+    Drop_Backout_Target_M = 0.0f;
+    Drop_Backout_Travelled_M = 0.0f;
+    Drop_Backout_Straight_Started = false;
     Escape_Arc_Travelled_M = 0.0f;
     Escape_Arc_Turned_Rad = 0.0f;
     Launch_Travelled_M = 0.0f;

@@ -296,6 +296,22 @@ def make_snap(state: int, state_name: str, locked: bool, elapsed_ms: int, team: 
             "blobs": [
                 {{"index": 0, "label": "green", "x": 140, "y": 110, "w": 32, "h": 30, "cx": 156.0, "y2": 140, "from_yolo": True, "score": 0.92}},
             ],
+            "ground_plan": {{
+                "mode": "direct",
+                "raw_home_err_mrad": -120,
+                "planned_home_err_mrad": 45,
+                "hard_clear": True,
+                "home_px": [228.5, 85.2],
+                "standoff_px": [132.0, 118.4],
+                "lookahead_px": [146.0, 170.0],
+                "path_px": [[154.5, 223.0], [132.0, 118.4], [228.5, 85.2]],
+                "obstacles": [],
+                "zone_fit_ok": True,
+                "zone_fit_used_bb": True,
+                "zone_quad_px": [[185.0, 68.0], [320.0, 65.0], [320.0, 140.0], [190.0, 118.0]],
+                "zone_front_edge_px": [[190.0, 118.0], [320.0, 140.0]],
+                "zone_divider_px": [[260.0, 66.0], [275.0, 132.0]],
+            }},
         }},
     }}
 

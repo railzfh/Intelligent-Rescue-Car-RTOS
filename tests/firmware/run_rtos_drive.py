@@ -1765,45 +1765,54 @@ int main(int argc, char **argv) {
         assert(Rescue_Mission.Get_State() == MISSION_APPROACH_HOME);
         Yaw_Rate_Rad_S = 0.0f;
 
-        // Straightened onto ramp normal (within +/-32 deg): enters MISSION_DROP_OPEN_AND_PUSH keeping Gate closed (1513 us)
-        // and lowering Pitch_Servo to NEAR (1000 us) for pre-push corral + front-of-gate cyan inspection.
+        // Straightened onto ramp normal: default directly enters DROP_PUSHING (Sub 2) keeping Gate closed (1513 us)
+        // and lowering Pitch_Servo to NEAR (1000 us) while pushing 0.40 m onto the purple ramp!
         Heading_Rad = 3.14159265f + 0.12f;
         feed_ha(CAMERA_VIEW_FAR, VIS_FLAG_HOME_VALID, TARGET_NONE, 207U, 0, 0U);
         Step(++tm, false);
-        assert(Rescue_Mission.Get_State() == MISSION_DROP_OPEN_AND_PUSH);
+        assert(Rescue_Mission.Get_State() == MISSION_DROP_OPEN_AND_PUSH && Rescue_Mission.Is_Drop_Pushing());
         assert(Rescue_Mission.Is_Gate_Closed_Cmd() && Rescue_Mission.Is_Camera_Near_Cmd());
-        M2006[0].omega = M2006[1].omega = 0.0f;
-        for (int k = 0; k < 500; ++k) {
+        for (int k = 0; k < 450; ++k) {
             ++tm;
-            if ((k % 40) == 0) { feed_ha(CAMERA_VIEW_TRANSITION, 0U, TARGET_NONE, 0U, 0, 0U); }
+            if ((k % 40) == 0) { feed_ha(CAMERA_VIEW_NEAR, 0U, TARGET_NONE, 0U, 0, 1U); }
             Step(tm, false);
         }
         assert(Gate_Servo.Get_Current_Us() == Gate_Closed_Us && Gate_Servo.Is_Settled());
         assert(Pitch_Servo.Get_Current_Us() == Pitch_Near_Us && Pitch_Servo.Is_Settled());
-        assert(!Rescue_Mission.Is_Drop_Pushing());
-
-        // Front cyan blocked (VIS_FLAG_DROP_PATH_CLEAR == 0) -> MUST NOT push!
-        for (int k = 0; k < 2; ++k) {
-            feed_ha(CAMERA_VIEW_NEAR, 0U, TARGET_NONE, 0U, 0, 1U);
-            Step(++tm, false);
-            assert(Rescue_Mission.Get_State() == MISSION_DROP_OPEN_AND_PUSH && !Rescue_Mission.Is_Drop_Pushing());
-        }
-
-        // 3 clean NEAR frames (1 green in corral + VIS_FLAG_DROP_PATH_CLEAR) -> starts closed-gate 0.40 m ramp push
-        // while lifting Pitch_Servo back toward FAR (1310 us)!
-        for (int k = 0; k < 3; ++k) {
-            feed_ha(CAMERA_VIEW_NEAR, VIS_FLAG_DROP_PATH_CLEAR, TARGET_NONE, 0U, 0, 1U);
-            Step(++tm, false);
-        }
-        assert(Rescue_Mission.Get_State() == MISSION_DROP_OPEN_AND_PUSH && Rescue_Mission.Is_Drop_Pushing());
-        assert(Rescue_Mission.Is_Gate_Closed_Cmd() && !Rescue_Mission.Is_Camera_Near_Cmd());
-        for (int k = 0; k < 40; ++k) {
-            Step(++tm, false);
-        }
-        assert(Gate_Servo.Get_Current_Us() == Gate_Closed_Us);
-        assert(Pitch_Servo.Get_Current_Us() > Pitch_Near_Us);
+        assert(Rescue_Mission.Is_Drop_Pushing());
         assert(M2006[0].torque < -0.02f && M2006[1].torque > 0.02f);
-        std::puts("PASS: RTOS BMI088 Heading_Rad wiring drives home runway alignment, near-ramp taper, and closed-gate pre-push near inspection");
+
+        // Complete 0.40 m push -> DROP_BACKOUT_VERIFY Sub 0: hardware interlock lifts Pitch_Servo (>= 1150 us -> 1310 us)
+        // BEFORE Gate_Servo exceeds Gate_Open_Near_Us (1928 us -> 2100 us), then starts right-rear unhook reverse!
+        const float push_rad = 0.42f / (Drive_Wheel_Radius_M * Drive_Odometry_Scale);
+        M2006[0].angle += M2006_Direction[0] * push_rad;
+        M2006[1].angle += M2006_Direction[1] * push_rad;
+        M2006[0].omega = M2006[1].omega = 0.0f;
+        feed_ha(CAMERA_VIEW_NEAR, 0U, TARGET_NONE, 0U, 0, 1U);
+        Step(++tm, false);
+        Step(++tm, false);
+        assert(Rescue_Mission.Get_State() == MISSION_DROP_BACKOUT_VERIFY && Rescue_Mission.Get_Sub_Phase() == 0U);
+        assert(!Rescue_Mission.Is_Gate_Closed_Cmd() && !Rescue_Mission.Is_Camera_Near_Cmd());
+        bool saw_unhook_arc = false;
+        for (int k = 0; k < 700; ++k) {
+            ++tm;
+            if ((k % 40) == 0) { feed_ha(CAMERA_VIEW_FAR, 0U, TARGET_NONE, 0U, 0, 0U); }
+            Step(tm, false);
+            // Servo anti-collision invariant during push->open handoff: never open past 1928 us while pitch < 1150 us.
+            if (Pitch_Servo.Get_Current_Us() < Pitch_Open_Gate_Min_Us) {
+                assert(Gate_Servo.Get_Current_Us() <= Gate_Open_Near_Us);
+            }
+            if (Rescue_Mission.Get_State() == MISSION_DROP_BACKOUT_VERIFY && Rescue_Mission.Get_Sub_Phase() == 1U) {
+                saw_unhook_arc = true;
+                break;
+            }
+        }
+        assert(saw_unhook_arc);
+        assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
+        assert(Pitch_Servo.Get_Current_Us() == Pitch_Far_Us);
+        // Right-rear unhook reverse (v = -0.20 m/s, omega = +0.40 rad/s CCW): nose swings left, tail curves right-rear.
+        assert(Telemetry_Snapshot.cmd_vx_mm_s == -200 && Telemetry_Snapshot.cmd_omega_mrad_s == 400);
+        std::puts("PASS: RTOS BMI088 Heading_Rad wiring drives home runway alignment, direct lowered-head ramp push, interlock open, and right-rear unhook backout");
         return 0;
     }
 

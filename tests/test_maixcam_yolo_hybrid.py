@@ -20,9 +20,12 @@ from maixcam.main import _camera_drain_frames, _effective_drain_frames
 from maixcam.protocol import (
     CAMERA_VIEW_FAR,
     CAMERA_VIEW_TRANSITION,
+    MISSION_APPROACH_HOME,
+    MISSION_APPROACH_TARGET,
     MISSION_DROP_BACKOUT_VERIFY,
     MISSION_DROP_OPEN_AND_PUSH,
     RescueProtocolParser,
+    TARGET_BLACK_CORE,
     TARGET_GREEN_MATERIAL,
     TARGET_ORANGE_CASUALTY,
     TEAM_BLUE,
@@ -779,7 +782,7 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         x1_c, x2_c, aim_c = proc._target_half_bounds(bz_left_clip, TEAM_BLUE, carrying_casualty=True)
         self.assertAlmostEqual(x1_c, 18.0)
         self.assertAlmostEqual(x2_c, 81.0)
-        self.assertAlmostEqual(aim_c, 40.5)  # center of visible CAS half (not 60.75 near right corner!)
+        self.assertAlmostEqual(aim_c, 81.0 - 0.62 * 81.0)  # inward-biased CAS half (keeps zone ~4/5 in frame, away from right outer ramp)
         # If carrying material (left half) while only CAS is visible on left edge, aim at x=0 (turn left) and no match.
         x1_m, x2_m, aim_m = proc._target_half_bounds(bz_left_clip, TEAM_BLUE, carrying_casualty=False)
         self.assertLess(x2_m, x1_m)
@@ -789,10 +792,22 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         bz_right_clip = Blob("blue_zone", 250, 24, 70, 42, 2940, 1.0, from_yolo=True, score=0.84)
         self.assertEqual(resolve_zone_divider_x(250, 320, None, 320), (320.0, "right_clip"))
         _, _, aim_mat = proc._target_half_bounds(bz_right_clip, TEAM_BLUE, carrying_casualty=False)
-        self.assertAlmostEqual(aim_mat, 285.0)  # center of visible MAT half (not 267.5!)
+        self.assertAlmostEqual(aim_mat, 250.0 + 0.62 * 70.0)  # inward-biased MAT half (away from left outer ramp)
         x1_rc, x2_rc, aim_rc = proc._target_half_bounds(bz_right_clip, TEAM_BLUE, carrying_casualty=True)
         self.assertLess(x2_rc, x1_rc)
         self.assertAlmostEqual(aim_rc, 320.0)
+
+        # 2b. Full safe zone with YOLO blackbar (match 200425 drop precheck): aim biases inward (62% from outer edge)
+        #     on both MAT and CAS halves while staying well clear of the 20 mm blackbar margin.
+        bz_full = Blob("blue_zone", 10, 100, 300, 120, 36000, 1.0, from_yolo=True, score=0.88, divider_x=160.0)
+        x1_fm, x2_fm, aim_fm = proc._target_half_bounds(bz_full, TEAM_BLUE, carrying_casualty=False)
+        self.assertAlmostEqual(aim_fm, 10.0 + 0.62 * 150.0)
+        self.assertGreater(aim_fm, 0.5 * (10.0 + 160.0))
+        self.assertLess(aim_fm, x2_fm)
+        x1_fc, x2_fc, aim_fc = proc._target_half_bounds(bz_full, TEAM_BLUE, carrying_casualty=True)
+        self.assertAlmostEqual(aim_fc, 310.0 - 0.62 * 150.0)
+        self.assertLess(aim_fc, 0.5 * (160.0 + 310.0))
+        self.assertGreater(aim_fc, x1_fc)
 
         # 3. Real YOLO blackbar always takes precedence even when edge-clipped.
         self.assertEqual(resolve_zone_divider_x(0, 87, 10.5, 320), (10.5, "yolo"))
@@ -1111,6 +1126,104 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
             aligned_img=oblique_img,
         )
         self.assertTrue(bool(st_far_clear.flags & VIS_FLAG_DROP_CONFIRMED))
+
+    def test_close_target_lock_and_no_extra_black_filter(self) -> None:
+        """Close-range lock prevents far cross-class hijack; black uses standard thresholds with no extra filter."""
+        cfg = RescueVisionConfig(frame_width=320, frame_height=224)
+        proc = RescueVisionProcessor(cfg)
+
+        # 1. Lock a centered close green block (y2=178), then introduce a farther black core (y2=95):
+        #    close-range lock keeps steering on the close green so it isn't shoved into the gate arm.
+        green_close = Blob("green", 142, 118, 47, 60, 2820, 1.0, from_yolo=True, score=0.922)
+        st_init = proc.process(
+            [green_close],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_TARGET,
+        )
+        self.assertEqual(st_init.target_type, TARGET_GREEN_MATERIAL)
+        self.assertEqual(st_init.target_bottom_y, 178)
+
+        real_far_black = Blob("black", 90, 79, 16, 16, 256, 1.0, from_yolo=True, score=0.773)
+        st_locked = proc.process(
+            [green_close, real_far_black],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_TARGET,
+        )
+        self.assertEqual(st_locked.target_type, TARGET_GREEN_MATERIAL)
+        self.assertEqual(st_locked.target_bottom_y, 178)
+
+        # 2. Without a close locked target, black detections above standard yolo_conf_th (0.45) and
+        #    yolo_min_box_pixels (36) pass directly in both FAR and NEAR with no extra black-only filter.
+        proc_fresh = RescueVisionProcessor(cfg)
+        low_score_black = Blob("black", 148, 56, 9, 9, 81, 1.0, from_yolo=True, score=0.504)
+        far_green = Blob("green", 210, 50, 20, 22, 440, 1.0, from_yolo=True, score=0.88)
+        st_far_black = proc_fresh.process(
+            [far_green, low_score_black],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_TARGET,
+        )
+        self.assertEqual(st_far_black.target_type, TARGET_BLACK_CORE)
+
+        near_small_black = Blob("black", 131, 115, 15, 15, 225, 1.0, in_corral=True, in_sweep=False, from_yolo=True, score=0.504)
+        st_near_black = proc_fresh.process(
+            [near_small_black],
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+        )
+        self.assertEqual(st_near_black.corral_black_cnt, 1)
+        self.assertEqual(st_near_black.corral_unknown_cnt, 0)
+
+    def test_inside_safe_zone_frame_cache_avoids_redundant_rgb_crops(self) -> None:
+        """Per-frame zone_inside_cache eliminates 3x redundant RGB pixel scans across planner and target selector."""
+        cfg = RescueVisionConfig(frame_width=320, frame_height=224, camera_hfov_deg=57.0, zone_inside_sat_th=0.25)
+        proc = RescueVisionProcessor(cfg)
+
+        base_img = _FakeRgbImage(320, 224, (205, 205, 205))
+        base_img.fill_rect(45, 70, 225, 115, (185, 42, 48))
+        base_img.fill_rect(40, 185, 235, 14, (88, 36, 118))
+
+        class _CountingImg:
+            def __init__(self, inner: _FakeRgbImage) -> None:
+                self._inner = inner
+                self.crop_calls = 0
+
+            def crop(self, x: int, y: int, w: int, h: int):
+                self.crop_calls += 1
+                return self._inner.crop(x, y, w, h)
+
+        counting_img = _CountingImg(base_img)
+        red_zone = Blob("red_zone", 35, 65, 245, 140, 245 * 140, 1.0, from_yolo=True, score=0.90)
+        inside_g1 = Blob("green", 80, 82, 34, 34, 34 * 34, 1.0, from_yolo=True, score=0.90)
+        inside_o1 = Blob("orange", 185, 86, 34, 34, 34 * 34, 1.0, from_yolo=True, score=0.90)
+        outside_g = Blob("green", 25, 170, 26, 28, 26 * 28, 1.0, from_yolo=True, score=0.88)
+
+        st = proc.process(
+            [red_zone, inside_g1, inside_o1, outside_g],
+            aligned_img=counting_img,
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_RED,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+        )
+        # All 3 blocks (inside_g1, inside_o1, and floor-edge outside_g) overlap red_zone AABB:
+        # 3 block crops (1 each via zone_inside_cache) + 1 floor white-balance crop = 4 total
+        # (without caching this ran 3x per block = 10 crops and thousands of pure-Python pixel iterations).
+        self.assertEqual(counting_img.crop_calls, 4)
+        self.assertTrue(bool(st.flags & VIS_FLAG_TARGET_VALID))
+        self.assertEqual(st.target_type, TARGET_GREEN_MATERIAL)
+        self.assertEqual(st.target_bottom_y, outside_g.y2)
 
 
 if __name__ == "__main__":

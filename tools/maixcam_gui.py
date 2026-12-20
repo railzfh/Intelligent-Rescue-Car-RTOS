@@ -354,6 +354,30 @@ class VisionCanvasWidget(QWidget):
             painter.save()
             painter.setClipRect(rect)
 
+            # 4a0. Solved true 66x36 cm safe-zone polygon, front ramp edge, center divider, and front-edge aim dot
+            zone_quad = ground_plan.get("zone_quad_px") or []
+            if len(zone_quad) >= 3:
+                q_poly = QPolygonF([QPointF(map_x(float(pt[0])), map_y(float(pt[1]))) for pt in zone_quad])
+                painter.setPen(QPen(QColor(0, 255, 255, 215), 1.8, Qt.PenStyle.SolidLine))
+                painter.setBrush(QColor(0, 255, 255, 22))
+                painter.drawPolygon(q_poly)
+            zone_front = ground_plan.get("zone_front_edge_px") or []
+            if len(zone_front) == 2:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor(255, 230, 0, 245), 2.8, Qt.PenStyle.SolidLine))
+                painter.drawLine(
+                    QPointF(map_x(float(zone_front[0][0])), map_y(float(zone_front[0][1]))),
+                    QPointF(map_x(float(zone_front[1][0])), map_y(float(zone_front[1][1]))),
+                )
+            zone_div = ground_plan.get("zone_divider_px") or []
+            if len(zone_div) == 2:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor(255, 165, 0, 225), 1.8, Qt.PenStyle.DashLine))
+                painter.drawLine(
+                    QPointF(map_x(float(zone_div[0][0])), map_y(float(zone_div[0][1]))),
+                    QPointF(map_x(float(zone_div[1][0])), map_y(float(zone_div[1][1]))),
+                )
+
             # 4a. Inflated ground obstacle rings (hard: cyan/red dashed; soft: amber dashed)
             for obs in ground_plan.get("obstacles") or []:
                 edge_px = obs.get("edge_px") or []
@@ -382,6 +406,16 @@ class VisionCanvasWidget(QWidget):
                 painter.setPen(QPen(QColor(132, 255, 0, 235), 2.8, Qt.PenStyle.SolidLine))
                 path_poly = QPolygonF([QPointF(map_x(float(pt[0])), map_y(float(pt[1]))) for pt in path_px])
                 painter.drawPolyline(path_poly)
+
+            # 4b2. Solved true front-edge aim dot (cyan/yellow bullseye)
+            if ground_plan.get("zone_fit_ok"):
+                hm_px = ground_plan.get("home_px")
+                if isinstance(hm_px, (list, tuple)) and len(hm_px) == 2:
+                    hx_pt = map_x(float(hm_px[0]))
+                    hy_pt = map_y(float(hm_px[1]))
+                    painter.setPen(QPen(QColor(15, 23, 42, 235), 1.6))
+                    painter.setBrush(QColor(0, 255, 255, 245))
+                    painter.drawEllipse(QPointF(hx_pt, hy_pt), 5.0, 5.0)
 
             # 4c. Stand-off point marker (magenta diamond)
             so_px = ground_plan.get("standoff_px")
@@ -415,7 +449,10 @@ class VisionCanvasWidget(QWidget):
             plan_err = int(ground_plan.get("planned_home_err_mrad", 0) or 0)
             raw_err = int(ground_plan.get("raw_home_err_mrad", 0) or 0)
             hard_clear = bool(ground_plan.get("hard_clear", True))
-            badge = f"PLAN: {mode} | err {plan_err:+d}mrad (raw {raw_err:+d})"
+            fit_tag = ""
+            if ground_plan.get("zone_fit_ok"):
+                fit_tag = " | FIT+BB" if ground_plan.get("zone_fit_used_bb") else " | FIT"
+            badge = f"PLAN: {mode} | err {plan_err:+d}mrad (raw {raw_err:+d}){fit_tag}"
             badge_font = QFont("Consolas", 9, QFont.Weight.Bold)
             painter.setFont(badge_font)
             badge_w = max(140.0, float(painter.fontMetrics().horizontalAdvance(badge)) + 12.0)
