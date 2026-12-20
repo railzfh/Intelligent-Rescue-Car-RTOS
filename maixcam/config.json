@@ -25,11 +25,11 @@
   "ground_planner_enabled": true,
   "ground_l_front_cm": 19.0,
   "ground_car_width_cm": 23.0,
-  "ground_standoff_cm": 32.0,
+  "ground_standoff_cm": 40.0,
   "ground_hazard_inflate_cm": 22.0,
   "ground_block_inflate_cm": 13.5,
   "ground_opponent_inflate_cm": 32.0,
-  "ground_lookahead_cm": 40.0,
+  "ground_lookahead_cm": 28.0,
   "ground_h_front_px_to_cm": [
     [-0.22510135, -0.39705446, 2008.04524917],
     [-7.57556274, 0.27745197, 1107.96587849],

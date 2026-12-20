@@ -1758,8 +1758,16 @@ int main(int argc, char **argv) {
         assert(Rescue_Mission.Get_State() == MISSION_APPROACH_HOME);
         assert(M2006[0].torque < -0.02f && M2006[1].torque > 0.02f);
 
-        // Reach drop trigger (y2=207 px >= 198 px): enters MISSION_DROP_OPEN_AND_PUSH keeping Gate closed (1513 us)
+        // High spin rate at ramp foot holds SOFT_STOP before latching drop push (prevents inertial overshoot).
+        Yaw_Rate_Rad_S = -0.65f;
+        feed_ha(CAMERA_VIEW_FAR, VIS_FLAG_HOME_VALID, TARGET_NONE, 207U, 0, 0U);
+        Step(++tm, false);
+        assert(Rescue_Mission.Get_State() == MISSION_APPROACH_HOME);
+        Yaw_Rate_Rad_S = 0.0f;
+
+        // Straightened onto ramp normal (within +/-32 deg): enters MISSION_DROP_OPEN_AND_PUSH keeping Gate closed (1513 us)
         // and lowering Pitch_Servo to NEAR (1000 us) for pre-push corral + front-of-gate cyan inspection.
+        Heading_Rad = 3.14159265f + 0.12f;
         feed_ha(CAMERA_VIEW_FAR, VIS_FLAG_HOME_VALID, TARGET_NONE, 207U, 0, 0U);
         Step(++tm, false);
         assert(Rescue_Mission.Get_State() == MISSION_DROP_OPEN_AND_PUSH);

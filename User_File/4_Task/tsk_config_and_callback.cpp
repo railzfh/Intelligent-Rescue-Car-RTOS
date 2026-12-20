@@ -1008,6 +1008,7 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
         (pitch_tracking_prev || (Pitch_Servo.Is_Settled() && (Pitch_Servo.Get_Target_Us() == desired_pitch_us)));
     mission_in.forward_delta_m = ctx.forward_delta_m;
     mission_in.yaw_delta_rad = ctx.yaw_delta_rad;
+    mission_in.yaw_rate_rad_s = (snap.attitude_fresh && std::isfinite(snap.yaw_rate)) ? snap.yaw_rate : 0.0f;
     mission_in.heading_rad = snap.heading;
     mission_in.heading_valid = snap.attitude_fresh && std::isfinite(snap.heading);
     mission_in.motor_feedback_seq[0] = snap.fb_seq[0];

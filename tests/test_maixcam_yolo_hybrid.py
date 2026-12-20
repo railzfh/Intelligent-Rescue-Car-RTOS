@@ -47,7 +47,7 @@ from maixcam.protocol import (
     encode_telemetry,
 )
 from maixcam.ui import TouchUIController, render_touch_overlay
-from maixcam.vision import Blob, RescueVisionProcessor
+from maixcam.vision import Blob, RescueVisionProcessor, resolve_zone_divider_x
 from maixcam.yolo import (
     HybridVisionExtractor,
     MaixYoloAdapter,
@@ -768,6 +768,57 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         near_texts = _render_strings(near=True)
         self.assertFalse(any(t.startswith("bar:") for t, _ in near_texts))
 
+    def test_edge_clipped_zone_missing_blackbar_uses_outer_edge_not_center(self) -> None:
+        """Missing blackbar on a single-edge-clipped safe zone treats visible part as the inner half, not center split."""
+        cfg = RescueVisionConfig()
+        proc = RescueVisionProcessor(cfg)
+
+        # 1. Left-clipped (match 161215 vf=561): x=0..81, blackbar scrolled off left edge -> visible is right (CAS) half.
+        bz_left_clip = Blob("blue_zone", 0, 26, 81, 56, 4536, 1.0, from_yolo=True, score=0.84)
+        self.assertEqual(resolve_zone_divider_x(0, 81, None, 320), (0.0, "left_clip"))
+        x1_c, x2_c, aim_c = proc._target_half_bounds(bz_left_clip, TEAM_BLUE, carrying_casualty=True)
+        self.assertAlmostEqual(x1_c, 18.0)
+        self.assertAlmostEqual(x2_c, 81.0)
+        self.assertAlmostEqual(aim_c, 40.5)  # center of visible CAS half (not 60.75 near right corner!)
+        # If carrying material (left half) while only CAS is visible on left edge, aim at x=0 (turn left) and no match.
+        x1_m, x2_m, aim_m = proc._target_half_bounds(bz_left_clip, TEAM_BLUE, carrying_casualty=False)
+        self.assertLess(x2_m, x1_m)
+        self.assertAlmostEqual(aim_m, 0.0)
+
+        # 2. Right-clipped (match 161215 vf=126): x=250..320, blackbar off right edge -> visible is left (MAT) half.
+        bz_right_clip = Blob("blue_zone", 250, 24, 70, 42, 2940, 1.0, from_yolo=True, score=0.84)
+        self.assertEqual(resolve_zone_divider_x(250, 320, None, 320), (320.0, "right_clip"))
+        _, _, aim_mat = proc._target_half_bounds(bz_right_clip, TEAM_BLUE, carrying_casualty=False)
+        self.assertAlmostEqual(aim_mat, 285.0)  # center of visible MAT half (not 267.5!)
+        x1_rc, x2_rc, aim_rc = proc._target_half_bounds(bz_right_clip, TEAM_BLUE, carrying_casualty=True)
+        self.assertLess(x2_rc, x1_rc)
+        self.assertAlmostEqual(aim_rc, 320.0)
+
+        # 3. Real YOLO blackbar always takes precedence even when edge-clipped.
+        self.assertEqual(resolve_zone_divider_x(0, 87, 10.5, 320), (10.5, "yolo"))
+
+        # 4. Unclipped full zone or full-width close-up (vf=175: 0..305) still falls back to box center.
+        self.assertEqual(resolve_zone_divider_x(60, 240, None, 320), (150.0, "center"))
+        self.assertEqual(resolve_zone_divider_x(0, 305, None, 320), (152.5, "center"))
+
+        # 5. Touch UI overlay hides fake center divider line and labels only the visible half when edge-clipped.
+        ui_ctrl = TouchUIController(width=320, height=224)
+        fake_maix_ui = SimpleNamespace(
+            image=SimpleNamespace(Color=SimpleNamespace(from_rgb=lambda r, g, b: (r, g, b)))
+        )
+        drawn_texts: list[str] = []
+        drawn_lines: list[tuple[int, int, int, int]] = []
+        canvas = SimpleNamespace(
+            draw_rect=lambda *_a, **_k: None,
+            draw_line=lambda x1, y1, x2, y2, **_k: drawn_lines.append((x1, y1, x2, y2)),
+            draw_string=lambda _x, _y, text, **_k: drawn_texts.append(text),
+        )
+        with patch.dict(sys.modules, {"maix": fake_maix_ui}):
+            render_touch_overlay(canvas, ui_ctrl, Telemetry(status_flags=0), blobs=[bz_left_clip], cfg=cfg)
+        self.assertEqual(drawn_lines, [])
+        self.assertIn("CAS", drawn_texts)
+        self.assertNotIn("MAT", drawn_texts)
+
     def test_dual_serial_transport_auto_usb_uart_and_reconnect(self) -> None:
         """Auto mode prefers USB CDC, falls back to UART1, and reconnects on /dev/ttyACM* drop."""
         from maixcam.serial_link import DualSerialTransport
@@ -1024,6 +1075,42 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         )
         self.assertFalse(bool(st_search.flags & VIS_FLAG_DROP_CONFIRMED))
         self.assertEqual(st_search.target_type, TARGET_ORANGE_CASUALTY)
+
+        # 9. Reproduce 152520 DROP #2 (vf=513, 64 deg oblique): near corner of blue_zone stretches
+        #    home.y2 to 211 px while an un-pushed orange block sits on the white floor at y2=158 px (~39 cm).
+        #    Ground-homography residual check MUST catch it (VIS_FLAG_DROP_CONFIRMED == 0) instead of
+        #    dropping it via the old pixel threshold home.y2 - 24 = 187 px!
+        oblique_blue = Blob("blue_zone", 0, 76, 135, 135, 135 * 135, 1.0, from_yolo=True, score=0.77)
+        outside_orange = Blob("orange", 100, 109, 45, 49, 45 * 49, 1.0, from_yolo=True, score=0.92)
+        oblique_img = _FakeRgbImage(320, 224, (205, 205, 205))
+        oblique_img.fill_rect(0, 82, 92, 105, (42, 118, 195))  # slanted blue mat on far left only
+        st_obl_res = proc.process(
+            [oblique_blue, outside_orange],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            carrying_casualty=True,
+            mission_state=MISSION_DROP_BACKOUT_VERIFY,
+            aligned_img=oblique_img,
+        )
+        self.assertFalse(bool(st_obl_res.flags & VIS_FLAG_DROP_CONFIRMED))
+        self.assertEqual(st_obl_res.target_type, TARGET_ORANGE_CASUALTY)
+        self.assertEqual(st_obl_res.target_err_x_mrad, proc.bearing_mrad(outside_orange.cx))
+
+        # Far unrelated orange (> 85 cm away, e.g. y2=70) on the far arena floor must NOT trigger false residual.
+        far_orange = Blob("orange", 150, 50, 20, 20, 400, 1.0, from_yolo=True, score=0.88)
+        st_far_clear = proc.process(
+            [oblique_blue, far_orange],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            carrying_casualty=True,
+            mission_state=MISSION_DROP_BACKOUT_VERIFY,
+            aligned_img=oblique_img,
+        )
+        self.assertTrue(bool(st_far_clear.flags & VIS_FLAG_DROP_CONFIRMED))
 
 
 if __name__ == "__main__":

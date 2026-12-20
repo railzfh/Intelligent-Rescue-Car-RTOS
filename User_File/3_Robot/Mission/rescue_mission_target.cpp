@@ -145,20 +145,28 @@ void Class_Rescue_Mission::Step_Approach_Target(const Struct_Mission_Inputs &in,
         Last_Target_Err_Rad = err_rad;
         Has_Last_Target_Err = true;
 
-        // 每收到新的一帧视觉数据，直接按物块底边像素 target_bottom_y，
-        // 平滑调节俯仰舵机在 [pitch_track_min_us, pitch_track_max_us] (1000..1550 us) 内上下追踪。
+        // 每收到新的一帧视觉数据，直接按物块底边像素 target_bottom_y 与真实帧间隔 dt，
+        // 平滑调节俯仰舵机在 [pitch_track_min_us, pitch_track_max_us] (1000..1310 us) 内追踪（不高于平视基准）。
         // 低于 1150 us 时由任务层防撞联锁自动先将开杆从 2100 us 降至 1928 us，再继续压低至 1000 us 看清整个围框。
+        bool swallowed_jump_to_far = false;
         if (Latest_Vision.target_bottom_y > 0U && Vision_Accept_Counter != Last_Pitch_Track_Accept_Id)
         {
+            const uint32_t dt_ms =
+                (Last_Pitch_Track_Accept_Id != 0U) ? static_cast<uint32_t>(in.now_ms - Last_Pitch_Track_Ms) : 50U;
+            const float dt_s = std::clamp(static_cast<float>(dt_ms) * 0.001f, 0.02f, 0.25f);
             Last_Pitch_Track_Accept_Id = Vision_Accept_Counter;
+            Last_Pitch_Track_Ms = in.now_ms;
+
             const float bottom_y = static_cast<float>(Latest_Vision.target_bottom_y);
             const float err_y = Config.pitch_track_sign * (Config.pitch_target_bottom_y - bottom_y);
             const float abs_err_y = std::fabs(err_y);
             if (abs_err_y > Config.pitch_deadband_px)
             {
+                const float max_step =
+                    std::max(Config.pitch_max_step_us, Config.pitch_max_rate_us_per_s * dt_s);
                 const float step_us = std::clamp(
                     Config.pitch_kp_us_per_px * (abs_err_y - Config.pitch_deadband_px),
-                    1.0f, Config.pitch_max_step_us);
+                    1.0f, max_step);
                 Pitch_Track_Us += (err_y >= 0.0f) ? step_us : -step_us;
                 Pitch_Track_Us = std::clamp(
                     Pitch_Track_Us,
@@ -172,14 +180,58 @@ void Class_Rescue_Mission::Step_Approach_Target(const Struct_Mission_Inputs &in,
                     Config.pitch_track_min_us < static_cast<uint16_t>(Pitch_Track_Low_Zone_Max_Us))
                 {
                     Pitch_Track_Us = std::min(Pitch_Track_Us, Pitch_Track_Low_Zone_Max_Us);
+                    // Wait for the open gate to finish lowering from 2100 -> 1928 us before advancing
+                    // virtual pitch tracking below 1145 us, keeping virtual target synced with real Pitch_Servo.
+                    if (!in.gate_settled)
+                    {
+                        Pitch_Track_Us = Pitch_Track_Low_Zone_Max_Us;
+                    }
                 }
                 Pitch_Track_Target_Us = static_cast<uint16_t>(std::lround(Pitch_Track_Us));
             }
+
+            // 若低头联锁已触发且物块已居中贴近底边后，连续多帧突然跳成远处物块（y2 < 120），
+            // 说明原物块大概率已滑进车头下方围框，立即停稳闭杆验框，避免顶着第 1 块直奔第 2 块。
+            if (Pitch_Track_Low_Zone)
+            {
+                if (Latest_Vision.target_bottom_y >= 195U && abs_err <= Config.approach_forward_err_rad)
+                {
+                    Approach_Saw_Low_Close_Target = true;
+                    Approach_Low_Far_Jump_Frames = 0U;
+                }
+                else if (Approach_Saw_Low_Close_Target && Latest_Vision.target_bottom_y < 120U)
+                {
+                    if (Approach_Low_Far_Jump_Frames < 255U)
+                    {
+                        ++Approach_Low_Far_Jump_Frames;
+                    }
+                    if (Approach_Low_Far_Jump_Frames >= 6U)
+                    {
+                        swallowed_jump_to_far = true;
+                    }
+                }
+                else
+                {
+                    Approach_Low_Far_Jump_Frames = 0U;
+                }
+            }
+        }
+
+        if (swallowed_jump_to_far)
+        {
+            Has_Last_Target_Err = false;
+            Enter_State(MISSION_INSPECT_CORRAL, in.now_ms);
+            Sub_Phase = 1U;
+            Gate_Closed_Cmd = true;
+            Camera_Near_Cmd = true;
+            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            return;
         }
 
         // 只有俯仰已经追低到下限附近（<= 1015 us）且物块贴近画面底边（y2 >= 211 px）并水平居中，
         // 先保持低头与低头开杆位（1928 us）补走一小段进框距离，再停稳放平前杆（1513 us）确认。
         const bool pitch_at_low_limit =
+            in.gate_settled &&
             Pitch_Track_Target_Us <= static_cast<uint16_t>(Config.pitch_track_min_us + 15U);
         if (pitch_at_low_limit &&
             Latest_Vision.target_bottom_y > 0U && Latest_Vision.target_bottom_y >= Config.target_capture_bottom_y &&

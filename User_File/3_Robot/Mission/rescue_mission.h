@@ -72,16 +72,21 @@ struct Struct_Mission_Config
     float target_yaw_sign = 1.0f;              // +1: left-positive bearing -> +omega CCW; flip to -1 if mirrored
     uint16_t pitch_track_init_us = 1310U;      // Starting pitch when entering dynamic vertical tracking
     uint16_t pitch_track_min_us = 1000U;       // Matches Pitch_Near_Us; <1150 us triggers task-layer gate drop to 1928 us
-    uint16_t pitch_track_max_us = 1550U;       // Highest allowed pitch while tracking with gate open
+    uint16_t pitch_track_max_us = 1310U;       // Capped at calibrated FAR (1310 us) to preserve homography & avoid travel debt
     float pitch_target_bottom_y = 130.0f;      // Desired block bottom_y in 224-px frame (keeps block centered)
     float pitch_deadband_px = 18.0f;           // Vertical center deadband (+/-18 px) to prevent nodding
-    float pitch_kp_us_per_px = 0.45f;          // Smooth per-frame pitch step gain
-    float pitch_max_step_us = 18.0f;           // Max pitch change per vision frame (~360 us/s at 20 Hz)
+    float pitch_kp_us_per_px = 1.0f;           // Responsive per-frame pitch step gain
+    float pitch_max_step_us = 38.0f;           // Baseline per-frame step at 20 Hz (~760 us/s)
+    float pitch_max_rate_us_per_s = 760.0f;    // Time-based slew cap so low-FPS vision never throttles pitch tracking
     float pitch_track_sign = 1.0f;             // +1: target above center -> increase pulse (tilt up)
     uint16_t target_capture_bottom_y = 211U;   // Trigger capture creep once target bottom_y >= 211 px (in 224-px frame)
     float capture_creep_distance_m = 0.08f;    // Extra forward creep (8 cm) after target hits bottom edge before closing gate
     float capture_creep_speed_mps = 0.105f;
     uint16_t home_drop_bottom_y = 198U;        // Trigger drop pre-check once home bottom_y >= 198 px (in 224-px frame)
+    float home_drop_max_yaw_rate_rad_s = 0.35f;// Hold soft-stop before drop pre-check if spinning > ~20 deg/s
+    float home_drop_max_oblique_rad = 0.56f;   // ~32 deg max heading offset from entry normal for direct ramp push
+    float home_drop_realign_backout_m = 0.26f; // Straight closed-gate retreat when arriving >32 deg oblique at ramp foot
+    uint8_t home_drop_max_realign_attempts = 2U;// Bounded per-trip oblique realign retries
     float home_align_gain = 0.50f;             // Runway-approach alignment gain from off-normal approach angle
     float home_align_max_bias_rad = 0.30f;     // ~17.2 deg max aim offset (leaves margin inside +/-28.5 deg real 57 deg half-HFOV)
     uint16_t home_align_near_bottom_y = 176U;  // Bias tapers to zero at or below this bottom_y (closer) for visual centering
@@ -136,6 +141,7 @@ struct Struct_Mission_Inputs
     bool camera_settled = false;
     float forward_delta_m = 0.0f;
     float yaw_delta_rad = 0.0f;
+    float yaw_rate_rad_s = 0.0f;
     float heading_rad = 0.0f;
     bool heading_valid = false;
     uint32_t motor_feedback_seq[2] = {};
@@ -292,7 +298,8 @@ private:
     void Step_Back_Out_Separate(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
                                 Struct_Mission_Output &out);
     void Step_Find_Home(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
-    void Step_Approach_Home(const Struct_Mission_Inputs &in, Struct_Mission_Output &out);
+    void Step_Approach_Home(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
+                            Struct_Mission_Output &out);
     void Step_Drop_Open_And_Push(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
                                  Struct_Mission_Output &out);
     void Step_Drop_Backout_Verify(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
@@ -374,6 +381,7 @@ private:
     bool Drop_Precheck_Blocked_With_Valid_Cargo = false;
     float Drop_Precheck_Blocker_Err_Rad = 0.0f;
     uint8_t Drop_Detour_Attempts = 0U;
+    uint8_t Drop_Oblique_Realign_Attempts = 0U;
     float Last_Drop_Detour_Sign = 1.0f;
     float Escape_Sign = 1.0f;
     uint32_t Last_Target_Seen_Ms = 0U;
@@ -385,6 +393,9 @@ private:
     float Pitch_Track_Us = 1310.0f;
     uint16_t Pitch_Track_Target_Us = 1310U;
     uint32_t Last_Pitch_Track_Accept_Id = 0U;
+    uint32_t Last_Pitch_Track_Ms = 0U;
+    bool Approach_Saw_Low_Close_Target = false;
+    uint8_t Approach_Low_Far_Jump_Frames = 0U;
 
     // Recovery budget & cumulative progress watchdog (< 15 s DQ limit).
     uint8_t Consecutive_Escapes = 0U;

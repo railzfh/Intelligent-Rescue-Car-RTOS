@@ -248,7 +248,8 @@ void Class_Rescue_Mission::Step_Find_Home(const Struct_Mission_Inputs &in, Struc
     }
 }
 
-void Class_Rescue_Mission::Step_Approach_Home(const Struct_Mission_Inputs &in, Struct_Mission_Output &out)
+void Class_Rescue_Mission::Step_Approach_Home(const Struct_Mission_Inputs &in, const Struct_Update_Context &ctx,
+                                              Struct_Mission_Output &out)
 {
     Gate_Closed_Cmd = true;
     Camera_Near_Cmd = false;
@@ -289,10 +290,43 @@ void Class_Rescue_Mission::Step_Approach_Home(const Struct_Mission_Inputs &in, S
         }
 
         // 只要对准己方安全区目标半区中心（±10°）且底边像素到达坡前线（>= home_drop_bottom_y），
-        // 保持闭杆（1513 us）并低头近视（1000 us）进入冲坡前复核。
+        // 先过“停稳 + 正对法线”两道防歪推门禁，确认未高速甩头且未严重斜对紫坡外角，
+        // 再保持闭杆（1513 us）并低头近视（1000 us）进入冲坡前复核。
         if (Latest_Vision.home_bottom_y > 0U && Latest_Vision.home_bottom_y >= Config.home_drop_bottom_y &&
             abs_err <= Config.approach_forward_err_rad)
         {
+            // 1. 禁止高速自转扫过瞬间惯性切入冲坡，先刹稳角速度再判定是否真正对准。
+            if (std::isfinite(in.yaw_rate_rad_s) &&
+                std::fabs(in.yaw_rate_rad_s) > Config.home_drop_max_yaw_rate_rad_s)
+            {
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                return;
+            }
+            // 2. 非门口绕角趟次下，车头相对安全区入区法线严重偏斜（> 32° 且在 103° 防反相保护内）且后方有已证清退距时，
+            //    禁止歪推蹭坡角卡履带：闭杆直线退回拉出纵深并回转朝法线，再重新摆正进坡。
+            if (Drop_Detour_Attempts == 0U &&
+                Home_Heading_Valid && in.heading_valid && std::isfinite(in.heading_rad) &&
+                Drop_Oblique_Realign_Attempts < Config.home_drop_max_realign_attempts)
+            {
+                const float oblique_err = Wrap_Angle_Rad(in.heading_rad - Home_Entry_Heading_Rad);
+                const float abs_oblique = std::fabs(oblique_err);
+                if (abs_oblique > Config.home_drop_max_oblique_rad && abs_oblique <= Home_Align_Max_Alpha_Rad)
+                {
+                    const float rev_m = Available_Reverse_M(
+                        ctx.vision_fresh, ctx.rear_sensor_clear, ctx.opponent_alert,
+                        std::fabs(Config.home_drop_realign_backout_m));
+                    if (rev_m >= Config.min_proven_reverse_m)
+                    {
+                        ++Drop_Oblique_Realign_Attempts;
+                        const float turn_sign = (oblique_err < 0.0f) ? 1.0f : -1.0f;
+                        const float turn_rad = std::clamp(0.65f * abs_oblique, 0.25f, 0.70f);
+                        Has_Last_Target_Err = false;
+                        Camera_Near_Cmd = false;
+                        Start_Escape(in, rev_m, out, true, turn_sign, turn_rad);
+                        return;
+                    }
+                }
+            }
             Has_Last_Target_Err = false;
             Gate_Closed_Cmd = true;
             Camera_Near_Cmd = true;
@@ -602,6 +636,7 @@ void Class_Rescue_Mission::Step_Drop_Backout_Verify(const Struct_Mission_Inputs 
                     Delivered_Orange = static_cast<uint8_t>(Delivered_Orange + Cargo_Orange);
                     Clear_Cargo();
                     Reset_Drop_Recovery();
+                    Drop_Oblique_Realign_Attempts = 0U;
                     Record_Progress(in.now_ms, true);
                     Has_Last_Target_Err = false;
                     Start_Drop_Turn_Away(in, out);

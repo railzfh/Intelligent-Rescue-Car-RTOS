@@ -482,6 +482,9 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
         Pitch_Track_Us = static_cast<float>(Config.pitch_track_init_us);
         Pitch_Track_Target_Us = Config.pitch_track_init_us;
         Last_Pitch_Track_Accept_Id = 0U;
+        Last_Pitch_Track_Ms = now_ms;
+        Approach_Saw_Low_Close_Target = false;
+        Approach_Low_Far_Jump_Frames = 0U;
     }
     else
     {
@@ -489,6 +492,9 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
         Pitch_Track_Low_Zone = false;
         Pitch_Track_Us = static_cast<float>(Config.pitch_track_init_us);
         Pitch_Track_Target_Us = Config.pitch_track_init_us;
+        Last_Pitch_Track_Ms = 0U;
+        Approach_Saw_Low_Close_Target = false;
+        Approach_Low_Far_Jump_Frames = 0U;
     }
     if (next != MISSION_APPROACH_HOME)
     {
@@ -497,6 +503,7 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     if (next == MISSION_PRE_MATCH || next == MISSION_SEARCH_TARGET || next == MISSION_INSPECT_CORRAL)
     {
         Drop_Detour_Attempts = 0U;
+        Drop_Oblique_Realign_Attempts = 0U;
     }
     if (next == MISSION_PRE_MATCH || next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP ||
         next == MISSION_SEARCH_TARGET || next == MISSION_INSPECT_CORRAL || next == MISSION_DROP_OPEN_AND_PUSH)

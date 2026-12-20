@@ -292,6 +292,71 @@ static void Test_Velocity_Imu_Yaw_Rate_PI_Tracks_Under_Slip()
     assert(remote_chassis.Get_Angular_Speed_Rad_S(r_speed) < 0.60f);
 }
 
+static void Test_Ramp_Anti_Windup_And_Distance_Heading_Authority()
+{
+    Struct_Chassis_Config fast_cfg = Default_Config;
+    fast_cfg.max_wheel_rad_s = 7.854f; // 75 rpm
+    fast_cfg.wheel_ramp_rad_s2 = 15.708f;
+
+    // 1. Real arena floor where imu_w ≈ 1.08 * wheel_w: ramp-phase anti-windup must suppress startup
+    //    overshoot (< 1.06 rad/s for cmd=0.95) and negative integral trim must settle to 0.95 rad/s.
+    {
+        Class_Chassis_Drive chassis(fast_cfg, 40.0f, 40.0f);
+        std::array<float, 2> angle{};
+        std::array<float, 2> speed{};
+        float yaw_rate = 0.0f;
+        float peak_yaw_rate = 0.0f;
+        assert(chassis.Set_Velocity(0.0f, 0.95f, speed, 0U));
+        for (uint32_t ms = 1U; ms <= 2000U; ++ms)
+        {
+            const auto torque = chassis.Update(angle, speed, 0.0f, yaw_rate, ms, false);
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                angle[i] += speed[i] * 0.001f;
+                speed[i] += 40.0f * torque[i] * 0.001f;
+            }
+            yaw_rate = 1.08f * chassis.Get_Angular_Speed_Rad_S(speed);
+            if (yaw_rate > peak_yaw_rate)
+            {
+                peak_yaw_rate = yaw_rate;
+            }
+        }
+        assert(peak_yaw_rate < 1.06f);
+        assert(std::fabs(yaw_rate - 0.95f) < 0.03f);
+    }
+
+    // 2. Asymmetric purple-ramp lateral yaw disturbance during 0.40 m drop push (CHASSIS_MODE_DISTANCE):
+    //    widened corr_limit (1.8 rad/s -> +/-427 mrad/s) holds heading well below 0.60 rad abort limit.
+    {
+        Class_Chassis_Drive chassis(fast_cfg, 40.0f, 40.0f);
+        std::array<float, 2> angle{};
+        std::array<float, 2> speed{};
+        float heading = 0.0f;
+        float yaw_rate = 0.0f;
+        float max_abs_heading = 0.0f;
+        assert(chassis.Start_Distance(0.40f, 0.165f, angle, speed, heading, 0U, 8000U));
+        for (uint32_t ms = 1U; ms < 8000U && chassis.Is_Active(); ++ms)
+        {
+            const auto torque = chassis.Update(angle, speed, heading, yaw_rate, ms, false);
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                angle[i] += speed[i] * 0.001f;
+                speed[i] += 40.0f * torque[i] * 0.001f;
+            }
+            // Inject -0.32 rad/s external rightward slip disturbance while climbing ramp (exceeds old 0.214 limit).
+            const float dist_rad_s = (ms >= 400U && ms <= 1800U) ? -0.32f : 0.0f;
+            yaw_rate = chassis.Get_Angular_Speed_Rad_S(speed) + dist_rad_s;
+            heading += yaw_rate * 0.001f;
+            if (std::fabs(heading) > max_abs_heading)
+            {
+                max_abs_heading = std::fabs(heading);
+            }
+        }
+        assert(chassis.Is_Motion_Done() && !chassis.Is_Motion_Aborted());
+        assert(max_abs_heading < 0.30f);
+    }
+}
+
 int main()
 {
     Test_Twist_Signs_And_Curvature_Scaling();
@@ -299,5 +364,6 @@ int main()
     Test_Closed_Loop_Turn_Left_And_Right();
     Test_Stall_Detection_And_Nan_Safety();
     Test_Velocity_Imu_Yaw_Rate_PI_Tracks_Under_Slip();
-    std::puts("PASS: chassis twist, IMU yaw-rate PI under slip, signed distance, closed-loop turn, stall detection, mode-switch reset, NaN guards");
+    Test_Ramp_Anti_Windup_And_Distance_Heading_Authority();
+    std::puts("PASS: chassis twist, IMU yaw-rate PI under slip & anti-windup, signed distance ramp authority, closed-loop turn, stall detection, mode-switch reset, NaN guards");
 }

@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from maixcam.vision import resolve_zone_divider_x
 from tools.maixcam_client import (
     DISCOVERY_UDP_PORT,
     MaixClientError,
@@ -326,11 +327,7 @@ class VisionCanvasWidget(QWidget):
                     painter.setBrush(Qt.BrushStyle.NoBrush)
 
             if self._show_divider and (not near_active) and lbl in ("red_zone", "blue_zone"):
-                div_x = b.get("divider_x")
-                div_px = map_x(float(div_x) if div_x is not None else float(b.get("cx", bx + 0.5 * bw)))
-                div_col = QColor(255, 193, 7) if div_x is not None else QColor(255, 255, 255, 180)
-                painter.setPen(QPen(div_col, 2.0 if div_x is not None else 1.2, Qt.PenStyle.SolidLine))
-                painter.drawLine(QPointF(div_px, r.top()), QPointF(div_px, r.bottom()))
+                div_val, div_mode = resolve_zone_divider_x(bx, bx + bw, b.get("divider_x"), int(fw))
                 mat_left = bool(
                     cam.get("material_half_on_left_red", True)
                     if lbl == "red_zone"
@@ -338,9 +335,18 @@ class VisionCanvasWidget(QWidget):
                 )
                 left_lbl, right_lbl = ("MAT", "CAS") if mat_left else ("CAS", "MAT")
                 mid_y = r.top() + 0.5 * r.height()
-                painter.setPen(QColor(255, 255, 255))
-                painter.drawText(QPointF(0.5 * (r.left() + div_px) - 12.0, mid_y), left_lbl)
-                painter.drawText(QPointF(0.5 * (div_px + r.right()) - 12.0, mid_y), right_lbl)
+                if div_mode in ("left_clip", "right_clip"):
+                    only_lbl = right_lbl if div_mode == "left_clip" else left_lbl
+                    painter.setPen(QColor(255, 255, 255))
+                    painter.drawText(QPointF(0.5 * (r.left() + r.right()) - 12.0, mid_y), only_lbl)
+                else:
+                    div_px = map_x(div_val)
+                    div_col = QColor(255, 193, 7) if div_mode == "yolo" else QColor(255, 255, 255, 180)
+                    painter.setPen(QPen(div_col, 2.0 if div_mode == "yolo" else 1.2, Qt.PenStyle.SolidLine))
+                    painter.drawLine(QPointF(div_px, r.top()), QPointF(div_px, r.bottom()))
+                    painter.setPen(QColor(255, 255, 255))
+                    painter.drawText(QPointF(0.5 * (r.left() + div_px) - 12.0, mid_y), left_lbl)
+                    painter.drawText(QPointF(0.5 * (div_px + r.right()) - 12.0, mid_y), right_lbl)
 
         # 4. FAR-view ground-plane homography local path plan overlay
         ground_plan = self._meta.get("ground_plan")

@@ -17,6 +17,9 @@ from maixcam.protocol import (
     CAMERA_VIEW_FAR,
     CAMERA_VIEW_NEAR,
     MISSION_APPROACH_HOME,
+    MISSION_APPROACH_TARGET,
+    MISSION_BACK_OUT_SEPARATE,
+    MISSION_FIND_HOME,
     MISSION_PRE_MATCH,
     TEAM_BLUE,
     TEAM_RED,
@@ -667,6 +670,222 @@ class GroundPlannerTest(unittest.TestCase):
         )
         self.assertTrue(st_l.flags & VIS_FLAG_HOME_PLANNED)
         self.assertFalse(st_l.flags & VIS_FLAG_HOME_RAW_RIGHT)
+
+    def test_state_gating_and_lazy_overlay_materialization(self) -> None:
+        """Planner skips non-home states to save SG2002 CPU and lazily populates GUI overlay on demand."""
+        home = _make_home_at_cm(self.cfg, 95.0, 0.0, label="blue_zone")
+        cyan = _make_block_at_cm(self.cfg, "cyan", 52.0, 0.0)
+
+        # Non-home states (APPROACH_TARGET / BACK_OUT_SEPARATE) must skip ground planning while keeping raw home_valid.
+        for skip_state in (MISSION_APPROACH_TARGET, MISSION_BACK_OUT_SEPARATE):
+            st_skip = self.proc.process(
+                [home, cyan],
+                camera_near_cmd=False,
+                camera_settled=True,
+                team=TEAM_BLUE,
+                first_green_unlocked=True,
+                mission_state=skip_state,
+                build_plan_overlay=False,
+            )
+            self.assertTrue(st_skip.flags & VIS_FLAG_HOME_VALID)
+            self.assertFalse(st_skip.flags & VIS_FLAG_HOME_PLANNED)
+            self.assertIsNone(self.proc.last_ground_plan)
+
+        # FIND_HOME / APPROACH_HOME with build_plan_overlay=False computes detour but defers heavy pixel rings.
+        st_lazy = self.proc.process(
+            [home, cyan],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_FIND_HOME,
+            build_plan_overlay=False,
+        )
+        self.assertTrue(st_lazy.flags & VIS_FLAG_HOME_PLANNED)
+        plan = self.proc.last_ground_plan
+        assert plan is not None
+        self.assertEqual(plan["path_px"], [])
+        self.assertEqual(plan["obstacles"][0]["edge_px"], [])
+
+        # Calling serialize_frame_meta lazily materializes full path_px and obstacle edge_px for GUI/blackbox.
+        ui = TouchUIController(480, 640)
+        tel = Telemetry(
+            team=TEAM_BLUE,
+            mission_state=MISSION_FIND_HOME,
+            status_flags=TEL_FLAG_CAMERA_SETTLED | TEL_FLAG_GATE_CLOSED | TEL_FLAG_GATE_SETTLED,
+        )
+        meta = serialize_frame_meta(
+            uptime_ms=2000,
+            fps=20.0,
+            backend_tag="YOLO",
+            link_tag="USB",
+            serial_device="/dev/ttyACM0",
+            cfg=self.cfg,
+            telemetry=tel,
+            vision_state=st_lazy,
+            blobs=[home, cyan],
+            ui=ui,
+            light_mode="auto",
+            light_on=False,
+            light_available=True,
+            processor=self.proc,
+        )
+        self.assertGreaterEqual(len(meta["ground_plan"]["path_px"]), 2)
+        self.assertGreaterEqual(len(meta["ground_plan"]["obstacles"][0]["edge_px"]), 8)
+
+    def test_direct_path_matches_steering_visible_lookahead_and_no_close_sideways_hook(self) -> None:
+        """Reproduce 152520 vf=251/255 (GUI vs steer mismatch) and vf=470 (close-range -545 mrad hook)."""
+        # Latch BLUE Z4 launch yaw = +36.6 deg -> home_entry_yaw = -143.4 deg.
+        self.proc.process(
+            [],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_PRE_MATCH,
+            start_zone=4,
+            yaw_cdeg=3660,
+            config_locked=False,
+        )
+        self.proc.process(
+            [],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=3660,
+            config_locked=True,
+        )
+
+        # Case 1 (152520 vf=251): clear far oblique approach (127 cm, +13 cm left, yaw=-166.2 deg).
+        # Steering MUST exactly match Pure Pursuit lookahead (no hidden Stanley divergence), and
+        # lookahead_px must remain visible inside the 224 px camera frame.
+        home_far = _make_home_at_cm(self.cfg, 127.0, 13.0, label="blue_zone")
+        st_far = self.proc.process(
+            [home_far],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=-16620,
+            config_locked=True,
+        )
+        plan_far = self.proc.last_ground_plan
+        assert plan_far is not None
+        self.assertEqual(plan_far["mode"], "direct")
+        lx, ly = plan_far["lookahead_cm"]
+        pp_mrad = int(round(math.atan2(ly, lx + self.cfg.ground_l_front_cm) * 1000.0))
+        self.assertLessEqual(abs(st_far.home_err_x_mrad - pp_mrad), 2)
+        self.assertIsNotNone(plan_far["lookahead_px"])
+        self.assertLessEqual(plan_far["lookahead_px"][1], float(self.cfg.frame_height))
+
+        # Case 2 (152520 vf=470): close post-detour oblique approach (39.3 cm, -10.2 cm, yaw=-170.1 deg).
+        # Standoff taper + angle clamp must prevent the -545 mrad sideways hook and stay inside rolling cone.
+        home_close = _make_home_at_cm(self.cfg, 39.3, -10.2, label="blue_zone")
+        st_close = self.proc.process(
+            [home_close],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=-17010,
+            config_locked=True,
+        )
+        plan_close = self.proc.last_ground_plan
+        assert plan_close is not None
+        self.assertGreater(st_close.home_err_x_mrad, -300)
+        hx_c = plan_close["home_cm"][0]
+        l_steer_c = self.cfg.ground_l_front_cm * max(0.0, min(1.0, (hx_c - 25.0) / 30.0))
+        self.assertLessEqual(
+            abs(
+                st_close.home_err_x_mrad
+                - int(round(math.atan2(plan_close["lookahead_cm"][1], plan_close["lookahead_cm"][0] + l_steer_c) * 1000.0))
+            ),
+            2,
+        )
+
+    def test_172543_no_close_spin_trap_no_aligned_overshoot_and_near_steer_authority(self) -> None:
+        """Reproduce 172543 vf=128 (spin trap), vf=503 (over-steer), and vf=535 (close-range attenuation)."""
+        # Latch BLUE Z4 launch yaw = -17.16 deg -> home_entry_yaw = +162.84 deg.
+        self.proc.process(
+            [],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_PRE_MATCH,
+            start_zone=4,
+            yaw_cdeg=-1716,
+            config_locked=False,
+        )
+        self.proc.process(
+            [],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=-1716,
+            config_locked=True,
+        )
+
+        # Case 1 (172543 vf=128): hx=41.5, hy=-15.3, yaw=137.8 deg (theta_in=+25 deg), blackbar visible.
+        # Direct steering MUST stay inside STM32 320 mrad forward rolling cone so vx never drops to 0.
+        h128 = _make_home_at_cm(self.cfg, 41.5, -15.3, label="blue_zone")
+        home_128 = Blob(h128.label, h128.x, h128.y, h128.w, h128.h, h128.pixels, from_yolo=True, score=0.95, divider_x=h128.cx)
+        st_128 = self.proc.process(
+            [home_128],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=13780,
+            config_locked=True,
+        )
+        self.assertGreater(st_128.home_err_x_mrad, -310)
+        self.assertLess(st_128.home_err_x_mrad, -150)
+
+        # Case 2 (172543 vf=503): hx=83.3, hy=-7.3, yaw=157.6 deg (theta_in=+5.3 deg).
+        # Without aggressive 0.35*e_lat lead, steering gently trims right (>-165 mrad, not -210 mrad).
+        home_503 = _make_home_at_cm(self.cfg, 83.3, -7.3, label="blue_zone")
+        st_503 = self.proc.process(
+            [home_503],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=15760,
+            config_locked=True,
+        )
+        self.assertGreater(st_503.home_err_x_mrad, -165)
+        self.assertLess(st_503.home_err_x_mrad, -90)
+
+        # Case 3 (172543 vf=535): hx=30.4, hy=+5.4, yaw=156.8 deg.
+        # Close-range l_steer taper preserves full centering authority (~+157 mrad, not +105 mrad).
+        home_535 = _make_home_at_cm(self.cfg, 30.4, 5.4, label="blue_zone")
+        st_535 = self.proc.process(
+            [home_535],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=15680,
+            config_locked=True,
+        )
+        self.assertGreaterEqual(st_535.home_err_x_mrad, 145)
 
 
 if __name__ == "__main__":

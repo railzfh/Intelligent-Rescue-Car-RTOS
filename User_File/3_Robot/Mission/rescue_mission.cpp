@@ -554,7 +554,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         Step_Find_Home(in, out);
         break;
     case MISSION_APPROACH_HOME:
-        Step_Approach_Home(in, out);
+        Step_Approach_Home(in, ctx, out);
         break;
     case MISSION_DROP_OPEN_AND_PUSH:
         Step_Drop_Open_And_Push(in, ctx, out);

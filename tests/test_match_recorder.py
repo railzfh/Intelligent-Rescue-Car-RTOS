@@ -555,6 +555,101 @@ print("GUI_REC_LIFECYCLE_OK")
             self.assertEqual(len(jpgs), 1)
             self.assertEqual(jpgs[0].read_bytes(), _FAKE_JPEG)
 
+    def test_stale_old_match_filter_extra_20hz_fields_and_per_source_event_dedup(self) -> None:
+        if importlib.util.find_spec("cv2") is None or importlib.util.find_spec("numpy") is None:
+            self.skipTest("cv2 or numpy not installed")
+        import csv
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp)
+            rec = MatchVideoRecorder(vdir, max_videos=10, fps=5.0, frame_size=(320, 240))
+            start_meta = {
+                "telemetry": {
+                    "team": 2,
+                    "team_name": "BLUE",
+                    "start_zone": 4,
+                    "uptime_ms": 912400,
+                    "match_elapsed_ms": 200,
+                    "mission_state": 2,
+                }
+            }
+            mp4_path = rec.start(start_meta, now_monotonic=10.0)
+            rec.write_bgr_frame(np.zeros((240, 320, 3), dtype=np.uint8), meta=start_meta, now_monotonic=10.0)
+
+            # Stale rows from 5-min-earlier match (uptime_ms < 912200 - 250) must be dropped;
+            # current match row with new battery_mv / target_type / corral_b/o/u fields must be kept.
+            written = rec.write_telemetry_samples(
+                [
+                    {"seq": 100, "uptime_ms": 892799, "match_elapsed_ms": 25946, "mission_state": 13},
+                    {
+                        "seq": 101,
+                        "uptime_ms": 912200,
+                        "match_elapsed_ms": 14,
+                        "mission_state": 2,
+                        "battery_mv": 22030,
+                        "target_type": 3,
+                        "corral_g": 0,
+                        "corral_b": 1,
+                        "corral_o": 1,
+                        "corral_c": 0,
+                        "corral_u": 2,
+                    },
+                ]
+            )
+            self.assertEqual(written, 1)
+
+            # Earlier pc_snapshot MUST NOT block a subsequent device capture for the same reason!
+            pc_ev = rec.save_event_image(
+                reason="enter_separate",
+                image_bytes=_FAKE_JPEG,
+                match_elapsed_ms=19764,
+                source="pc_snapshot",
+            )
+            self.assertIsNotNone(pc_ev)
+            dev_ev = rec.save_event_image(
+                reason="enter_separate",
+                image_bytes=_FAKE_JPEG,
+                match_elapsed_ms=19714,
+                source="device",
+                event_seq=2,
+            )
+            self.assertIsNotNone(dev_ev)
+            # Once device capture exists within 1 s, redundant pc_snapshot is suppressed.
+            pc_dup = rec.save_event_image(
+                reason="enter_separate",
+                image_bytes=_FAKE_JPEG,
+                match_elapsed_ms=19900,
+                source="pc_snapshot",
+            )
+            self.assertIsNone(pc_dup)
+
+            summary = rec.stop(
+                timeline_rows=[
+                    {"seq": 10, "uptime_ms": 596699, "match_elapsed_ms": 4233, "mission_state_name": "SEARCH"},
+                    {"seq": 14, "uptime_ms": 912199, "match_elapsed_ms": 14, "mission_state_name": "CROSS_BUMPS"},
+                ],
+                now_monotonic=11.0,
+            )
+            assert summary is not None
+            self.assertEqual(summary["tel20hz_rows"], 1)
+            self.assertEqual(summary["timeline_rows"], 1)
+            self.assertEqual(summary["events_saved"], 2)
+
+            with open(vdir / f"{mp4_path.stem}_telemetry20hz.csv", encoding="utf-8-sig") as fp:
+                tel_rows = list(csv.DictReader(fp))
+            self.assertEqual(len(tel_rows), 1)
+            self.assertEqual(tel_rows[0]["battery_mv"], "22030")
+            self.assertEqual(tel_rows[0]["target_type"], "3")
+            self.assertEqual(tel_rows[0]["corral_b"], "1")
+            self.assertEqual(tel_rows[0]["corral_o"], "1")
+            self.assertEqual(tel_rows[0]["corral_u"], "2")
+
+            with open(vdir / f"{mp4_path.stem}_timeline.csv", encoding="utf-8-sig") as fp:
+                tl_rows = list(csv.DictReader(fp))
+            self.assertEqual(len(tl_rows), 1)
+            self.assertEqual(tl_rows[0]["seq"], "14")
+
 
 if __name__ == "__main__":
     unittest.main()

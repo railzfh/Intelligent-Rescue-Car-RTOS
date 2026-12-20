@@ -360,6 +360,7 @@ def _empty_vision_summary() -> Dict[str, Any]:
     return {
         "vis_seq": 0,
         "vis_view": "TR",
+        "target_type": 0,
         "corral_g": 0,
         "corral_b": 0,
         "corral_o": 0,
@@ -386,6 +387,7 @@ def build_vision_summary(
         vis_seq = int(vision_state.get("frame_seq", 0) or 0)
         cam_view = int(vision_state.get("camera_view", 0) or 0)
         vis_view = str(vision_state.get("camera_view_name") or _VIEW_NAMES.get(cam_view, str(cam_view)))
+        target_type = int(vision_state.get("target_type", 0) or 0)
         corral_g = int(vision_state.get("corral_green_cnt", 0) or 0)
         corral_b = int(vision_state.get("corral_black_cnt", 0) or 0)
         corral_o = int(vision_state.get("corral_orange_cnt", 0) or 0)
@@ -399,6 +401,7 @@ def build_vision_summary(
     else:
         vis_seq = int(vision_state.frame_seq)
         vis_view = _VIEW_NAMES.get(int(vision_state.camera_view), str(vision_state.camera_view))
+        target_type = int(vision_state.target_type)
         corral_g = int(vision_state.corral_green_cnt)
         corral_b = int(vision_state.corral_black_cnt)
         corral_o = int(vision_state.corral_orange_cnt)
@@ -423,6 +426,7 @@ def build_vision_summary(
     return {
         "vis_seq": vis_seq,
         "vis_view": vis_view,
+        "target_type": target_type,
         "corral_g": corral_g,
         "corral_b": corral_b,
         "corral_o": corral_o,
@@ -645,7 +649,11 @@ def serialize_frame_meta(
             "bench_camera_near": bool(ui.bench_camera_near),
         },
         "blobs": blob_items,
-        "ground_plan": getattr(processor, "last_ground_plan", None),
+        "ground_plan": (
+            processor.materialize_ground_plan_overlay()
+            if hasattr(processor, "materialize_ground_plan_overlay")
+            else getattr(processor, "last_ground_plan", None)
+        ),
     }
 
 
@@ -1317,17 +1325,22 @@ class MaixDebugServer:
                     "stall_counter_ms": int(tel.stall_counter_ms),
                     "yaw_deg": yaw_deg,
                     "pitch_target_us": int(tel.pitch_target_us),
+                    "battery_mv": int(tel.battery_mv),
                     "status_flags": int(tel.status_flags),
                     "fault_flags": int(tel.fault_flags),
                     "vis_seq": int(vis["vis_seq"]),
                     "vis_view": str(vis["vis_view"]),
+                    "target_type": int(vis.get("target_type", 0)),
                     "raw_home_err_mrad": int(vis["raw_home_err_mrad"]),
                     "home_err_mrad": int(vis["home_err_mrad"]),
                     "home_bottom_y": int(vis["home_bottom_y"]),
                     "target_err_mrad": int(vis["target_err_mrad"]),
                     "target_bottom_y": int(vis["target_bottom_y"]),
                     "corral_g": int(vis["corral_g"]),
+                    "corral_b": int(vis["corral_b"]),
+                    "corral_o": int(vis["corral_o"]),
                     "corral_c": int(vis["corral_c"]),
+                    "corral_u": int(vis["corral_u"]),
                     "plan_mode": str(vis["plan_mode"]),
                     "vis_flags": int(vis["vis_flags"]),
                 }

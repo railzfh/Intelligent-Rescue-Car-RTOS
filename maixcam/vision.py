@@ -15,9 +15,14 @@ from .protocol import (
     CAMERA_VIEW_FAR,
     CAMERA_VIEW_NEAR,
     CAMERA_VIEW_TRANSITION,
+    MISSION_APPROACH_HOME,
+    MISSION_APPROACH_TARGET,
+    MISSION_BENCH_STRAIGHT,
     MISSION_DROP_BACKOUT_VERIFY,
     MISSION_DROP_OPEN_AND_PUSH,
+    MISSION_FIND_HOME,
     MISSION_PRE_MATCH,
+    MISSION_SEARCH_TARGET,
     TARGET_BLACK_CORE,
     TARGET_CYAN_HAZARD,
     TARGET_GREEN_MATERIAL,
@@ -197,23 +202,64 @@ def _seg_point_dist(ax: float, ay: float, bx: float, by: float, ox: float, oy: f
 def _polyline_penetration(
     pts: Sequence[Tuple[float, float]],
     obstacles: Sequence[Tuple[float, float, float, str, bool]],
+    max_hard_pen: Optional[float] = None,
 ) -> Tuple[float, float]:
     """Return total (hard_penetration_cm, soft_penetration_cm) across all obstacle circles."""
     hard_pen = 0.0
     soft_pen = 0.0
     n_seg = len(pts) - 1
+    segs = []
+    for i in range(n_seg):
+        ax, ay = pts[i]
+        bx, by = pts[i + 1]
+        abx = bx - ax
+        aby = by - ay
+        ab2 = abx * abx + aby * aby
+        segs.append(
+            (
+                ax,
+                ay,
+                abx,
+                aby,
+                ab2,
+                ax if ax < bx else bx,
+                bx if ax < bx else ax,
+                ay if ay < by else by,
+                by if ay < by else ay,
+            )
+        )
+    sqrt = math.sqrt
     for ox, oy, r_cm, _kind, is_hard in obstacles:
-        max_pen = 0.0
-        for i in range(n_seg):
-            d = _seg_point_dist(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], ox, oy)
-            pen = r_cm - d
-            if pen > max_pen:
-                max_pen = pen
-        if max_pen > 0.0:
-            if is_hard:
-                hard_pen += max_pen
+        r2 = r_cm * r_cm
+        min_d2 = r2
+        for ax, ay, abx, aby, ab2, min_x, max_x, min_y, max_y in segs:
+            if ox < min_x - r_cm or ox > max_x + r_cm or oy < min_y - r_cm or oy > max_y + r_cm:
+                continue
+            if ab2 <= 1e-9:
+                dx = ox - ax
+                dy = oy - ay
             else:
-                soft_pen += max_pen
+                t = ((ox - ax) * abx + (oy - ay) * aby) / ab2
+                if t <= 0.0:
+                    dx = ox - ax
+                    dy = oy - ay
+                elif t >= 1.0:
+                    dx = ox - (ax + abx)
+                    dy = oy - (ay + aby)
+                else:
+                    dx = ox - (ax + t * abx)
+                    dy = oy - (ay + t * aby)
+            d2 = dx * dx + dy * dy
+            if d2 < min_d2:
+                min_d2 = d2
+        if min_d2 < r2:
+            pen = r_cm - sqrt(min_d2)
+            if is_hard:
+                hard_pen += pen
+                if max_hard_pen is not None and hard_pen > max_hard_pen:
+                    return hard_pen, soft_pen
+            else:
+                soft_pen += pen
     return hard_pen, soft_pen
 
 
@@ -256,8 +302,9 @@ def _safe_pure_pursuit_lookahead(
     lookahead_cm: float,
     is_detour: bool,
 ) -> Tuple[float, float]:
-    """Compute lookahead point; during detours tighten lookahead so chord never clips hard obstacles."""
-    l_eff = min(lookahead_cm, 26.0) if is_detour else lookahead_cm
+    """Compute lookahead point; tighten lookahead only when chord would clip a hard obstacle."""
+    _ = is_detour
+    l_eff = lookahead_cm
     lx, ly = _pure_pursuit_lookahead(pts, l_eff)
     hard_obs = [o for o in obstacles if o[4]]
     if not hard_obs:
@@ -265,7 +312,7 @@ def _safe_pure_pursuit_lookahead(
     hp, _ = _polyline_penetration([(0.0, 0.0), (lx, ly)], hard_obs)
     if hp <= 1e-6:
         return lx, ly
-    for l_try in (22.0, 18.0, 14.0, 10.0):
+    for l_try in (24.0, 20.0, 16.0, 12.0):
         if l_try >= l_eff:
             continue
         tx, ty = _pure_pursuit_lookahead(pts, l_try)
@@ -342,6 +389,45 @@ def _project_circle_ring_px(
     return ring
 
 
+_GROUND_PLANNER_STATES = frozenset(
+    {
+        MISSION_PRE_MATCH,
+        MISSION_BENCH_STRAIGHT,
+        MISSION_FIND_HOME,
+        MISSION_APPROACH_HOME,
+    }
+)
+_TARGET_LOCK_STATES = frozenset({MISSION_SEARCH_TARGET, MISSION_APPROACH_TARGET})
+_TARGET_HAZARD_CLEARANCE_CM = 20.0
+_TARGET_HAZARD_MIN_SCORE = 0.45
+_TARGET_LOCK_RADIUS_PX = 60.0
+_TARGET_LOCK_BONUS_PX = 50.0
+_GROUND_CORRIDOR_CAND_MARGIN_CM = 35.0
+_GROUND_STANDOFF_MAX_STEER_NEAR_RAD = 0.26
+_GROUND_STANDOFF_MAX_STEER_FAR_RAD = 0.28
+_RESIDUAL_MAX_DX_CM = 85.0
+_RESIDUAL_MAX_ABS_DY_CM = 45.0
+
+
+def resolve_zone_divider_x(
+    x1: float,
+    x2: float,
+    divider_x: Optional[float],
+    frame_width: int,
+) -> Tuple[float, str]:
+    """Resolve safe-zone divider x: YOLO blackbar first, then single-side edge clip, else box center."""
+    if divider_x is not None:
+        return float(divider_x), "yolo"
+    fw = max(1, int(frame_width))
+    edge_px = 4.0
+    opp_clear_px = max(24.0, 0.075 * float(fw))
+    if x1 <= edge_px and x2 <= float(fw) - opp_clear_px:
+        return max(0.0, float(x1)), "left_clip"
+    if x2 >= float(fw) - edge_px and x1 >= opp_clear_px:
+        return min(float(fw), float(x2)), "right_clip"
+    return 0.5 * (float(x1) + float(x2)), "center"
+
+
 class RescueVisionProcessor:
     """Converts YOLO frame blobs + MC02 context into compact VisionState frames."""
 
@@ -353,11 +439,59 @@ class RescueVisionProcessor:
         self._launch_yaw_rad: Optional[float] = None
         self._home_entry_yaw_rad: Optional[float] = None
         self._prev_detour_side: Optional[str] = None
+        self._prev_plan_steer_rad: Optional[float] = None
         self._direct_clear_streak: int = 0
         self._obs_memory: List[Tuple[float, float, float, str, bool, float, int]] = []
         self._prev_ground_now_ms: Optional[int] = None
         self._prev_ground_yaw_rad: Optional[float] = None
+        self._last_target_hint: Optional[Tuple[str, float, float]] = None
+        self._last_plan_overlay_ctx: Optional[
+            Tuple[
+                List[Tuple[float, float]],
+                List[Tuple[float, float, float, str, bool]],
+                Tuple[float, float],
+                Tuple[float, float],
+                Tuple[float, float],
+                Sequence[Sequence[float]],
+            ]
+        ] = None
         self.last_ground_plan: Optional[Dict[str, Any]] = None
+
+    def _reset_ground_planner_state(self) -> None:
+        self._prev_detour_side = None
+        self._prev_plan_steer_rad = None
+        self._direct_clear_streak = 0
+        self._obs_memory.clear()
+        self._prev_ground_now_ms = None
+        self._prev_ground_yaw_rad = None
+
+    def materialize_ground_plan_overlay(self) -> Optional[Dict[str, Any]]:
+        """Lazily populate GUI-only pixel rings/polylines on ``last_ground_plan`` when polled."""
+        plan = self.last_ground_plan
+        ctx = self._last_plan_overlay_ctx
+        if plan is None or ctx is None:
+            return plan
+        best_pts, obstacles, (hx, hy), (sx, sy), (lx, ly), h_cm_to_px = ctx
+        home_px_pt = _project_h(h_cm_to_px, hx, hy)
+        standoff_px_pt = _project_h(h_cm_to_px, sx, sy) if sx >= 10.0 else None
+        lookahead_px_pt = _project_h(h_cm_to_px, lx, ly) if lx >= 10.0 else None
+        plan["home_px"] = [round(home_px_pt[0], 1), round(home_px_pt[1], 1)] if home_px_pt is not None else None
+        plan["standoff_px"] = (
+            [round(standoff_px_pt[0], 1), round(standoff_px_pt[1], 1)] if standoff_px_pt is not None else None
+        )
+        plan["lookahead_px"] = (
+            [round(lookahead_px_pt[0], 1), round(lookahead_px_pt[1], 1)] if lookahead_px_pt is not None else None
+        )
+        plan["path_px"] = _sample_polyline_px(best_pts, h_cm_to_px)
+        obs_meta = plan.get("obstacles") or []
+        for idx, (ox, oy, r_cm, _kind, _is_hard) in enumerate(obstacles):
+            if idx >= len(obs_meta):
+                break
+            c_px = _project_h(h_cm_to_px, ox, oy) if ox >= 10.0 else None
+            obs_meta[idx]["px"] = [round(c_px[0], 1), round(c_px[1], 1)] if c_px is not None else None
+            obs_meta[idx]["edge_px"] = _project_circle_ring_px(ox, oy, r_cm, h_cm_to_px)
+        self._last_plan_overlay_ctx = None
+        return plan
 
     def bearing_mrad(self, cx: float) -> int:
         # Positive error means target is to the LEFT of image center (matches +omega CCW).
@@ -581,15 +715,23 @@ class RescueVisionProcessor:
         else:
             expected_labels = ("green", "black")
 
-        min_y2 = max(115, int(home.y2) - 24) if home is not None else 120
+        h_px_to_cm = self.cfg.ground_h_front_px_to_cm
+        min_y2_fallback = 115
         all_blocks = blocks + hazards
         residuals: List[Blob] = []
         for b in blocks:
             if b.label not in expected_labels:
                 continue
-            if b.y2 < min_y2:
-                continue
             if abs(self.bearing_mrad(b.cx)) > 385:
+                continue
+            b_cm = _project_px_to_cm(h_px_to_cm, b.cx, float(b.y2))
+            if b_cm is not None:
+                bx, by = b_cm
+                # Use calibrated ground coordinates instead of home.y2 - 24 so oblique views
+                # (where the near corner of home stretches home.y2 down) never miss outside blocks.
+                if not (0.0 <= bx <= _RESIDUAL_MAX_DX_CM and abs(by) <= _RESIDUAL_MAX_ABS_DY_CM):
+                    continue
+            elif b.y2 < min_y2_fallback:
                 continue
             if self._is_block_inside_safe_zone(b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache):
                 continue
@@ -618,6 +760,19 @@ class RescueVisionProcessor:
         ]
         penalize_crowded = (not first_green_unlocked) or (int(max_materials_per_trip) <= 1)
         h_px_to_cm = self.cfg.ground_h_front_px_to_cm
+        # Ignore low-confidence edge cyan flicker (<0.45) in FAR target selection so brief false alarms
+        # do not trigger multi-second target ping-pong; NEAR corral & detour planning stay fail-closed.
+        reliable_hazards = [
+            hz for hz in hazards if hz.score is None or float(hz.score) >= _TARGET_HAZARD_MIN_SCORE
+        ]
+        hazard_cms: List[Optional[Tuple[float, float]]] = []
+        for hz in reliable_hazards:
+            pt = _project_px_to_cm(h_px_to_cm, hz.cx, float(hz.y2))
+            if pt is not None and 12.0 <= pt[0] <= 170.0:
+                hazard_cms.append(pt)
+            else:
+                hazard_cms.append(None)
+        prev_hint = self._last_target_hint
         candidates: List[Tuple[int, int, int, float, Blob]] = []
         for b in blocks:
             if b.label not in priority:
@@ -628,37 +783,58 @@ class RescueVisionProcessor:
             # so foreground blocks standing in front of a safe zone aren't falsely excluded.
             if self._is_block_inside_safe_zone(b, zone_blobs, ramps, all_blocks, aligned_img, floor_wb_cache):
                 continue
+            is_locked = bool(
+                prev_hint is not None
+                and b.label == prev_hint[0]
+                and math.hypot(b.cx - prev_hint[1], float(b.y2) - prev_hint[2]) <= _TARGET_LOCK_RADIUS_PX
+            )
+            b_cm = _project_px_to_cm(h_px_to_cm, b.cx, float(b.y2))
+            b_cm_valid = b_cm is not None and 12.0 <= b_cm[0] <= 170.0
             hazard_penalty = 0
-            for hz in hazards:
-                if abs(b.cx - hz.cx) < 42 and abs(b.cy - hz.cy) < 36:
+            for hz, hz_cm in zip(reliable_hazards, hazard_cms):
+                px_close = (
+                    abs(b.cx - hz.cx) < max(42.0, 0.85 * float(b.w + hz.w))
+                    and abs(b.cy - hz.cy) < max(36.0, 0.80 * float(b.h + hz.h))
+                )
+                cm_close = False
+                if b_cm_valid and b_cm is not None and hz_cm is not None:
+                    if math.hypot(b_cm[0] - hz_cm[0], b_cm[1] - hz_cm[1]) <= _TARGET_HAZARD_CLEARANCE_CM:
+                        cm_close = True
+                if px_close or cm_close:
                     hazard_penalty = 1
                     break
             crowd_penalty = 0
             if penalize_crowded or b.label == "orange":
-                b_cm = _project_px_to_cm(h_px_to_cm, b.cx, float(b.y2))
+                # Give currently locked target modest hysteresis across the crowd-distance boundary
+                # so neighbor jitter around ~14 cm does not flip targets every frame.
+                crowd_px_scale = 0.85 if is_locked else 1.0
+                crowd_cm_lim = 11.5 if is_locked else 14.0
                 for other in floor_neighbors:
                     if other is b:
                         continue
                     px_close = (
-                        abs(b.cx - other.cx) < max(36.0, 0.75 * float(b.w + other.w))
-                        and abs(b.cy - other.cy) < max(28.0, 0.70 * float(b.h + other.h))
+                        abs(b.cx - other.cx) < crowd_px_scale * max(36.0, 0.75 * float(b.w + other.w))
+                        and abs(b.cy - other.cy) < crowd_px_scale * max(28.0, 0.70 * float(b.h + other.h))
                     )
                     cm_close = False
                     if b_cm is not None:
                         o_cm = _project_px_to_cm(h_px_to_cm, other.cx, float(other.y2))
-                        if o_cm is not None and math.hypot(b_cm[0] - o_cm[0], b_cm[1] - o_cm[1]) <= 14.0:
+                        if o_cm is not None and math.hypot(b_cm[0] - o_cm[0], b_cm[1] - o_cm[1]) <= crowd_cm_lim:
                             cm_close = True
                     if px_close or cm_close:
                         crowd_penalty = 1
                         break
             y_dist_px = max(0, int(self.cfg.frame_height) - int(b.y2))
             x_off_px = abs(b.cx - 0.5 * self.cfg.frame_width)
+            dist_cost = y_dist_px + 0.5 * x_off_px
+            if is_locked:
+                dist_cost -= _TARGET_LOCK_BONUS_PX
             candidates.append(
                 (
                     -priority[b.label],
                     hazard_penalty,
                     crowd_penalty,
-                    y_dist_px + 0.5 * x_off_px,
+                    dist_cost,
                     b,
                 )
             )
@@ -673,7 +849,9 @@ class RescueVisionProcessor:
             self.cfg.material_half_on_left_red if team == TEAM_RED else self.cfg.material_half_on_left_blue
         )
         want_left = (not carrying_casualty) if material_left else carrying_casualty
-        divider_x = float(home.divider_x) if home.divider_x is not None else home.cx
+        divider_x, _div_src = resolve_zone_divider_x(
+            float(home.x), float(home.x2), home.divider_x, int(self.cfg.frame_width)
+        )
         margin = float(self.cfg.half_match_margin_px)
         if want_left:
             return float(home.x), divider_x - margin, 0.5 * (home.x + divider_x)
@@ -820,11 +998,11 @@ class RescueVisionProcessor:
                     blob.w >= 85 or blob.h >= 85 or blob.pixels >= 6000
                 ):
                     return True
-        # Rule B: blue_zone dropped out in NEAR view, leaving a huge mat slab pinned to top border above corral.
-        if (
-            blob.y <= 12
-            and blob.cy < corral_top
-            and (blob.w >= 110 or blob.h >= 100 or blob.pixels >= 9000)
+        # Rule B: blue_zone dropped out in NEAR view, leaving a huge mat slab pinned to top border
+        # (either above corral or extending deep down across the frame from y <= 12 with h >= 140).
+        if blob.y <= 12 and (
+            (blob.cy < corral_top and (blob.w >= 110 or blob.h >= 100 or blob.pixels >= 9000))
+            or (blob.h >= 140 and (blob.w >= 100 or blob_area >= 14000))
         ):
             return True
         return False
@@ -844,11 +1022,7 @@ class RescueVisionProcessor:
             self._launch_yaw_rad = None
             self._home_entry_yaw_rad = None
             if mission_state == MISSION_PRE_MATCH:
-                self._prev_detour_side = None
-                self._direct_clear_streak = 0
-                self._obs_memory.clear()
-                self._prev_ground_now_ms = None
-                self._prev_ground_yaw_rad = None
+                self._reset_ground_planner_state()
             return
         if not self._prev_config_locked:
             self._prev_config_locked = True
@@ -955,6 +1129,7 @@ class RescueVisionProcessor:
         ramps: Sequence[Blob],
         aligned_img=None,
         floor_wb_cache: Optional[Dict[int, Tuple[float, float]]] = None,
+        build_overlay: bool = True,
     ) -> Optional[Tuple[int, Dict[str, Any]]]:
         """Plan a ground-plane safe-zone approach and return (planned_err_mrad, plan_meta)."""
         h_px_to_cm = self.cfg.ground_h_front_px_to_cm
@@ -982,18 +1157,55 @@ class RescueVisionProcessor:
             if abs(_wrap_angle_rad(radial_theta - cand_theta)) <= _GROUND_ANTI_FLIP_MAX_RAD:
                 theta_in = cand_theta
 
-        # Stand-off point ahead of ramp with smooth close-range blend onto (hx, hy).
+        # Stand-off runway entry point along the ramp inward normal:
+        # Far (> standoff + 12 cm) uses full standoff along the ramp normal (no extra lateral
+        # over-steer swing that amplifies small IMU drift); closer in (52 -> 30 cm) smoothly tapers
+        # to home, and bisection keeps direct Pure Pursuit steering inside STM32's 320 mrad cone.
+        l_front = float(self.cfg.ground_l_front_cm)
+        # Close to the ramp (< 55 cm), taper steering lever from chassis center toward the
+        # front corral so final half-meter centering is not attenuated by +l_front.
+        l_steer = l_front * max(0.0, min(1.0, (hx - 25.0) / 30.0))
         standoff = float(self.cfg.ground_standoff_cm)
-        s_clamped_x = max(12.0, hx - standoff * math.cos(theta_in))
-        s_clamped_y = hy - standoff * math.sin(theta_in)
-        blend_start = standoff + 6.0
-        if hx >= blend_start:
-            sx, sy = s_clamped_x, s_clamped_y
-        else:
-            blend_end = min(blend_start, max(18.0, standoff - 4.0))
-            w_so = max(0.0, min(1.0, (hx - blend_end) / max(1.0, blend_start - blend_end)))
-            sx = w_so * s_clamped_x + (1.0 - w_so) * hx
-            sy = w_so * s_clamped_y + (1.0 - w_so) * hy
+        taper_start = max(52.0, standoff + 12.0)
+        taper_end = 30.0
+        w_so = max(0.0, min(1.0, (hx - taper_end) / max(10.0, taper_start - taper_end)))
+        standoff_eff = standoff * w_so
+        cos_th = math.cos(theta_in)
+        sin_th = math.sin(theta_in)
+        home_ang = math.atan2(hy, hx + l_steer)
+        if standoff_eff > 0.0 and cos_th > 1e-3:
+            min_sx = max(18.0, 0.35 * hx)
+            max_d_x = max(0.0, (hx - min_sx) / cos_th)
+            standoff_eff = min(standoff_eff, max_d_x)
+        sx = hx - standoff_eff * cos_th
+        sy = hy - standoff_eff * sin_th
+        # Prevent standoff from pushing direct Pure Pursuit steering outside STM32's 320 mrad
+        # forward rolling cone (which would stop vx=0 and trigger an in-place spin-out trap).
+        lookahead_cm = float(self.cfg.ground_lookahead_cm)
+        max_so_steer = max(
+            _GROUND_STANDOFF_MAX_STEER_NEAR_RAD if hx < 60.0 else _GROUND_STANDOFF_MAX_STEER_FAR_RAD,
+            abs(home_ang),
+        )
+
+        def _direct_so_steer(mx: float, my: float) -> float:
+            d_pt = math.hypot(mx, my)
+            if d_pt > lookahead_cm and d_pt > 1e-6:
+                sc = lookahead_cm / d_pt
+                return math.atan2(my * sc, mx * sc + l_steer)
+            return math.atan2(my, mx + l_steer)
+
+        if standoff_eff > 1.0 and abs(_direct_so_steer(sx, sy)) > max_so_steer:
+            lo_t, hi_t = 0.0, 1.0
+            for _ in range(10):
+                mid_t = 0.5 * (lo_t + hi_t)
+                mx = hx + mid_t * (sx - hx)
+                my = hy + mid_t * (sy - hy)
+                if abs(_direct_so_steer(mx, my)) <= max_so_steer:
+                    lo_t = mid_t
+                else:
+                    hi_t = mid_t
+            sx = hx + lo_t * (sx - hx)
+            sy = hy + lo_t * (sy - hy)
 
         # Collect floor obstacles outside safe zones inside the approach corridor.
         max_obs_dx = min(170.0, hx + 15.0)
@@ -1046,84 +1258,101 @@ class RescueVisionProcessor:
             math.hypot(sx - ox, sy - oy) < r_cm for ox, oy, r_cm, _k, _h in obstacles
         )
 
-        candidates: List[Tuple[str, Optional[str], List[Tuple[float, float]]]] = [
-            ("direct", None, direct_pts)
-        ]
-
-        for ox, oy, r_cm, _kind, is_hard in obstacles:
-            if ox < -12.0:
-                continue
-            shoulder_pad = 7.0 if is_hard else 4.5
-            for sign in (1.0, -1.0):
-                side = "left" if sign > 0.0 else "right"
-                mode = f"detour_{side}"
-                wy = max(-110.0, min(110.0, oy + sign * (r_cm + shoulder_pad)))
-                w1x = max(6.0, ox - 1.05 * r_cm)
-                w2x = min(hx - 2.0, ox + 1.15 * r_cm)
-                has_shoulder = w2x > w1x + 2.0
-                if ox >= 6.0:
-                    w_mid = (ox, wy)
-                    if use_standoff_pt:
-                        candidates.append((mode, side, [(0.0, 0.0), w_mid, (sx, sy), (hx, hy)]))
-                        w2s = min(sx, w2x)
-                        if has_shoulder and w2s > w1x + 2.0:
-                            candidates.append((mode, side, [(0.0, 0.0), (w1x, wy), (w2s, wy), (sx, sy), (hx, hy)]))
-                    if (not use_standoff_pt) or standoff_blocked or ox + r_cm >= sx:
-                        candidates.append((mode, side, [(0.0, 0.0), w_mid, (hx, hy)]))
-                        if has_shoulder:
-                            candidates.append((mode, side, [(0.0, 0.0), (w1x, wy), (w2x, wy), (hx, hy)]))
-                else:
-                    exit_x = max(12.0, ox + 1.15 * r_cm)
-                    if use_standoff_pt and exit_x < sx:
-                        candidates.append((mode, side, [(0.0, 0.0), (exit_x, wy), (sx, sy), (hx, hy)]))
-                    candidates.append((mode, side, [(0.0, 0.0), (exit_x, wy), (hx, hy)]))
-
-        mid_x = max(12.0, 0.5 * sx)
-        mid_hx = max(12.0, 0.5 * hx)
-        for dy_off in _GROUND_FAN_OFFSETS_CM:
-            side = "left" if dy_off > 0.0 else "right"
-            mode = f"detour_{side}"
-            if use_standoff_pt:
-                wy_s = max(-110.0, min(110.0, 0.5 * sy + dy_off))
-                candidates.append((mode, side, [(0.0, 0.0), (mid_x, wy_s), (sx, sy), (hx, hy)]))
-            if (not use_standoff_pt) or standoff_blocked:
-                wy_h = max(-110.0, min(110.0, 0.5 * hy + dy_off))
-                candidates.append((mode, side, [(0.0, 0.0), (mid_hx, wy_h), (hx, hy)]))
-
-        # Evaluate candidates: strict hard-clearance priority (cyan/opponent), then continuous soft+length+turn cost.
-        best_key: Optional[Tuple[float, float]] = None
         best_mode = "direct"
         best_side: Optional[str] = None
         best_pts = direct_pts
         best_hp = direct_hp
         best_sp = direct_sp
-        l_front = float(self.cfg.ground_l_front_cm)
 
-        for mode, side, pts in candidates:
-            hp, sp = _polyline_penetration(pts, obstacles)
-            length = _polyline_length(pts)
-            last_dx = pts[-1][0] - pts[-2][0]
-            last_dy = pts[-1][1] - pts[-2][1]
-            if math.hypot(last_dx, last_dy) > 1e-6:
-                entry_ang = math.atan2(last_dy, last_dx)
-            else:
-                entry_ang = theta_in
-            entry_err = abs(_wrap_angle_rad(entry_ang - theta_in))
-            init_ang = abs(math.atan2(pts[1][1], pts[1][0] + l_front))
-            hyst_bonus = (
-                _GROUND_DETOUR_HYST_CM
-                if ((not direct_is_clear) and self._prev_detour_side is not None and side == self._prev_detour_side)
-                else 0.0
-            )
-            cost = length + 20.0 * sp + 12.0 * entry_err + 18.0 * init_ang - hyst_bonus
-            key = (0.0 if hp <= 1e-6 else round(hp, 3), cost)
-            if best_key is None or key < best_key:
-                best_key = key
-                best_mode = mode
-                best_side = side
-                best_pts = pts
-                best_hp = hp
-                best_sp = sp
+        if not direct_is_clear:
+            candidates: List[Tuple[str, Optional[str], List[Tuple[float, float]]]] = [
+                ("direct", None, direct_pts)
+            ]
+
+            for ox, oy, r_cm, _kind, is_hard in obstacles:
+                if ox < -12.0:
+                    continue
+                if not is_hard:
+                    min_d = min(
+                        _seg_point_dist(direct_pts[i][0], direct_pts[i][1], direct_pts[i + 1][0], direct_pts[i + 1][1], ox, oy)
+                        for i in range(len(direct_pts) - 1)
+                    )
+                    if min_d > r_cm + _GROUND_CORRIDOR_CAND_MARGIN_CM:
+                        continue
+                shoulder_pad = 7.0 if is_hard else 4.5
+                for sign in (1.0, -1.0):
+                    side = "left" if sign > 0.0 else "right"
+                    mode = f"detour_{side}"
+                    wy = max(-110.0, min(110.0, oy + sign * (r_cm + shoulder_pad)))
+                    w1x = max(6.0, ox - 1.05 * r_cm)
+                    w2x = min(hx - 2.0, ox + 1.15 * r_cm)
+                    has_shoulder = w2x > w1x + 2.0
+                    if ox >= 6.0:
+                        w_mid = (ox, wy)
+                        if use_standoff_pt:
+                            candidates.append((mode, side, [(0.0, 0.0), w_mid, (sx, sy), (hx, hy)]))
+                            w2s = min(sx, w2x)
+                            if has_shoulder and w2s > w1x + 2.0:
+                                candidates.append((mode, side, [(0.0, 0.0), (w1x, wy), (w2s, wy), (sx, sy), (hx, hy)]))
+                        if (not use_standoff_pt) or standoff_blocked or ox + r_cm >= sx:
+                            candidates.append((mode, side, [(0.0, 0.0), w_mid, (hx, hy)]))
+                            if has_shoulder:
+                                candidates.append((mode, side, [(0.0, 0.0), (w1x, wy), (w2x, wy), (hx, hy)]))
+                    else:
+                        exit_x = max(12.0, ox + 1.15 * r_cm)
+                        if use_standoff_pt and exit_x < sx:
+                            candidates.append((mode, side, [(0.0, 0.0), (exit_x, wy), (sx, sy), (hx, hy)]))
+                        candidates.append((mode, side, [(0.0, 0.0), (exit_x, wy), (hx, hy)]))
+
+            mid_x = max(12.0, 0.5 * sx)
+            mid_hx = max(12.0, 0.5 * hx)
+            for dy_off in _GROUND_FAN_OFFSETS_CM:
+                side = "left" if dy_off > 0.0 else "right"
+                mode = f"detour_{side}"
+                if use_standoff_pt:
+                    wy_s = max(-110.0, min(110.0, 0.5 * sy + dy_off))
+                    candidates.append((mode, side, [(0.0, 0.0), (mid_x, wy_s), (sx, sy), (hx, hy)]))
+                if (not use_standoff_pt) or standoff_blocked:
+                    wy_h = max(-110.0, min(110.0, 0.5 * hy + dy_off))
+                    candidates.append((mode, side, [(0.0, 0.0), (mid_hx, wy_h), (hx, hy)]))
+
+            # Evaluate candidates: strict hard-clearance priority (cyan/opponent), then continuous soft+length+turn cost.
+            best_key: Optional[Tuple[float, float]] = None
+            for mode, side, pts in candidates:
+                hp_limit = (best_key[0] + 1e-3) if best_key is not None else None
+                hp, sp = _polyline_penetration(pts, obstacles, max_hard_pen=hp_limit)
+                hp_key = 0.0 if hp <= 1e-6 else round(hp, 3)
+                if best_key is not None and hp_key > best_key[0]:
+                    continue
+                length = _polyline_length(pts)
+                last_dx = pts[-1][0] - pts[-2][0]
+                last_dy = pts[-1][1] - pts[-2][1]
+                if math.hypot(last_dx, last_dy) > 1e-6:
+                    entry_ang = math.atan2(last_dy, last_dx)
+                else:
+                    entry_ang = theta_in
+                entry_err = abs(_wrap_angle_rad(entry_ang - theta_in))
+                init_ang_signed = math.atan2(pts[1][1], pts[1][0] + l_front)
+                init_ang = abs(init_ang_signed)
+                hyst_bonus = (
+                    _GROUND_DETOUR_HYST_CM
+                    if (self._prev_detour_side is not None and side == self._prev_detour_side)
+                    else 0.0
+                )
+                cont_pen = (
+                    8.0 * abs(init_ang_signed - self._prev_plan_steer_rad)
+                    if self._prev_plan_steer_rad is not None
+                    else 0.0
+                )
+                cost = length + 20.0 * sp + 12.0 * entry_err + 18.0 * init_ang + cont_pen - hyst_bonus
+                key = (hp_key, cost)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_mode = mode
+                    best_side = side
+                    best_pts = pts
+                    best_hp = hp
+                    best_sp = sp
 
         if best_side is not None:
             self._prev_detour_side = best_side
@@ -1133,14 +1362,17 @@ class RescueVisionProcessor:
             if self._direct_clear_streak >= _GROUND_DIRECT_RESET_FRAMES:
                 self._prev_detour_side = None
 
-        # Safe Pure Pursuit lookahead & chassis-center steering with non-inverting FOV keep-in-view bound.
+        # Safe Pure Pursuit lookahead & chassis-center steering strictly tied to the drawn planned polyline
+        # (no hidden post-blend override) with non-inverting FOV keep-in-view bound.
         lx, ly = _safe_pure_pursuit_lookahead(
             best_pts,
             obstacles,
             float(self.cfg.ground_lookahead_cm),
             best_mode != "direct",
         )
-        steer_rad = math.atan2(ly, lx + l_front)
+        steer_l = l_steer if best_mode == "direct" else l_front
+        steer_rad = math.atan2(ly, lx + steer_l)
+        self._prev_plan_steer_rad = steer_rad
         planned_err_mrad = int(round(steer_rad * 1000.0))
         max_fov_off_mrad = int(round(math.radians(max(18.0, self.cfg.camera_hfov_deg * 0.5 - 7.5)) * 1000.0))
         if best_mode == "detour_left" and planned_err_mrad > 0:
@@ -1160,24 +1392,52 @@ class RescueVisionProcessor:
             )
         planned_err_mrad = max(-600, min(600, planned_err_mrad))
 
-        home_px_pt = _project_h(h_cm_to_px, hx, hy)
-        standoff_px_pt = _project_h(h_cm_to_px, sx, sy) if sx >= 10.0 else None
-        lookahead_px_pt = _project_h(h_cm_to_px, lx, ly) if lx >= 10.0 else None
-
         obs_meta: List[Dict[str, Any]] = []
-        for idx, (ox, oy, r_cm, kind, is_hard) in enumerate(obstacles):
-            c_px = _project_h(h_cm_to_px, ox, oy) if ox >= 10.0 else None
-            obs_meta.append(
-                {
-                    "dx": round(ox, 2),
-                    "dy": round(oy, 2),
-                    "r_cm": round(r_cm, 2),
-                    "kind": kind,
-                    "hard": bool(is_hard),
-                    "remembered": bool(idx >= n_vis_obs),
-                    "px": [round(c_px[0], 1), round(c_px[1], 1)] if c_px is not None else None,
-                    "edge_px": _project_circle_ring_px(ox, oy, r_cm, h_cm_to_px),
-                }
+        if build_overlay:
+            home_px_pt = _project_h(h_cm_to_px, hx, hy)
+            standoff_px_pt = _project_h(h_cm_to_px, sx, sy) if sx >= 10.0 else None
+            lookahead_px_pt = _project_h(h_cm_to_px, lx, ly) if lx >= 10.0 else None
+            for idx, (ox, oy, r_cm, kind, is_hard) in enumerate(obstacles):
+                c_px = _project_h(h_cm_to_px, ox, oy) if ox >= 10.0 else None
+                obs_meta.append(
+                    {
+                        "dx": round(ox, 2),
+                        "dy": round(oy, 2),
+                        "r_cm": round(r_cm, 2),
+                        "kind": kind,
+                        "hard": bool(is_hard),
+                        "remembered": bool(idx >= n_vis_obs),
+                        "px": [round(c_px[0], 1), round(c_px[1], 1)] if c_px is not None else None,
+                        "edge_px": _project_circle_ring_px(ox, oy, r_cm, h_cm_to_px),
+                    }
+                )
+            path_px = _sample_polyline_px(best_pts, h_cm_to_px)
+            self._last_plan_overlay_ctx = None
+        else:
+            home_px_pt = None
+            standoff_px_pt = None
+            lookahead_px_pt = None
+            for idx, (ox, oy, r_cm, kind, is_hard) in enumerate(obstacles):
+                obs_meta.append(
+                    {
+                        "dx": round(ox, 2),
+                        "dy": round(oy, 2),
+                        "r_cm": round(r_cm, 2),
+                        "kind": kind,
+                        "hard": bool(is_hard),
+                        "remembered": bool(idx >= n_vis_obs),
+                        "px": None,
+                        "edge_px": [],
+                    }
+                )
+            path_px = []
+            self._last_plan_overlay_ctx = (
+                list(best_pts),
+                list(obstacles),
+                (hx, hy),
+                (sx, sy),
+                (lx, ly),
+                h_cm_to_px,
             )
 
         plan_meta: Dict[str, Any] = {
@@ -1197,7 +1457,7 @@ class RescueVisionProcessor:
             "lookahead_px": [round(lookahead_px_pt[0], 1), round(lookahead_px_pt[1], 1)]
             if lookahead_px_pt is not None
             else None,
-            "path_px": _sample_polyline_px(best_pts, h_cm_to_px),
+            "path_px": path_px,
             "obstacles": obs_meta,
         }
         return planned_err_mrad, plan_meta
@@ -1226,10 +1486,12 @@ class RescueVisionProcessor:
         config_locked: bool = False,
         vx_mm_s: int = 0,
         now_ms: Optional[int] = None,
+        build_plan_overlay: bool = True,
     ) -> VisionState:
         _ = wheels_moving
         self._frame_seq = (self._frame_seq + 1) & 0xFFFF
         self.last_ground_plan = None
+        self._last_plan_overlay_ctx = None
         self._update_launch_heading_latch(
             config_locked=config_locked,
             mission_state=mission_state,
@@ -1241,11 +1503,8 @@ class RescueVisionProcessor:
         if camera_settled:
             view = CAMERA_VIEW_NEAR if camera_near_cmd else CAMERA_VIEW_FAR
         if view != CAMERA_VIEW_FAR:
-            self._prev_detour_side = None
-            self._direct_clear_streak = 0
-            self._obs_memory.clear()
-            self._prev_ground_now_ms = None
-            self._prev_ground_yaw_rad = None
+            self._reset_ground_planner_state()
+            self._last_target_hint = None
 
         hazards: List[Blob] = []
         blocks: List[Blob] = []
@@ -1316,7 +1575,10 @@ class RescueVisionProcessor:
             ):
                 flags |= (pre_match_settle_gen & 0x3) << VIS_FLAG_PRE_MATCH_GEN_SHIFT
             zone_blobs = self._valid_safe_zones(zones)
-            if home is not None and self.cfg.ground_planner_enabled:
+            planner_state_ok = (mission_state is None) or (mission_state in _GROUND_PLANNER_STATES)
+            if not planner_state_ok:
+                self._reset_ground_planner_state()
+            elif home is not None and self.cfg.ground_planner_enabled:
                 plan_res = self._plan_home_ground_approach(
                     home=home,
                     team=team,
@@ -1334,6 +1596,7 @@ class RescueVisionProcessor:
                     ramps=ramps,
                     aligned_img=aligned_img,
                     floor_wb_cache=floor_wb_cache,
+                    build_overlay=build_plan_overlay,
                 )
                 if plan_res is not None:
                     planned_err, plan_meta = plan_res
@@ -1357,6 +1620,8 @@ class RescueVisionProcessor:
                 )
                 if not residuals:
                     flags |= VIS_FLAG_DROP_CONFIRMED
+            if mission_state is not None and mission_state not in _TARGET_LOCK_STATES:
+                self._last_target_hint = None
             if residuals:
                 best = min(
                     residuals,
@@ -1378,6 +1643,8 @@ class RescueVisionProcessor:
                     unknowns=unknowns,
                 )
             if best is not None:
+                if mission_state is None or mission_state in _TARGET_LOCK_STATES:
+                    self._last_target_hint = (best.label, float(best.cx), float(best.y2))
                 flags |= VIS_FLAG_TARGET_VALID
                 state.target_type = _label_to_target_type(best.label)
                 state.target_err_x_mrad = self.bearing_mrad(best.cx)
@@ -1388,16 +1655,15 @@ class RescueVisionProcessor:
                     else 90
                 )
             elif home is not None:
+                self._last_target_hint = None
                 state.confidence = 85
             else:
+                self._last_target_hint = None
                 state.confidence = 70
 
         elif view == CAMERA_VIEW_NEAR:
-            self._prev_detour_side = None
-            self._direct_clear_streak = 0
-            self._obs_memory.clear()
-            self._prev_ground_now_ms = None
-            self._prev_ground_yaw_rad = None
+            self._reset_ground_planner_state()
+            self._last_target_hint = None
             corral_roi = self.cfg.near_corral_roi
             sweep_roi = self.cfg.near_sweep_roi
             near_hazards = [b for b in hazards if not self._is_near_blue_mat_cyan_fp(b, zones)]

@@ -317,7 +317,7 @@ static void Test_Dynamic_Pitch_Tracking_Deadband_And_Lost_Hold()
         if (h.m.Get_State() == MISSION_INSPECT_CORRAL)
         {
             entered_inspect = true;
-            assert(k >= 16 && prev_pitch <= 1033U);
+            assert(k >= 6 && k <= 12 && prev_pitch <= 1053U);
             assert(!out.gate_closed && out.camera_near);
             assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
             assert(std::fabs(out.distance_m - 0.08f) < 0.001f);
@@ -2198,6 +2198,233 @@ static void Test_Arena_Run2_Batch1_Fixes()
     }
 }
 
+static void Test_Batch2_Pitch_Cap_LowFps_And_Swallow_Jump_Guard()
+{
+    // 1. Distant block (y2 = 45) must NEVER lift pitch above calibrated FAR (1310 us).
+    {
+        Mission_Harness h;
+        h.launch_to_search();
+        for (int k = 0; k < 12; ++k)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 45U, 0));
+            const auto out = h.tick(50U);
+            assert(h.m.Get_State() == MISSION_APPROACH_TARGET);
+            assert(out.pitch_track_active && out.pitch_track_us == 1310U);
+        }
+    }
+
+    // 2. Low-FPS vision (133 ms / frame = 7.5 FPS) must still track pitch down at >= 760 us/s
+    //    and enter INSPECT_CORRAL in <= 5 frames (~0.66 s) instead of being outrun by the chassis.
+    {
+        Mission_Harness h;
+        h.launch_to_search();
+        assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+        auto out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_APPROACH_TARGET);
+        bool entered = false;
+        for (int k = 1; k <= 6; ++k)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+            out = h.tick(133U);
+            if (h.m.Get_State() == MISSION_INSPECT_CORRAL)
+            {
+                assert(k <= 5);
+                entered = true;
+                break;
+            }
+        }
+        assert(entered);
+    }
+
+    // 3. Gate-drop interlock sync: while Pitch_Track_Low_Zone is active and gate_settled==false,
+    //    virtual pitch holds at 1145 us and does NOT trigger INSPECT_CORRAL prematurely.
+    {
+        Mission_Harness h;
+        h.launch_to_search();
+        assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+        h.tick(40U);
+        h.in.gate_settled = false;
+        for (int k = 0; k < 10; ++k)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+            const auto out = h.tick(50U);
+            assert(h.m.Get_State() == MISSION_APPROACH_TARGET);
+            if (out.pitch_track_us < 1150U)
+            {
+                assert(out.pitch_track_us == 1145U);
+            }
+        }
+        h.in.gate_settled = true;
+        bool entered = false;
+        for (int k = 0; k < 8; ++k)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+            h.tick(50U);
+            if (h.m.Get_State() == MISSION_INSPECT_CORRAL)
+            {
+                entered = true;
+                break;
+            }
+        }
+        assert(entered);
+    }
+
+    // 4. Swallowed-block jump guard (reproduces Trip 2 93.8 s orange overrun):
+    //    once locked in Pitch_Track_Low_Zone after seeing a close centered target (y2 >= 195),
+    //    6 consecutive frames jumping to a distant target (y2 = 76) must stop & close gate into INSPECT Sub 1.
+    {
+        Mission_Harness h;
+        h.launch_to_search();
+        assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 210U, 0));
+        h.tick(40U);
+        // Push pitch below 1150 us while close centered target (y2 = 205 < 211) stays below capture threshold.
+        for (int k = 0; k < 6; ++k)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 205U, 0));
+            h.tick(50U);
+        }
+        assert(h.m.Get_State() == MISSION_APPROACH_TARGET);
+        assert(h.m.Get_Pitch_Track_Us() < 1150U);
+        // Target vanishes under front bar and vision switches to a far second block (y2 = 76).
+        for (int j = 0; j < 5; ++j)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 76U, -120));
+            h.tick(50U);
+            assert(h.m.Get_State() == MISSION_APPROACH_TARGET);
+        }
+        assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 76U, -120));
+        const auto out = h.tick(50U);
+        assert(h.m.Get_State() == MISSION_INSPECT_CORRAL);
+        assert(h.m.Get_Sub_Phase() == 1U);
+        assert(out.gate_closed && out.camera_near);
+        assert(out.drive_action == DRIVE_ACTION_SOFT_STOP);
+    }
+}
+
+static void Test_Oblique_Drop_Alignment_And_Spin_Rate_Gate()
+{
+    constexpr float kHalfPi = 1.57079633f;
+    // 1. High spin rate at ramp foot holds SOFT_STOP until settled, then enters DROP_OPEN_AND_PUSH when aligned.
+    {
+        Mission_Harness h;
+        h.in.heading_valid = true;
+        h.in.heading_rad = -kHalfPi; // Z1 launches South -> RED Home_Entry_Heading_Rad = +pi/2 (North)
+        h.launch_to_search();
+        // Capture green -> FIND_HOME -> APPROACH_HOME
+        assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+        h.tick(40U);
+        for (int k = 0; k < 25 && h.m.Get_State() != MISSION_INSPECT_CORRAL; ++k)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+            h.tick(50U);
+        }
+        assert(h.m.Get_State() == MISSION_INSPECT_CORRAL);
+        h.in.chassis_motion_done = true;
+        h.tick(40U);
+        h.in.chassis_motion_done = false;
+        for (int k = 0; k < 3; ++k)
+        {
+            assert(h.near(1U, 0U, 0U, 0U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR));
+            h.tick(40U);
+        }
+        assert(h.m.Get_State() == MISSION_FIND_HOME);
+
+        // Straight aligned approach (+10 deg from North) builds proven rear clearance, then sweeps at -0.70 rad/s.
+        h.in.heading_rad = kHalfPi + 0.17f;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 120U, 0));
+        h.tick(40U);
+        assert(h.m.Get_State() == MISSION_APPROACH_HOME);
+        h.in.forward_delta_m = 0.20f;
+        h.in.yaw_rate_rad_s = -0.70f;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 210U, -10));
+        auto out = h.tick(40U);
+        h.in.forward_delta_m = 0.0f;
+        assert(h.m.Get_State() == MISSION_APPROACH_HOME);
+        assert(out.drive_action == DRIVE_ACTION_SOFT_STOP);
+
+        // Once spin settles (|yaw_rate| <= 0.35 rad/s), cleanly enters DROP_OPEN_AND_PUSH.
+        h.in.yaw_rate_rad_s = -0.12f;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 210U, -10));
+        out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_DROP_OPEN_AND_PUSH);
+        assert(out.gate_closed && out.camera_near);
+    }
+
+    // 2. Oblique 64-deg arrival (reproducing 152520 DROP #2) with proven rear clearance retreats closed-gate
+    //    and turns back toward Home_Entry_Heading_Rad instead of scraping the purple ramp corner.
+    {
+        Mission_Harness h;
+        h.in.heading_valid = true;
+        h.in.heading_rad = -kHalfPi; // RED entry normal = +pi/2
+        h.launch_to_search();
+        assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+        h.tick(40U);
+        for (int k = 0; k < 25 && h.m.Get_State() != MISSION_INSPECT_CORRAL; ++k)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 222U, 0));
+            h.tick(50U);
+        }
+        h.in.chassis_motion_done = true;
+        h.tick(40U);
+        h.in.chassis_motion_done = false;
+        for (int k = 0; k < 3; ++k)
+        {
+            assert(h.near(1U, 0U, 0U, 0U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR));
+            h.tick(40U);
+        }
+        assert(h.m.Get_State() == MISSION_FIND_HOME);
+
+        // Approach 64 deg RIGHT of normal (heading = pi/2 - 1.11 rad) with 0.20 m proven straight approach.
+        h.in.heading_rad = kHalfPi - 1.11f;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 120U, 0));
+        h.tick(40U);
+        assert(h.m.Get_State() == MISSION_APPROACH_HOME);
+        h.in.forward_delta_m = 0.20f;
+        h.in.yaw_rate_rad_s = 0.0f;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 212U, -15));
+        auto out = h.tick(40U);
+        h.in.forward_delta_m = 0.0f;
+        assert(h.m.Get_State() == MISSION_ESCAPE_RECOVERY);
+        assert(out.gate_closed && !out.camera_near);
+        assert(out.drive_action == DRIVE_ACTION_START_DISTANCE && out.distance_m <= -0.19f);
+        // Complete straight reverse -> turns LEFT (+delta_yaw) back toward Home_Entry_Heading_Rad.
+        h.in.chassis_motion_done = true;
+        h.in.chassis_active = false;
+        h.in.wheels_still = true;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        out = h.tick(40U);
+        h.in.chassis_motion_done = false;
+        assert(out.drive_action == DRIVE_ACTION_START_TURN && out.delta_yaw_rad >= 0.65f);
+        // Complete turn -> returns cleanly to FIND_HOME with gate closed.
+        h.in.chassis_motion_done = true;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        out = h.tick(40U);
+        h.in.chassis_motion_done = false;
+        assert(h.m.Get_State() == MISSION_FIND_HOME && out.gate_closed);
+
+        // Exhausting the 2-attempt budget (attempt #2 -> then #3) allows final push so mission never deadlocks.
+        h.in.heading_rad = kHalfPi - 1.11f;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 120U, 0));
+        h.tick(40U);
+        h.in.forward_delta_m = 0.20f;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 212U, 0));
+        out = h.tick(40U); // Attempt #2
+        h.in.forward_delta_m = 0.0f;
+        assert(h.m.Get_State() == MISSION_ESCAPE_RECOVERY);
+        h.in.chassis_motion_done = true;
+        h.tick(40U);
+        h.tick(40U);
+        h.in.chassis_motion_done = false;
+        assert(h.m.Get_State() == MISSION_FIND_HOME);
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 120U, 0));
+        h.tick(40U);
+        h.in.forward_delta_m = 0.20f;
+        assert(h.far(TARGET_NONE, VIS_FLAG_HOME_VALID | VIS_FLAG_HOME_PLANNED, 212U, 0));
+        out = h.tick(40U); // Attempt #3 exceeds budget (2) -> enters DROP_OPEN_AND_PUSH
+        assert(h.m.Get_State() == MISSION_DROP_OPEN_AND_PUSH);
+    }
+}
+
 int main()
 {
     Test_Freshness_Nonconsecutive_Replay_Wrap_And_Restart();
@@ -2215,6 +2442,8 @@ int main()
     Test_Drop_Backout_Residual_Repush_Reposition_And_Relocate();
     Test_Step_Telemetry_Codes_And_Progress();
     Test_Arena_Run2_Batch1_Fixes();
-    std::puts("PASS: rescue mission replay/restart, pitch track, delivery, pre-push near inspection, curved detour arc, post-drop residual repush/reposition/relocate, backout gate-wait, stale/UART/stall interlocks, PA15 reset, find-home escape, bump resume, wiggle escape, BMI088 home alignment, step telemetry, arena run2 batch1 fixes");
+    Test_Batch2_Pitch_Cap_LowFps_And_Swallow_Jump_Guard();
+    Test_Oblique_Drop_Alignment_And_Spin_Rate_Gate();
+    std::puts("PASS: rescue mission replay/restart, pitch track & batch2 guards, oblique-drop alignment gate, delivery, pre-push near inspection, curved detour arc, post-drop residual repush/reposition/relocate, backout gate-wait, stale/UART/stall interlocks, PA15 reset, find-home escape, bump resume, wiggle escape, BMI088 home alignment, step telemetry, arena run2 batch1 fixes");
     return 0;
 }
