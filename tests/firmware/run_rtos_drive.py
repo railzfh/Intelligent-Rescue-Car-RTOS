@@ -2333,13 +2333,27 @@ int main(int argc, char **argv) {
             }
         }
         assert(Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE && Rescue_Mission.Get_Sub_Phase() == 4U);
+        bool saw_right_offset_prep = false;
         bool saw_nose_left_sweep = false;
-        for (int k = 0; k < 1500 && Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE; ++k) {
+        for (int k = 0; k < 4500 && Rescue_Mission.Get_State() == MISSION_BACK_OUT_SEPARATE; ++k) {
             ++tm;
             if ((k % 40) == 0) { feed_dc(CAMERA_VIEW_FAR, 0U, TARGET_NONE, 0U, 0U, 0U); }
-            if (Rescue_Mission.Get_Sub_Phase() == 5U) {
-                assert(Gate_Servo.Get_Current_Us() == Gate_Closed_Us);
-                assert(Telemetry_Snapshot.cmd_omega_mrad_s >= 900); // ALWAYS nose-LEFT (+omega CCW)!
+            if (Rescue_Mission.Get_Sub_Phase() == 4U) {
+                assert(!Rescue_Mission.Is_Gate_Closed_Cmd()); // Open-gate C_SWEEP never closes gate!
+                const uint8_t stage = Rescue_Mission.Get_Step_Progress();
+                if (stage == 1U && Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE) {
+                    const float dr = -0.002f / Drive_Wheel_Radius_M;
+                    M2006[0].angle += M2006_Direction[0] * dr; M2006[1].angle += M2006_Direction[1] * dr;
+                } else if (stage == 3U && Chassis_Drive.Get_Mode() == CHASSIS_MODE_TURN) {
+                    saw_right_offset_prep = true;
+                    Heading_Rad -= 0.003f; // CW right turn (-33 deg)
+                } else if (stage == 4U && Chassis_Drive.Get_Mode() == CHASSIS_MODE_DISTANCE) {
+                    const float df = 0.002f / Drive_Wheel_Radius_M;
+                    M2006[0].angle += M2006_Direction[0] * df; M2006[1].angle += M2006_Direction[1] * df;
+                }
+            } else if (Rescue_Mission.Get_Sub_Phase() == 5U) {
+                assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us);
+                assert(Telemetry_Snapshot.cmd_omega_mrad_s >= 1050); // ALWAYS open-gate nose-LEFT (+omega CCW)!
                 saw_nose_left_sweep = true;
                 Heading_Rad += 0.004f;
             } else if (Rescue_Mission.Get_Sub_Phase() == 6U && Chassis_Drive.Get_Mode() == CHASSIS_MODE_VELOCITY) {
@@ -2348,9 +2362,9 @@ int main(int argc, char **argv) {
             }
             Step(tm, false);
         }
-        assert(saw_nose_left_sweep);
+        assert(saw_right_offset_prep && saw_nose_left_sweep);
         assert(Rescue_Mission.Get_State() == MISSION_SEARCH_TARGET && !Rescue_Mission.Is_Gate_Closed_Cmd());
-        std::puts("PASS: RTOS end-to-end D_HOOK left-hook extraction and 2-reject nose-LEFT (+omega) C_SWEEP");
+        std::puts("PASS: RTOS end-to-end D_HOOK left-hook extraction and 2-reject open-gate right-offset nose-LEFT (+omega) C_SWEEP");
         return 0;
     }
 

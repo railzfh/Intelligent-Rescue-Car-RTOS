@@ -245,8 +245,11 @@ void Class_Rescue_Mission::Step_Escape_Recovery(const Struct_Mission_Inputs &in,
                 }
                 else
                 {
+                    const int8_t scan_dir = (Pending_Escape_Turn_Sign >= 0.0f) ? 1 : -1;
+                    Has_Last_Target_Err = false;
                     Camera_Near_Cmd = false;
                     Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                    Search_Scan_Dir = scan_dir;
                 }
                 out.drive_action = DRIVE_ACTION_SOFT_STOP;
             }

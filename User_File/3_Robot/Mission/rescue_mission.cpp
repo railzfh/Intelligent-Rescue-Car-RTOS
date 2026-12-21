@@ -85,6 +85,7 @@ void Class_Rescue_Mission::Step_Pre_Match(const Struct_Mission_Inputs &in, const
             Cluster_Reject_Count = 0U;
             Has_Run_Sweep = false;
             Last_Sweep_Ms = 0U;
+            Search_Scan_Dir = 0;
             Vision_Outage_Active = false;
             Interrupted_By_Stale_Vision = false;
             Proven_Rear_Clear_M = 0.0f;
@@ -172,6 +173,7 @@ void Class_Rescue_Mission::Step_Terminal_State(const Struct_Mission_Inputs &in, 
         Cluster_Reject_Count = 0U;
         Has_Run_Sweep = false;
         Last_Sweep_Ms = 0U;
+        Search_Scan_Dir = 0;
         Match_Start_Ms = 0U;
         Match_Final_Elapsed_Ms = 0U;
         Vision_Outage_Active = false;

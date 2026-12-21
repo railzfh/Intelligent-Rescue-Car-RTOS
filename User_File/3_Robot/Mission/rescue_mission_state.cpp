@@ -280,6 +280,7 @@ void Class_Rescue_Mission::Fault_Stop(uint32_t now_ms)
     Cluster_Reject_Count = 0U;
     Has_Run_Sweep = false;
     Last_Sweep_Ms = 0U;
+    Search_Scan_Dir = 0;
     Proven_Rear_Clear_M = 0.0f;
     Proven_Rear_Yaw_Accum_Rad = 0.0f;
     Gate_Closed_Cmd = false;
@@ -312,6 +313,7 @@ void Class_Rescue_Mission::Abort_Failed_Launch(uint32_t now_ms, bool enter_fault
     Cluster_Reject_Count = 0U;
     Has_Run_Sweep = false;
     Last_Sweep_Ms = 0U;
+    Search_Scan_Dir = 0;
     Proven_Rear_Clear_M = 0.0f;
     Proven_Rear_Yaw_Accum_Rad = 0.0f;
     Gate_Closed_Cmd = false;
@@ -475,15 +477,19 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     Escape_Relocate_On_Done = false;
     Pending_Separate_Turn_Rad = 0.0f;
     Pending_Separate_Turn_Sign = 0.0f;
+    Active_Separate_Turn_Sign = 1.0f;
     Separate_Backout_Target_M = 0.0f;
     Separate_Backout_Travelled_M = 0.0f;
     Separate_Backout_Straight_Started = false;
     Separate_Sweep_Active = false;
+    Separate_Sweep_Prep_Stage = 0U;
+    Separate_Sweep_Skip_Backout = false;
     Separate_Sweep_Turned_Rad = 0.0f;
     Separate_Sweep_Retreat_Started = false;
     Separate_Sweep_Retreat_M = 0.0f;
     Inspect_Hook_Active = false;
     Hook_Clear_Streak = 0U;
+    Hook_Pull_Travelled_M = 0.0f;
     Drop_Backout_Target_M = 0.0f;
     Drop_Backout_Travelled_M = 0.0f;
     Drop_Backout_Straight_Started = false;
@@ -534,6 +540,12 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
         next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
     {
         Reset_Drop_Recovery();
+    }
+    if (next == MISSION_PRE_MATCH || next == MISSION_LAUNCH_CROSS_BUMPS ||
+        next == MISSION_APPROACH_TARGET || next == MISSION_FIND_HOME ||
+        next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
+    {
+        Search_Scan_Dir = 0;
     }
     if (next == MISSION_PRE_MATCH || next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
     {
@@ -695,6 +707,7 @@ void Class_Rescue_Mission::Update_Step_Telemetry(const Struct_Mission_Inputs &in
             else if (Sub_Phase == 4U)
             {
                 code = MISSION_STEP_SEPARATE_SWEEP_CLOSE;
+                progress = Separate_Sweep_Prep_Stage;
             }
             else if (Sub_Phase == 5U)
             {
@@ -882,6 +895,7 @@ bool Class_Rescue_Mission::Is_Active_Reverse_State() const
            (State == MISSION_INSPECT_CORRAL && (Sub_Phase == 3U || Sub_Phase == 4U)) ||
            (State == MISSION_BACK_OUT_SEPARATE &&
             (Sub_Phase == 1U || Sub_Phase == 2U ||
+             (Sub_Phase == 4U && (Separate_Sweep_Prep_Stage == 1U || Separate_Sweep_Prep_Stage == 2U)) ||
              (Sub_Phase == 6U && Separate_Sweep_Retreat_Started) || Sub_Phase == 7U)) ||
            (State == MISSION_DROP_BACKOUT_VERIFY && Sub_Phase == 1U) ||
            (State == MISSION_ESCAPE_RECOVERY && (Sub_Phase == 0U || Sub_Phase == 1U));

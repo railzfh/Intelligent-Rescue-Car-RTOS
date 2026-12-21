@@ -106,9 +106,9 @@ struct Mission_Harness
         return m.On_Vision_State(Make_Near_Vision(seq++, g, b, o, c, u, flags, blocker_err_mrad), t);
     }
 
-    void launch_to_search()
+    void launch_to_search(uint8_t team = RESCUE_TEAM_RED, uint8_t start_zone = 1U)
     {
-        assert(m.On_Set_Config({RESCUE_TEAM_RED, 1U, RESCUE_MODE_COMPETITION, 1U}));
+        assert(m.On_Set_Config({team, start_zone, RESCUE_MODE_COMPETITION, 1U}));
         assert(far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 100U));
         in.button_pressed = true;
         const auto out = tick();
@@ -2564,8 +2564,9 @@ static void Test_Active_Cluster_Separation_DHook_LeftBackout_And_NoseLeft_CSweep
         assert(h.m.Get_State() == MISSION_FIND_HOME);
     }
 
-    // 2. Two consecutive non-cyan rejects escalate to closed-frame nose-LEFT (+omega CCW) C_SWEEP,
-    //    respect cooldown, and stale vision mid-C_SWEEP safely opens gate -> SEARCH_TARGET (never FIND_HOME).
+    // 2. Two consecutive non-cyan rejects escalate to open-gate right-offset nose-LEFT (+omega CCW) C_SWEEP:
+    //    Sub 4 keeps gate OPEN, backs out -0.16 m -> turns CW -0.58 rad -> advances +0.18 m to right side of cluster
+    //    -> Sub 5 open-gate nose-LEFT (+1.15 rad/s CCW, 1.40 rad) -> Sub 6 retreat -> Sub 7 standstill -> SEARCH (+omega).
     {
         Mission_Harness h;
         h.launch_to_search();
@@ -2607,7 +2608,7 @@ static void Test_Active_Cluster_Separation_DHook_LeftBackout_And_NoseLeft_CSweep
         h.in.chassis_motion_done = false;
         assert(h.m.Get_State() == MISSION_SEARCH_TARGET);
 
-        // Reject #2 (non-cyan excess) -> MUST escalate directly to in-place nose-LEFT C_SWEEP (Sub 4 -> 5 -> 6 -> 7)!
+        // Reject #2 (non-cyan excess in Sub 1) -> escalates to open-gate right-offset C_SWEEP (Sub 4 -> 5 -> 6 -> 7)!
         h.approach_to_inspect_creep();
         h.creep_to_inspect_closed();
         for (int k = 0; k < 3; ++k)
@@ -2616,18 +2617,42 @@ static void Test_Active_Cluster_Separation_DHook_LeftBackout_And_NoseLeft_CSweep
             out = h.tick(40U);
         }
         assert(h.m.Get_State() == MISSION_BACK_OUT_SEPARATE && h.m.Get_Sub_Phase() == 4U);
-        assert(h.m.Get_Step_Code() == MISSION_STEP_SEPARATE_SWEEP_CLOSE);
-        assert(out.gate_closed && !out.camera_near);
+        assert(h.m.Get_Step_Code() == MISSION_STEP_SEPARATE_SWEEP_CLOSE && h.m.Get_Step_Progress() == 0U);
+        assert(!out.gate_closed && !out.camera_near); // Gate MUST stay OPEN (never closes for C_SWEEP)!
 
-        // Sub 4 gate settled -> enters Sub 5 SWEEP_TURN_LEFT with ALWAYS +omega (CCW nose-LEFT)!
+        // Sub 4 Stage 0 (gate settled open) -> Stage 1 backout (-0.16 m)
         assert(h.far(TARGET_NONE, 0U, 0U, 0));
         out = h.tick(40U);
-        assert(h.m.Get_Sub_Phase() == 5U && h.m.Get_Step_Code() == MISSION_STEP_SEPARATE_SWEEP_TURN);
-        assert(out.gate_closed && !out.camera_near);
-        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.linear_mps > 0.0f && out.angular_rad_s >= 0.90f);
+        assert(h.m.Get_Sub_Phase() == 4U && h.m.Get_Step_Progress() == 1U);
+        assert(!out.gate_closed && out.drive_action == DRIVE_ACTION_START_DISTANCE && out.distance_m < -0.12f);
 
-        // Accumulate >= 1.15 rad CCW turn -> opens gate into Sub 6 SWEEP_RETREAT.
-        h.in.yaw_delta_rad = 0.40f;
+        // Sub 4 Stage 1 backout done -> Stage 3 CW turn right (-0.58 rad)
+        h.in.chassis_motion_done = true;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        out = h.tick(40U);
+        h.in.chassis_motion_done = false;
+        assert(h.m.Get_Sub_Phase() == 4U && h.m.Get_Step_Progress() == 3U);
+        assert(!out.gate_closed && out.drive_action == DRIVE_ACTION_START_TURN && out.delta_yaw_rad < -0.50f);
+
+        // Sub 4 Stage 3 CW turn done -> Stage 4 advance (+0.18 m to right side of cluster)
+        h.in.chassis_motion_done = true;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        out = h.tick(40U);
+        h.in.chassis_motion_done = false;
+        assert(h.m.Get_Sub_Phase() == 4U && h.m.Get_Step_Progress() == 4U);
+        assert(!out.gate_closed && out.drive_action == DRIVE_ACTION_START_DISTANCE && out.distance_m > 0.14f);
+
+        // Sub 4 Stage 4 advance done -> Sub 5 open-gate nose-LEFT (+omega CCW) sweep!
+        h.in.chassis_motion_done = true;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        out = h.tick(40U);
+        h.in.chassis_motion_done = false;
+        assert(h.m.Get_Sub_Phase() == 5U && h.m.Get_Step_Code() == MISSION_STEP_SEPARATE_SWEEP_TURN);
+        assert(!out.gate_closed && !out.camera_near);
+        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.linear_mps > 0.0f && out.angular_rad_s >= 1.05f);
+
+        // Accumulate >= 1.40 rad CCW turn -> Sub 6 SWEEP_RETREAT (gate stays open).
+        h.in.yaw_delta_rad = 0.50f;
         for (int k = 0; k < 3; ++k)
         {
             assert(h.far(TARGET_NONE, 0U, 0U, 0));
@@ -2637,13 +2662,13 @@ static void Test_Active_Cluster_Separation_DHook_LeftBackout_And_NoseLeft_CSweep
         assert(h.m.Get_Sub_Phase() == 6U && h.m.Get_Step_Code() == MISSION_STEP_SEPARATE_SWEEP_RETREAT);
         assert(!out.gate_closed && !out.camera_near);
 
-        // Sub 6 opens gate and starts retreat (v < 0, omega < 0 CW back toward scattered blocks).
+        // Sub 6 starts retreat (v < 0, omega < 0 CW back toward scattered blocks).
         assert(h.far(TARGET_NONE, 0U, 0U, 0));
         out = h.tick(40U);
-        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.linear_mps < -0.10f && out.angular_rad_s < -0.30f);
+        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.linear_mps < -0.10f && out.angular_rad_s < -0.25f);
 
-        // Complete 0.16 m retreat -> Sub 7 standstill -> SEARCH_TARGET.
-        h.in.forward_delta_m = -0.17f;
+        // Complete 0.18 m retreat -> Sub 7 standstill -> SEARCH_TARGET scanning LEFT (+omega).
+        h.in.forward_delta_m = -0.19f;
         assert(h.far(TARGET_NONE, 0U, 0U, 0));
         out = h.tick(40U);
         h.in.forward_delta_m = 0.0f;
@@ -2652,7 +2677,7 @@ static void Test_Active_Cluster_Separation_DHook_LeftBackout_And_NoseLeft_CSweep
         out = h.tick(40U);
         assert(h.m.Get_State() == MISSION_SEARCH_TARGET && !out.gate_closed);
 
-        // Cyan in corral MUST NEVER escalate to closed-gate C_SWEEP even past cooldown and >= 2 rejects!
+        // Cyan in corral MUST NEVER escalate to C_SWEEP even past cooldown and >= 2 rejects!
         h.tick(7500U); // advance past 7000 ms cooldown (vision stale briefly, then re-feed)
         assert(h.far(TARGET_NONE, 0U, 0U, 0));
         h.tick(40U);
@@ -2679,41 +2704,128 @@ static void Test_Active_Cluster_Separation_DHook_LeftBackout_And_NoseLeft_CSweep
         }
     }
 
-    // 3. Stale vision mid-C_SWEEP (Gate_Closed_Cmd == true, no cargo confirmed) MUST open gate -> SEARCH_TARGET, NOT FIND_HOME!
+    // 3. D_HOOK Sub 3 pull timeout after >= 10 cm CW reverse skips redundant Sub 4 backout/CW turn
+    //    and advances directly (+0.18 m) to the right side of the cluster before open-gate nose-LEFT sweep;
+    //    stale vision mid-C_SWEEP safely returns to SEARCH_TARGET with gate open.
     {
         Mission_Harness h;
         h.launch_to_search();
-        for (int r = 0; r < 2; ++r)
+
+        // Reject #1 (Sub 1 excess) -> LEFT_BACKOUT
+        h.approach_to_inspect_creep();
+        h.creep_to_inspect_closed();
+        for (int k = 0; k < 3; ++k) { assert(h.near(2U, 0U, 0U, 0U)); h.tick(40U); }
+        assert(h.m.Get_State() == MISSION_BACK_OUT_SEPARATE && h.m.Get_Sub_Phase() == 0U);
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        h.tick(40U);
+        h.in.forward_delta_m = -0.16f;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        h.tick(40U);
+        h.in.forward_delta_m = 0.0f;
+        h.in.chassis_motion_done = true;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        h.tick(40U);
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        h.tick(40U);
+        h.in.chassis_motion_done = false;
+        assert(h.m.Get_State() == MISSION_SEARCH_TARGET);
+
+        // Reject #2 via D_HOOK Sub 3 pull timeout with >= 0.15 m reverse travel -> Sub 4 skips Stage 1..3 -> Stage 4 advance!
+        assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID | VIS_FLAG_TARGET_HOOK_NEEDED, 190U, 0));
+        h.tick(40U);
+        for (int k = 0; k < 25 && h.m.Get_State() == MISSION_APPROACH_TARGET; ++k)
         {
-            h.approach_to_inspect_creep();
-            h.creep_to_inspect_closed();
-            for (int k = 0; k < 3; ++k) { assert(h.near(2U, 0U, 0U, 0U)); h.tick(40U); }
-            if (r == 0)
-            {
-                assert(h.far(TARGET_NONE, 0U, 0U, 0));
-                h.tick(40U);
-                h.in.forward_delta_m = -0.16f;
-                assert(h.far(TARGET_NONE, 0U, 0U, 0));
-                h.tick(40U);
-                h.in.forward_delta_m = 0.0f;
-                h.in.chassis_motion_done = true;
-                assert(h.far(TARGET_NONE, 0U, 0U, 0));
-                h.tick(40U);
-                assert(h.far(TARGET_NONE, 0U, 0U, 0));
-                h.tick(40U);
-                h.in.chassis_motion_done = false;
-            }
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID | VIS_FLAG_TARGET_HOOK_NEEDED, 190U, 0));
+            h.tick(50U);
         }
+        assert(h.m.Get_State() == MISSION_INSPECT_CORRAL && h.m.Get_Sub_Phase() == 0U);
+        h.in.chassis_motion_done = true;
+        h.tick(40U); // -> Sub 2
+        h.tick(40U); // -> Sub 3 HOOK_PULL
+        h.in.chassis_motion_done = false;
+        h.in.forward_delta_m = -0.007f; // ~21 cm over 30 ticks
+        for (int k = 0; k < 35 && h.m.Get_State() == MISSION_INSPECT_CORRAL; ++k)
+        {
+            assert(h.near(0U, 0U, 0U, 0U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR));
+            h.tick(50U);
+        }
+        h.in.forward_delta_m = 0.0f;
         assert(h.m.Get_State() == MISSION_BACK_OUT_SEPARATE && h.m.Get_Sub_Phase() == 4U);
+        // Gate settled open -> skips Stage 1/2/3 straight to Stage 4 (+0.18 m advance)!
         assert(h.far(TARGET_NONE, 0U, 0U, 0));
         auto out = h.tick(40U);
-        assert(h.m.Get_Sub_Phase() == 5U && out.gate_closed);
-        // Vision goes stale mid-C_SWEEP -> recovers with fresh frame -> MUST open gate and enter SEARCH_TARGET!
+        assert(h.m.Get_Sub_Phase() == 4U && h.m.Get_Step_Progress() == 4U);
+        assert(!out.gate_closed && out.drive_action == DRIVE_ACTION_START_DISTANCE && out.distance_m > 0.14f);
+        h.in.chassis_motion_done = true;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        out = h.tick(40U);
+        h.in.chassis_motion_done = false;
+        assert(h.m.Get_Sub_Phase() == 5U && !out.gate_closed);
+        // Vision goes stale mid-C_SWEEP -> recovers with fresh frame -> returns to SEARCH_TARGET with gate open!
         out = h.tick(900U);
         assert(h.m.Get_Step_Code() == MISSION_STEP_HOLD_VISION_STALE);
         assert(h.far(TARGET_NONE, 0U, 0U, 0));
         out = h.tick(40U);
         assert(h.m.Get_State() == MISSION_SEARCH_TARGET && !out.gate_closed);
+    }
+
+    // 4. Regression (013411 14s-70s): Z3 default search is CW (-omega), but after a CCW (+1.50 rad) SEPARATE_TURN,
+    //    SEARCH_TARGET MUST continue scanning CCW (+omega) instead of unwinding back into the same rejected cluster!
+    //    Also verify D_HOOK mode encountering swallowed_jump_to_far keeps gate OPEN and enters Sub 2 HOOK_SEAT.
+    {
+        Mission_Harness h;
+        h.launch_to_search(RESCUE_TEAM_RED, 3U); // Z3: initial post-launch search scans CW (-omega)
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        auto out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_SEARCH_TARGET);
+        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.angular_rad_s < -1.0f);
+
+        // Enter APPROACH in D_HOOK mode, drop into Pitch_Track_Low_Zone with close target y2=210, then jump to y2=95 for 6 frames.
+        assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID | VIS_FLAG_TARGET_HOOK_NEEDED, 210U, 0));
+        h.tick(40U);
+        assert(h.m.Get_State() == MISSION_APPROACH_TARGET);
+        h.in.gate_settled = false; // Simulate gate lowering 2100 -> 1928 us so pitch holds at 1145 us
+        for (int k = 0; k < 6; ++k)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID | VIS_FLAG_TARGET_HOOK_NEEDED, 210U, 0));
+            h.tick(50U);
+        }
+        h.in.gate_settled = true;
+        for (int k = 0; k < 6 && h.m.Get_State() == MISSION_APPROACH_TARGET; ++k)
+        {
+            assert(h.far(TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID | VIS_FLAG_TARGET_HOOK_NEEDED, 95U, 0));
+            out = h.tick(50U);
+        }
+        // MUST enter D_HOOK Sub 2 (HOOK_SEAT) with gate OPEN, NOT blind-close Sub 1!
+        assert(h.m.Get_State() == MISSION_INSPECT_CORRAL && h.m.Get_Sub_Phase() == 2U);
+        assert(h.m.Get_Step_Code() == MISSION_STEP_INSPECT_HOOK_SEAT);
+        assert(!out.gate_closed && out.camera_near);
+        assert(out.drive_action == DRIVE_ACTION_START_TURN && std::fabs(out.delta_yaw_rad + 0.21f) < 0.01f);
+
+        // Cyan in Sub 2 immediately aborts to LEFT_BACKOUT -> CCW SEPARATE_TURN (+1.50 rad) -> SEARCH_TARGET.
+        assert(h.near(1U, 0U, 0U, 1U));
+        out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_BACK_OUT_SEPARATE && h.m.Get_Sub_Phase() == 0U && !out.gate_closed);
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        h.tick(40U); // -> Sub 1 unhook arc
+        h.in.forward_delta_m = -0.16f;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        h.tick(40U); // -> straight back
+        h.in.forward_delta_m = 0.0f;
+        h.in.chassis_motion_done = true;
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        out = h.tick(40U); // -> Sub 3 SEPARATE_TURN (+1.50 rad CCW)
+        assert(out.drive_action == DRIVE_ACTION_START_TURN && out.delta_yaw_rad > 1.0f);
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        h.tick(40U); // -> SEARCH_TARGET
+        h.in.chassis_motion_done = false;
+        assert(h.m.Get_State() == MISSION_SEARCH_TARGET);
+
+        // First scan tick in SEARCH_TARGET MUST continue CCW (+omega), NOT reverse CW back into Z3 default!
+        assert(h.far(TARGET_NONE, 0U, 0U, 0));
+        out = h.tick(40U);
+        assert(h.m.Get_State() == MISSION_SEARCH_TARGET);
+        assert(out.drive_action == DRIVE_ACTION_VELOCITY && out.angular_rad_s > 1.0f);
     }
 }
 

@@ -133,7 +133,7 @@ Offset  0      1      2       3         4      5              6 .. 6+len-1     6
 | `26` | `uint8` | `delivered_orange` | 已确认交付的橘色伤员数 |
 | `27` | `uint8` | `max_materials_per_trip` | 当前生效的每趟物资上限（`1..3`） |
 | `28` | `uint8` | `mission_sub_phase` | 当前 `Step_*()` 内部子阶段号 `Sub_Phase`（`0..7`） |
-| `29` | `uint8` | `mission_step_code` | 当前细粒度执行步骤/等待分支码 `Enum_Mission_Step_Code`（`0..57`，覆盖全部 `Step_*()`、`D_HOOK` 左钩单抽、`C_SWEEP` 闭框左扫子分支与停稳/断流安全联锁） |
+| `29` | `uint8` | `mission_step_code` | 当前细粒度执行步骤/等待分支码 `Enum_Mission_Step_Code`（`0..57`，覆盖全部 `Step_*()`、`D_HOOK` 左钩单抽、`C_SWEEP` 开杆偏右左扫子分支与停稳/断流安全联锁） |
 | `30` | `uint8` | `drive_action` | 本周期底盘指令枚举 `Enum_Mission_Drive_Action`（`0=IDLE, 1=KEEP, 2=VELOCITY, 3=DISTANCE, 4=TURN, 5=SOFT_STOP, 6=E_STOP, 7=BENCH_1M`） |
 | `31` | `uint8` | `step_progress` | 当前步骤的实时计数（确认/受阻/残留/空框/超量帧计数、越障续跑次数或脱困/绕行次数） |
 | `32` | `uint8` | `drop_repush_count` | 本趟卸货残留累计复推次数 |

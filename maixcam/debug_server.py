@@ -166,10 +166,10 @@ MISSION_STEP_META: Dict[int, Tuple[str, str, str]] = {
     51: ("INSPECT_HOOK_SEAT", "Step_Inspect_Corral [Sub 2]", "左钩提取：顺时针轻偏压实进左钩槽"),
     52: ("INSPECT_HOOK_PULL", "Step_Inspect_Corral [Sub 3]", "左钩提取：带钩后退右转拉离并监测右杆净空"),
     53: ("INSPECT_HOOK_STOP", "Step_Inspect_Corral [Sub 4]", "左钩提取：拉离成功，停稳后再落杆复核"),
-    54: ("SEPARATE_SWEEP_CLOSE", "Step_Back_Out_Separate [Sub 4]", "闭框左扫：停稳落杆准备拨散密集堆"),
-    55: ("SEPARATE_SWEEP_TURN", "Step_Back_Out_Separate [Sub 5]", "闭框左扫：左侧固定杆向左旋转拨散外缘物块"),
-    56: ("SEPARATE_SWEEP_RETREAT", "Step_Back_Out_Separate [Sub 6]", "闭框左扫：抬杆右后退位回看拨出单块"),
-    57: ("SEPARATE_SWEEP_STANDSTILL", "Step_Back_Out_Separate [Sub 7]", "闭框左扫：退位刹停确认"),
+    54: ("SEPARATE_SWEEP_CLOSE", "Step_Back_Out_Separate [Sub 4]", "开杆左扫：退位右偏并贴至物块右侧就位"),
+    55: ("SEPARATE_SWEEP_TURN", "Step_Back_Out_Separate [Sub 5]", "开杆左扫：左侧固定杆外侧向左扫散物块"),
+    56: ("SEPARATE_SWEEP_RETREAT", "Step_Back_Out_Separate [Sub 6]", "开杆左扫：右后退位回看拨出单块"),
+    57: ("SEPARATE_SWEEP_STANDSTILL", "Step_Back_Out_Separate [Sub 7]", "开杆左扫：退位刹停确认"),
 }
 
 
