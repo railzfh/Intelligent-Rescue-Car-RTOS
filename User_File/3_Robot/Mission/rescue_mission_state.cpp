@@ -277,6 +277,10 @@ void Class_Rescue_Mission::Fault_Stop(uint32_t now_ms)
         State >= MISSION_LAUNCH_CROSS_BUMPS && State <= MISSION_ESCAPE_RECOVERY;
     Clear_Cargo();
     Reset_Drop_Recovery();
+    Cluster_Reject_Count = 0U;
+    Has_Run_Sweep = false;
+    Last_Sweep_Ms = 0U;
+    Search_Scan_Dir = 0;
     Proven_Rear_Clear_M = 0.0f;
     Proven_Rear_Yaw_Accum_Rad = 0.0f;
     Gate_Closed_Cmd = false;
@@ -306,6 +310,10 @@ void Class_Rescue_Mission::Abort_Failed_Launch(uint32_t now_ms, bool enter_fault
     Match_Final_Elapsed_Ms = 0U;
     Clear_Cargo();
     Reset_Drop_Recovery();
+    Cluster_Reject_Count = 0U;
+    Has_Run_Sweep = false;
+    Last_Sweep_Ms = 0U;
+    Search_Scan_Dir = 0;
     Proven_Rear_Clear_M = 0.0f;
     Proven_Rear_Yaw_Accum_Rad = 0.0f;
     Gate_Closed_Cmd = false;
@@ -469,6 +477,22 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     Escape_Relocate_On_Done = false;
     Pending_Separate_Turn_Rad = 0.0f;
     Pending_Separate_Turn_Sign = 0.0f;
+    Active_Separate_Turn_Sign = 1.0f;
+    Separate_Backout_Target_M = 0.0f;
+    Separate_Backout_Travelled_M = 0.0f;
+    Separate_Backout_Straight_Started = false;
+    Separate_Sweep_Active = false;
+    Separate_Sweep_Prep_Stage = 0U;
+    Separate_Sweep_Skip_Backout = false;
+    Separate_Sweep_Turned_Rad = 0.0f;
+    Separate_Sweep_Retreat_Started = false;
+    Separate_Sweep_Retreat_M = 0.0f;
+    Inspect_Hook_Active = false;
+    Hook_Clear_Streak = 0U;
+    Hook_Pull_Travelled_M = 0.0f;
+    Drop_Backout_Target_M = 0.0f;
+    Drop_Backout_Travelled_M = 0.0f;
+    Drop_Backout_Straight_Started = false;
     Escape_Arc_Travelled_M = 0.0f;
     Escape_Arc_Turned_Rad = 0.0f;
     Launch_Travelled_M = 0.0f;
@@ -482,6 +506,10 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
         Pitch_Track_Us = static_cast<float>(Config.pitch_track_init_us);
         Pitch_Track_Target_Us = Config.pitch_track_init_us;
         Last_Pitch_Track_Accept_Id = 0U;
+        Last_Pitch_Track_Ms = now_ms;
+        Approach_Saw_Low_Close_Target = false;
+        Approach_Low_Far_Jump_Frames = 0U;
+        Approach_Hook_Latched = false;
     }
     else
     {
@@ -489,6 +517,10 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
         Pitch_Track_Low_Zone = false;
         Pitch_Track_Us = static_cast<float>(Config.pitch_track_init_us);
         Pitch_Track_Target_Us = Config.pitch_track_init_us;
+        Last_Pitch_Track_Ms = 0U;
+        Approach_Saw_Low_Close_Target = false;
+        Approach_Low_Far_Jump_Frames = 0U;
+        Approach_Hook_Latched = false;
     }
     if (next != MISSION_APPROACH_HOME)
     {
@@ -497,6 +529,7 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     if (next == MISSION_PRE_MATCH || next == MISSION_SEARCH_TARGET || next == MISSION_INSPECT_CORRAL)
     {
         Drop_Detour_Attempts = 0U;
+        Drop_Oblique_Realign_Attempts = 0U;
     }
     if (next == MISSION_PRE_MATCH || next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP ||
         next == MISSION_SEARCH_TARGET || next == MISSION_INSPECT_CORRAL || next == MISSION_DROP_OPEN_AND_PUSH)
@@ -507,6 +540,12 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
         next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
     {
         Reset_Drop_Recovery();
+    }
+    if (next == MISSION_PRE_MATCH || next == MISSION_LAUNCH_CROSS_BUMPS ||
+        next == MISSION_APPROACH_TARGET || next == MISSION_FIND_HOME ||
+        next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
+    {
+        Search_Scan_Dir = 0;
     }
     if (next == MISSION_PRE_MATCH || next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
     {
@@ -621,6 +660,19 @@ void Class_Rescue_Mission::Update_Step_Telemetry(const Struct_Mission_Inputs &in
             {
                 code = MISSION_STEP_INSPECT_CREEP;
             }
+            else if (Sub_Phase == 2U)
+            {
+                code = MISSION_STEP_INSPECT_HOOK_SEAT;
+            }
+            else if (Sub_Phase == 3U)
+            {
+                code = MISSION_STEP_INSPECT_HOOK_PULL;
+                progress = Hook_Clear_Streak;
+            }
+            else if (Sub_Phase == 4U)
+            {
+                code = MISSION_STEP_INSPECT_HOOK_STOP;
+            }
             else if (in.chassis_active || !in.wheels_still || !in.gate_settled || !in.camera_settled)
             {
                 code = MISSION_STEP_INSPECT_WAIT_SETTLE;
@@ -648,9 +700,26 @@ void Class_Rescue_Mission::Update_Step_Telemetry(const Struct_Mission_Inputs &in
             {
                 code = MISSION_STEP_SEPARATE_STANDSTILL;
             }
-            else
+            else if (Sub_Phase == 3U)
             {
                 code = MISSION_STEP_SEPARATE_TURN;
+            }
+            else if (Sub_Phase == 4U)
+            {
+                code = MISSION_STEP_SEPARATE_SWEEP_CLOSE;
+                progress = Separate_Sweep_Prep_Stage;
+            }
+            else if (Sub_Phase == 5U)
+            {
+                code = MISSION_STEP_SEPARATE_SWEEP_TURN;
+            }
+            else if (Sub_Phase == 6U)
+            {
+                code = MISSION_STEP_SEPARATE_SWEEP_RETREAT;
+            }
+            else
+            {
+                code = MISSION_STEP_SEPARATE_SWEEP_STANDSTILL;
             }
             break;
         case MISSION_FIND_HOME:
@@ -823,7 +892,11 @@ bool Class_Rescue_Mission::Is_Reverse_Clearance_Lost(bool rear_sensor_clear) con
 bool Class_Rescue_Mission::Is_Active_Reverse_State() const
 {
     return Reverse_Motion_In_Flight ||
-           (State == MISSION_BACK_OUT_SEPARATE && (Sub_Phase == 1U || Sub_Phase == 2U)) ||
+           (State == MISSION_INSPECT_CORRAL && (Sub_Phase == 3U || Sub_Phase == 4U)) ||
+           (State == MISSION_BACK_OUT_SEPARATE &&
+            (Sub_Phase == 1U || Sub_Phase == 2U ||
+             (Sub_Phase == 4U && (Separate_Sweep_Prep_Stage == 1U || Separate_Sweep_Prep_Stage == 2U)) ||
+             (Sub_Phase == 6U && Separate_Sweep_Retreat_Started) || Sub_Phase == 7U)) ||
            (State == MISSION_DROP_BACKOUT_VERIFY && Sub_Phase == 1U) ||
            (State == MISSION_ESCAPE_RECOVERY && (Sub_Phase == 0U || Sub_Phase == 1U));
 }

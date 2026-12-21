@@ -1111,6 +1111,99 @@ class MaixcamVisionAndUITest(unittest.TestCase):
         self.assertTrue(st_orange.flags & VIS_FLAG_TARGET_VALID)
         self.assertGreater(st_orange.target_err_x_mrad, 200)
 
+    def test_evt007_deep_blue_mat_cyan_fp_suppressed_and_target_hazard_cm_hysteresis(self) -> None:
+        """Reproduce evt_007 (top-pinned deep blue mat slab with cy >= corral_top) and near-range cyan avoidance."""
+        cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam" / "config.json")
+        proc = RescueVisionProcessor(cfg)
+
+        # Case 1 (evt_007): blue_zone dropped out in NEAR view, blue mat extends y=0..215 (h=215, cy=107.5 >= 108)
+        deep_blue_mat_fp = Blob("cyan", 160, 0, 160, 218, 160 * 218, from_yolo=True, score=0.58, in_corral=True)
+        valid_green = Blob("green", 120, 175, 50, 42, 50 * 42, from_yolo=True, score=0.88, in_corral=True)
+        st_fp = proc.process(
+            [deep_blue_mat_fp, valid_green],
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+        )
+        self.assertEqual(st_fp.corral_green_cnt, 1)
+        self.assertEqual(st_fp.corral_cyan_cnt, 0)
+        self.assertTrue(st_fp.flags & VIS_FLAG_CORRAL_SAFE)
+
+        # Real large close-up cyan cube inside corral (y=34..120, 92x86, NOT pinned to top with h>=140) MUST fail closed.
+        real_close_cyan = Blob("cyan", 20, 34, 92, 86, 92 * 86, from_yolo=True, score=0.88, in_corral=True)
+        st_real = proc.process(
+            [real_close_cyan, valid_green],
+            camera_near_cmd=True,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH,
+            gate_closed=True,
+            gate_settled=True,
+        )
+        self.assertEqual(st_real.corral_cyan_cnt, 1)
+        self.assertFalse(st_real.flags & VIS_FLAG_CORRAL_SAFE)
+
+        # Case 2 (APPROACH #2): near-range green next to cyan 43x40 px apart (~13 cm on ground) must be penalized
+        # so the robot chooses a clean green instead of scooping the cyan hazard.
+        proc_t = RescueVisionProcessor(cfg)
+        risky_green = Blob("green", 116, 140, 48, 63, 48 * 63, from_yolo=True, score=0.90)  # cx=140, y2=203
+        nearby_cyan = Blob("cyan", 65, 94, 47, 48, 47 * 48, from_yolo=True, score=0.92)     # cx=88.5, y2=142 (~15cm)
+        clean_green = Blob("green", 215, 110, 36, 40, 36 * 40, from_yolo=True, score=0.88)  # cx=233, y2=150
+        st_pick = proc_t.process(
+            [risky_green, nearby_cyan, clean_green],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+        )
+        self.assertTrue(st_pick.flags & VIS_FLAG_TARGET_VALID)
+        # Clean green sits on right side (cx=233 -> negative bearing < -180 mrad).
+        self.assertLess(st_pick.target_err_x_mrad, -180)
+
+        # Case 3 (target lock hysteresis): two nearly tied clean greens should not ping-pong across frames.
+        proc_h = RescueVisionProcessor(cfg)
+        g_left = Blob("green", 70, 120, 26, 28, 26 * 28, from_yolo=True, score=0.90)   # cx=83, y2=148
+        g_right = Blob("green", 224, 120, 26, 28, 26 * 28, from_yolo=True, score=0.90) # cx=237, y2=148
+        st1 = proc_h.process([g_left, g_right], camera_near_cmd=False, camera_settled=True, team=TEAM_BLUE, first_green_unlocked=False)
+        first_sign = 1 if st1.target_err_x_mrad > 0 else -1
+        # Slightly nudge the OTHER green 8 px closer: hysteresis (-35 px bonus) keeps the locked target.
+        if first_sign > 0:
+            g_right_nudged = Blob("green", 224, 128, 26, 28, 26 * 28, from_yolo=True, score=0.90)
+            st2 = proc_h.process([g_left, g_right_nudged], camera_near_cmd=False, camera_settled=True, team=TEAM_BLUE, first_green_unlocked=False)
+        else:
+            g_left_nudged = Blob("green", 70, 128, 26, 28, 26 * 28, from_yolo=True, score=0.90)
+            st2 = proc_h.process([g_left_nudged, g_right], camera_near_cmd=False, camera_settled=True, team=TEAM_BLUE, first_green_unlocked=False)
+        self.assertEqual(1 if st2.target_err_x_mrad > 0 else -1, first_sign)
+
+        # Case 4 (152520 APPROACH ping-pong): low-confidence (<0.45) flickering edge cyan noise
+        # must NOT break target selection on a clean close green, while high-confidence (>=0.45) cyan still avoids it.
+        proc_n = RescueVisionProcessor(cfg)
+        close_green = Blob("green", 110, 100, 32, 34, 32 * 34, from_yolo=True, score=0.88)
+        far_green = Blob("green", 240, 50, 20, 22, 20 * 22, from_yolo=True, score=0.84)
+        noisy_cyan = Blob("cyan", 72, 92, 24, 26, 24 * 26, from_yolo=True, score=0.35)
+        st_noisy = proc_n.process(
+            [close_green, far_green, noisy_cyan],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+        )
+        self.assertGreater(st_noisy.target_err_x_mrad, 0)  # stays on close_green (cx=126 > left of center)
+        real_cyan = Blob("cyan", 72, 92, 24, 26, 24 * 26, from_yolo=True, score=0.85)
+        st_real_hz = proc_n.process(
+            [close_green, far_green, real_cyan],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=False,
+        )
+        self.assertLess(st_real_hz.target_err_x_mrad, -200)  # avoids real cyan -> switches to far_green
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -74,6 +74,7 @@ from .protocol import (
     VIS_FLAG_SETTLE_GEN_MASK,
     VIS_FLAG_SETTLE_GEN_SHIFT,
     VIS_FLAG_SWEEP_CLEAR,
+    VIS_FLAG_TARGET_HOOK_NEEDED,
     VIS_FLAG_TARGET_VALID,
     VisionState,
 )
@@ -132,7 +133,7 @@ MISSION_STEP_META: Dict[int, Tuple[str, str, str]] = {
     18: ("INSPECT_WAIT_NEAR", "Step_Inspect_Corral [Sub 1]", "吞块核验：等近视 NEAR 有效帧"),
     19: ("INSPECT_CONFIRM", "Step_Inspect_Corral [Sub 1]", "吞块核验：连续 3 帧核验围框"),
     20: ("SEPARATE_OPEN_WAIT", "Step_Back_Out_Separate [Sub 0]", "分离退避：等停稳与抬杆到位"),
-    21: ("SEPARATE_BACKOUT", "Step_Back_Out_Separate [Sub 1]", "分离退避：开杆直线倒车"),
+    21: ("SEPARATE_BACKOUT", "Step_Back_Out_Separate [Sub 1]", "分离退避：开杆右后弯退脱钩并清盲区"),
     22: ("SEPARATE_STANDSTILL", "Step_Back_Out_Separate [Sub 2]", "分离退避：倒车后停稳等待"),
     23: ("SEPARATE_TURN", "Step_Back_Out_Separate [Sub 3]", "分离退避：偏角转向重进"),
     24: ("FIND_HOME_WAIT_FAR", "Step_Find_Home", "寻安全区：等待平视 FAR 到位"),
@@ -162,6 +163,13 @@ MISSION_STEP_META: Dict[int, Tuple[str, str, str]] = {
     48: ("ESCAPE_REPOS_FWD", "Step_Escape_Recovery [Sub 5]", "换角复推：闭杆偏角直行移出死角"),
     49: ("MATCH_FINISHED", "Step_Terminal_State", "比赛结束（停机，按 PA15 可重来）"),
     50: ("FAULT_STOP", "Step_Terminal_State", "故障锁停（硬件正常后按 PA15 可恢复）"),
+    51: ("INSPECT_HOOK_SEAT", "Step_Inspect_Corral [Sub 2]", "左钩提取：顺时针轻偏压实进左钩槽"),
+    52: ("INSPECT_HOOK_PULL", "Step_Inspect_Corral [Sub 3]", "左钩提取：带钩后退右转拉离并监测右杆净空"),
+    53: ("INSPECT_HOOK_STOP", "Step_Inspect_Corral [Sub 4]", "左钩提取：拉离成功，停稳后再落杆复核"),
+    54: ("SEPARATE_SWEEP_CLOSE", "Step_Back_Out_Separate [Sub 4]", "开杆左扫：退位右偏并贴至物块右侧就位"),
+    55: ("SEPARATE_SWEEP_TURN", "Step_Back_Out_Separate [Sub 5]", "开杆左扫：左侧固定杆外侧向左扫散物块"),
+    56: ("SEPARATE_SWEEP_RETREAT", "Step_Back_Out_Separate [Sub 6]", "开杆左扫：右后退位回看拨出单块"),
+    57: ("SEPARATE_SWEEP_STANDSTILL", "Step_Back_Out_Separate [Sub 7]", "开杆左扫：退位刹停确认"),
 }
 
 
@@ -253,7 +261,7 @@ _VIS_FLAG_BITS = (
     (VIS_FLAG_OPPONENT_NEAR, "OPPONENT_NEAR"),
     (VIS_FLAG_OPPONENT_ZONE_NEAR, "OPPONENT_ZONE_NEAR"),
     (VIS_FLAG_REAR_CLEAR, "REAR_CLEAR"),
-    (VIS_FLAG_MOTION_STALLED, "MOTION_STALLED"),
+    (VIS_FLAG_TARGET_HOOK_NEEDED, "TARGET_HOOK_NEEDED"),
     (VIS_FLAG_DROP_PATH_CLEAR, "DROP_PATH_CLEAR"),
     (VIS_FLAG_HOME_PLANNED, "HOME_PLANNED"),
     (VIS_FLAG_HOME_RAW_RIGHT, "HOME_RAW_RIGHT"),
@@ -360,6 +368,7 @@ def _empty_vision_summary() -> Dict[str, Any]:
     return {
         "vis_seq": 0,
         "vis_view": "TR",
+        "target_type": 0,
         "corral_g": 0,
         "corral_b": 0,
         "corral_o": 0,
@@ -386,6 +395,7 @@ def build_vision_summary(
         vis_seq = int(vision_state.get("frame_seq", 0) or 0)
         cam_view = int(vision_state.get("camera_view", 0) or 0)
         vis_view = str(vision_state.get("camera_view_name") or _VIEW_NAMES.get(cam_view, str(cam_view)))
+        target_type = int(vision_state.get("target_type", 0) or 0)
         corral_g = int(vision_state.get("corral_green_cnt", 0) or 0)
         corral_b = int(vision_state.get("corral_black_cnt", 0) or 0)
         corral_o = int(vision_state.get("corral_orange_cnt", 0) or 0)
@@ -399,6 +409,7 @@ def build_vision_summary(
     else:
         vis_seq = int(vision_state.frame_seq)
         vis_view = _VIEW_NAMES.get(int(vision_state.camera_view), str(vision_state.camera_view))
+        target_type = int(vision_state.target_type)
         corral_g = int(vision_state.corral_green_cnt)
         corral_b = int(vision_state.corral_black_cnt)
         corral_o = int(vision_state.corral_orange_cnt)
@@ -423,6 +434,7 @@ def build_vision_summary(
     return {
         "vis_seq": vis_seq,
         "vis_view": vis_view,
+        "target_type": target_type,
         "corral_g": corral_g,
         "corral_b": corral_b,
         "corral_o": corral_o,
@@ -645,7 +657,11 @@ def serialize_frame_meta(
             "bench_camera_near": bool(ui.bench_camera_near),
         },
         "blobs": blob_items,
-        "ground_plan": getattr(processor, "last_ground_plan", None),
+        "ground_plan": (
+            processor.materialize_ground_plan_overlay()
+            if hasattr(processor, "materialize_ground_plan_overlay")
+            else getattr(processor, "last_ground_plan", None)
+        ),
     }
 
 
@@ -1317,17 +1333,22 @@ class MaixDebugServer:
                     "stall_counter_ms": int(tel.stall_counter_ms),
                     "yaw_deg": yaw_deg,
                     "pitch_target_us": int(tel.pitch_target_us),
+                    "battery_mv": int(tel.battery_mv),
                     "status_flags": int(tel.status_flags),
                     "fault_flags": int(tel.fault_flags),
                     "vis_seq": int(vis["vis_seq"]),
                     "vis_view": str(vis["vis_view"]),
+                    "target_type": int(vis.get("target_type", 0)),
                     "raw_home_err_mrad": int(vis["raw_home_err_mrad"]),
                     "home_err_mrad": int(vis["home_err_mrad"]),
                     "home_bottom_y": int(vis["home_bottom_y"]),
                     "target_err_mrad": int(vis["target_err_mrad"]),
                     "target_bottom_y": int(vis["target_bottom_y"]),
                     "corral_g": int(vis["corral_g"]),
+                    "corral_b": int(vis["corral_b"]),
+                    "corral_o": int(vis["corral_o"]),
                     "corral_c": int(vis["corral_c"]),
+                    "corral_u": int(vis["corral_u"]),
                     "plan_mode": str(vis["plan_mode"]),
                     "vis_flags": int(vis["vis_flags"]),
                 }

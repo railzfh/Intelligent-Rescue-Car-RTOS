@@ -17,6 +17,9 @@ from maixcam.protocol import (
     CAMERA_VIEW_FAR,
     CAMERA_VIEW_NEAR,
     MISSION_APPROACH_HOME,
+    MISSION_APPROACH_TARGET,
+    MISSION_BACK_OUT_SEPARATE,
+    MISSION_FIND_HOME,
     MISSION_PRE_MATCH,
     TEAM_BLUE,
     TEAM_RED,
@@ -44,10 +47,10 @@ def _cm_to_px(cfg: RescueVisionConfig, dx_cm: float, dy_cm: float) -> tuple[floa
 def _make_home_at_cm(cfg: RescueVisionConfig, dx_cm: float, dy_cm: float, *, label: str = "red_zone") -> Blob:
     """Create a synthetic safe-zone blob whose left (material) half aim point projects to (dx_cm, dy_cm)."""
     aim_u, aim_v = _cm_to_px(cfg, dx_cm, dy_cm)
-    # For left material half, aim_x = 0.5 * (x + divider_x) = x + 0.25 * w when divider_x = cx.
+    # For left material half, aim_x = x + 0.62 * (divider_x - x) = x + 0.31 * w when divider_x = cx.
     w = 96
     h = 44
-    x = int(round(aim_u - 0.25 * w))
+    x = int(round(aim_u - 0.31 * w))
     y = int(round(aim_v - h))
     return Blob(label, x, y, w, h, w * h, from_yolo=True, score=0.95)
 
@@ -115,7 +118,7 @@ class GroundPlannerTest(unittest.TestCase):
         w, h = 96, 40
         aim_u = 153.0
         home_y2 = 180
-        home = Blob("red_zone", int(round(aim_u - 0.25 * w)), home_y2 - h, w, h, w * h, from_yolo=True, score=0.95)
+        home = Blob("red_zone", int(round(aim_u - 0.31 * w)), home_y2 - h, w, h, w * h, from_yolo=True, score=0.95)
         st = self.proc.process(
             [home],
             camera_near_cmd=False,
@@ -582,7 +585,7 @@ class GroundPlannerTest(unittest.TestCase):
                     if home_in_fov and hp is not None:
                         w, h = 96, 44
                         blobs.append(
-                            Blob("red_zone", int(round(hp[0] - 0.25 * w)), int(round(hp[1] - h)), w, h, w * h, from_yolo=True, score=0.95)
+                            Blob("red_zone", int(round(hp[0] - 0.31 * w)), int(round(hp[1] - h)), w, h, w * h, from_yolo=True, score=0.95)
                         )
                     for kind, oxw, oyw in obs_list:
                         if kind == "cyan":
@@ -617,9 +620,9 @@ class GroundPlannerTest(unittest.TestCase):
                         reached = True
                         break
                     fwd_cone = 0.32 if (st.flags & VIS_FLAG_HOME_PLANNED) else 0.18
-                    v_cm_s = (0.15 - (0.15 - 0.052) * (abs(err) / fwd_cone)) * 100.0 if abs(err) <= fwd_cone else 0.0
+                    v_cm_s = (0.22 - (0.22 - 0.075) * (abs(err) / fwd_cone)) * 100.0 if abs(err) <= fwd_cone else 0.0
                     omega = (
-                        max(0.08 if v_cm_s > 0.0 else 0.20, min(0.95, 1.60 * abs(err))) * (1.0 if err >= 0.0 else -1.0)
+                        max(0.08 if v_cm_s > 0.0 else 0.20, min(1.35, 1.95 * abs(err))) * (1.0 if err >= 0.0 else -1.0)
                         if abs(err) > 0.07
                         else 0.0
                     )
@@ -667,6 +670,368 @@ class GroundPlannerTest(unittest.TestCase):
         )
         self.assertTrue(st_l.flags & VIS_FLAG_HOME_PLANNED)
         self.assertFalse(st_l.flags & VIS_FLAG_HOME_RAW_RIGHT)
+
+    def test_state_gating_and_lazy_overlay_materialization(self) -> None:
+        """Planner skips non-home states to save SG2002 CPU and lazily populates GUI overlay on demand."""
+        home = _make_home_at_cm(self.cfg, 95.0, 0.0, label="blue_zone")
+        cyan = _make_block_at_cm(self.cfg, "cyan", 52.0, 0.0)
+
+        # Non-home states (APPROACH_TARGET / BACK_OUT_SEPARATE) must skip ground planning while keeping raw home_valid.
+        for skip_state in (MISSION_APPROACH_TARGET, MISSION_BACK_OUT_SEPARATE):
+            st_skip = self.proc.process(
+                [home, cyan],
+                camera_near_cmd=False,
+                camera_settled=True,
+                team=TEAM_BLUE,
+                first_green_unlocked=True,
+                mission_state=skip_state,
+                build_plan_overlay=False,
+            )
+            self.assertTrue(st_skip.flags & VIS_FLAG_HOME_VALID)
+            self.assertFalse(st_skip.flags & VIS_FLAG_HOME_PLANNED)
+            self.assertIsNone(self.proc.last_ground_plan)
+
+        # FIND_HOME / APPROACH_HOME with build_plan_overlay=False computes detour but defers heavy pixel rings.
+        st_lazy = self.proc.process(
+            [home, cyan],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_FIND_HOME,
+            build_plan_overlay=False,
+        )
+        self.assertTrue(st_lazy.flags & VIS_FLAG_HOME_PLANNED)
+        plan = self.proc.last_ground_plan
+        assert plan is not None
+        self.assertEqual(plan["path_px"], [])
+        self.assertEqual(plan["obstacles"][0]["edge_px"], [])
+
+        # Calling serialize_frame_meta lazily materializes full path_px and obstacle edge_px for GUI/blackbox.
+        ui = TouchUIController(480, 640)
+        tel = Telemetry(
+            team=TEAM_BLUE,
+            mission_state=MISSION_FIND_HOME,
+            status_flags=TEL_FLAG_CAMERA_SETTLED | TEL_FLAG_GATE_CLOSED | TEL_FLAG_GATE_SETTLED,
+        )
+        meta = serialize_frame_meta(
+            uptime_ms=2000,
+            fps=20.0,
+            backend_tag="YOLO",
+            link_tag="USB",
+            serial_device="/dev/ttyACM0",
+            cfg=self.cfg,
+            telemetry=tel,
+            vision_state=st_lazy,
+            blobs=[home, cyan],
+            ui=ui,
+            light_mode="auto",
+            light_on=False,
+            light_available=True,
+            processor=self.proc,
+        )
+        self.assertGreaterEqual(len(meta["ground_plan"]["path_px"]), 2)
+        self.assertGreaterEqual(len(meta["ground_plan"]["obstacles"][0]["edge_px"]), 8)
+
+    def test_direct_path_matches_steering_visible_lookahead_and_no_close_sideways_hook(self) -> None:
+        """Reproduce 152520 vf=251/255 (GUI vs steer mismatch) and vf=470 (close-range -545 mrad hook)."""
+        # Latch BLUE Z4 launch yaw = +36.6 deg -> home_entry_yaw = -143.4 deg.
+        self.proc.process(
+            [],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_PRE_MATCH,
+            start_zone=4,
+            yaw_cdeg=3660,
+            config_locked=False,
+        )
+        self.proc.process(
+            [],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=3660,
+            config_locked=True,
+        )
+
+        # Case 1 (152520 vf=251): clear far oblique approach (127 cm, +13 cm left, yaw=-166.2 deg).
+        # Steering MUST exactly match Pure Pursuit lookahead (no hidden Stanley divergence), and
+        # lookahead_px must remain visible inside the 224 px camera frame.
+        home_far = _make_home_at_cm(self.cfg, 127.0, 13.0, label="blue_zone")
+        st_far = self.proc.process(
+            [home_far],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=-16620,
+            config_locked=True,
+        )
+        plan_far = self.proc.last_ground_plan
+        assert plan_far is not None
+        self.assertEqual(plan_far["mode"], "direct")
+        lx, ly = plan_far["lookahead_cm"]
+        pp_mrad = int(round(math.atan2(ly, lx + self.cfg.ground_l_front_cm) * 1000.0))
+        self.assertLessEqual(abs(st_far.home_err_x_mrad - pp_mrad), 2)
+        self.assertIsNotNone(plan_far["lookahead_px"])
+        self.assertLessEqual(plan_far["lookahead_px"][1], float(self.cfg.frame_height))
+
+        # Case 2 (152520 vf=470): close post-detour oblique approach (39.3 cm, -10.2 cm, yaw=-170.1 deg).
+        # Standoff taper + angle clamp must prevent the -545 mrad sideways hook and stay inside rolling cone.
+        home_close = _make_home_at_cm(self.cfg, 39.3, -10.2, label="blue_zone")
+        st_close = self.proc.process(
+            [home_close],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=-17010,
+            config_locked=True,
+        )
+        plan_close = self.proc.last_ground_plan
+        assert plan_close is not None
+        self.assertGreater(st_close.home_err_x_mrad, -300)
+        hx_c = plan_close["home_cm"][0]
+        l_steer_c = self.cfg.ground_l_front_cm * max(0.0, min(1.0, (hx_c - 25.0) / 30.0))
+        self.assertLessEqual(
+            abs(
+                st_close.home_err_x_mrad
+                - int(round(math.atan2(plan_close["lookahead_cm"][1], plan_close["lookahead_cm"][0] + l_steer_c) * 1000.0))
+            ),
+            2,
+        )
+
+    def test_172543_no_close_spin_trap_no_aligned_overshoot_and_near_steer_authority(self) -> None:
+        """Reproduce 172543 vf=128 (spin trap), vf=503 (over-steer), and vf=535 (close-range attenuation)."""
+        # Latch BLUE Z4 launch yaw = -17.16 deg -> home_entry_yaw = +162.84 deg.
+        self.proc.process(
+            [],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_PRE_MATCH,
+            start_zone=4,
+            yaw_cdeg=-1716,
+            config_locked=False,
+        )
+        self.proc.process(
+            [],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=-1716,
+            config_locked=True,
+        )
+
+        # Case 1 (172543 vf=128): hx=41.5, hy=-15.3, yaw=137.8 deg (theta_in=+25 deg), blackbar visible.
+        # Direct steering MUST stay inside STM32 320 mrad forward rolling cone so vx never drops to 0.
+        h128 = _make_home_at_cm(self.cfg, 41.5, -15.3, label="blue_zone")
+        home_128 = Blob(h128.label, h128.x, h128.y, h128.w, h128.h, h128.pixels, from_yolo=True, score=0.95, divider_x=h128.cx)
+        st_128 = self.proc.process(
+            [home_128],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=13780,
+            config_locked=True,
+        )
+        self.assertGreater(st_128.home_err_x_mrad, -310)
+        self.assertLess(st_128.home_err_x_mrad, -150)
+
+        # Case 2 (172543 vf=503): hx=83.3, hy=-7.3, yaw=157.6 deg (theta_in=+5.3 deg).
+        # Without aggressive 0.35*e_lat lead, steering gently trims right (>-165 mrad, not -210 mrad).
+        home_503 = _make_home_at_cm(self.cfg, 83.3, -7.3, label="blue_zone")
+        st_503 = self.proc.process(
+            [home_503],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=15760,
+            config_locked=True,
+        )
+        self.assertGreater(st_503.home_err_x_mrad, -165)
+        self.assertLess(st_503.home_err_x_mrad, -90)
+
+        # Case 3 (172543 vf=535): hx=30.4, hy=+5.4, yaw=156.8 deg.
+        # Close-range l_steer taper preserves full centering authority (~+157 mrad, not +105 mrad).
+        home_535 = _make_home_at_cm(self.cfg, 30.4, 5.4, label="blue_zone")
+        st_535 = self.proc.process(
+            [home_535],
+            camera_near_cmd=False,
+            camera_settled=True,
+            team=TEAM_BLUE,
+            first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME,
+            start_zone=4,
+            yaw_cdeg=15680,
+            config_locked=True,
+        )
+        self.assertGreaterEqual(st_535.home_err_x_mrad, 145)
+
+    def test_2dof_safe_zone_true_edge_inverse_solver_oblique_and_padding(self) -> None:
+        """2-DOF 66x36 cm solver recovers true front ramp edge on oblique/clipped/padded detections."""
+        from maixcam.vision import _clip_poly_dx_min, _clip_poly_rect
+
+        cfg = self.cfg
+        h_c2p = cfg.ground_h_front_cm_to_px
+        fw, fh = float(cfg.frame_width), float(cfg.frame_height)
+
+        def _project_zone_blobs(
+            cx: float,
+            cy: float,
+            theta_in: float,
+            *,
+            label: str = "red_zone",
+            include_bb: bool = True,
+            bot_pad_px: int = 0,
+        ) -> list[Blob]:
+            nx, ny = math.cos(theta_in), math.sin(theta_in)
+            tx, ty = ny, -nx
+            corners = [
+                (cx - 18.0 * nx - 33.0 * tx, cy - 18.0 * ny - 33.0 * ty),
+                (cx - 18.0 * nx + 33.0 * tx, cy - 18.0 * ny + 33.0 * ty),
+                (cx + 18.0 * nx + 33.0 * tx, cy + 18.0 * ny + 33.0 * ty),
+                (cx + 18.0 * nx - 33.0 * tx, cy + 18.0 * ny - 33.0 * ty),
+            ]
+            poly_cm = _clip_poly_dx_min(corners, 5.0)
+            px_pts = [_cm_to_px(cfg, gx, gy) for gx, gy in poly_cm]
+            clipped = _clip_poly_rect(px_pts, fw, fh)
+            x1 = int(round(min(p[0] for p in clipped)))
+            y1 = int(round(min(p[1] for p in clipped)))
+            x2 = int(round(max(p[0] for p in clipped)))
+            y2 = min(int(fh), int(round(max(p[1] for p in clipped))) + bot_pad_px)
+
+            bb_blob = None
+            div_x = None
+            if include_bb:
+                bb_corners = [
+                    (cx - 15.0 * nx - 1.0 * tx, cy - 15.0 * ny - 1.0 * ty),
+                    (cx - 15.0 * nx + 1.0 * tx, cy - 15.0 * ny + 1.0 * ty),
+                    (cx + 15.0 * nx + 1.0 * tx, cy + 15.0 * ny + 1.0 * ty),
+                    (cx + 15.0 * nx - 1.0 * tx, cy + 15.0 * ny - 1.0 * ty),
+                ]
+                bpoly = _clip_poly_dx_min(bb_corners, 5.0)
+                bpx = [_cm_to_px(cfg, gx, gy) for gx, gy in bpoly]
+                bclip = _clip_poly_rect(bpx, fw, fh)
+                if len(bclip) >= 3:
+                    bx1 = int(round(min(p[0] for p in bclip)))
+                    by1 = int(round(min(p[1] for p in bclip)))
+                    bx2 = int(round(max(p[0] for p in bclip)))
+                    by2 = int(round(max(p[1] for p in bclip)))
+                    if bx2 > bx1 and by2 > by1:
+                        bb_blob = Blob(
+                            "blackbar", bx1, by1, bx2 - bx1, by2 - by1, (bx2 - bx1) * (by2 - by1), from_yolo=True, score=0.82
+                        )
+                        div_x = bb_blob.cx
+            zone = Blob(label, x1, y1, x2 - x1, y2 - y1, (x2 - x1) * (y2 - y1), from_yolo=True, score=0.90, divider_x=div_x)
+            return [zone, bb_blob] if bb_blob is not None else [zone]
+
+        # Latch RED Z2 (launch South = +132.7 deg -> RED home entry North = -47.3 deg).
+        proc = RescueVisionProcessor(cfg)
+        proc.process(
+            [], camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
+            mission_state=MISSION_PRE_MATCH, start_zone=2, yaw_cdeg=13270, config_locked=False,
+        )
+        proc.process(
+            [], camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=False,
+            mission_state=MISSION_APPROACH_HOME, start_zone=2, yaw_cdeg=13270, config_locked=True,
+        )
+
+        # 1. Steep oblique right-clipped approach (theta_in = -58 deg, C=(79.5, -44.6) matching 213602 u=112):
+        #    True MAT front-edge aim is ~(75.6, -24.1) cm (v ~ 85 px), whereas raw bbox y2 dips down near ~140 px!
+        theta_obl = math.radians(-58.0)
+        yaw_obl_cdeg = int(round(math.degrees(-math.radians(47.3) - theta_obl) * 100.0))
+        blobs_obl = _project_zone_blobs(79.5, -44.6, theta_obl, label="red_zone", include_bb=True)
+        raw_y2 = blobs_obl[0].y2
+        st_obl = proc.process(
+            blobs_obl, camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
+            carrying_casualty=False, mission_state=MISSION_APPROACH_HOME, start_zone=2,
+            yaw_cdeg=yaw_obl_cdeg, config_locked=True, build_plan_overlay=False,
+        )
+        plan_lazy = proc.last_ground_plan
+        assert plan_lazy is not None
+        self.assertTrue(plan_lazy["zone_fit_ok"])
+        self.assertTrue(plan_lazy["zone_fit_used_bb"])
+        self.assertEqual(plan_lazy["zone_quad_px"], [])
+        self.assertEqual(plan_lazy["zone_front_edge_px"], [])
+        self.assertAlmostEqual(plan_lazy["zone_center_cm"][0], 79.5, delta=2.0)
+        self.assertAlmostEqual(plan_lazy["zone_center_cm"][1], -44.6, delta=2.0)
+        # True front-edge aim pixel y is far higher (smaller) than the inflated near-corner bbox y2.
+        self.assertLess(st_obl.home_bottom_y, raw_y2 - 30)
+        self.assertGreater(plan_lazy["home_cm"][0], 72.0)
+
+        # Materializing overlay populates true quad, front ramp edge, and divider segments lazily.
+        plan_ov = proc.materialize_ground_plan_overlay()
+        assert plan_ov is not None
+        self.assertGreaterEqual(len(plan_ov["zone_quad_px"]), 3)
+        self.assertEqual(len(plan_ov["zone_front_edge_px"]), 2)
+        self.assertEqual(len(plan_ov["zone_divider_px"]), 2)
+
+        # 2. Straight-on close approach carrying CAS (right half) with +30 px empty-floor YOLO y2 padding:
+        #    Solver ignores fake bottom padding and keeps home_bottom_y at true front edge (~162, < 190).
+        theta_str = math.radians(10.0)
+        yaw_str_cdeg = int(round(math.degrees(-math.radians(47.3) - theta_str) * 100.0))
+        blobs_pad = _project_zone_blobs(53.5, 20.0, theta_str, label="red_zone", include_bb=True, bot_pad_px=30)
+        self.assertGreaterEqual(blobs_pad[0].y2, 195)
+        st_pad = proc.process(
+            blobs_pad, camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
+            carrying_casualty=True, mission_state=MISSION_APPROACH_HOME, start_zone=2,
+            yaw_cdeg=yaw_str_cdeg, config_locked=True,
+        )
+        assert proc.last_ground_plan is not None
+        self.assertTrue(proc.last_ground_plan["zone_fit_ok"])
+        self.assertLess(st_pad.home_bottom_y, 175)
+        # CAS right-half front aim: cx - 18*cos(10) + 12.54*sin(10) ~ 38 cm, cy - 18*sin(10) - 12.54*cos(10) ~ +4.5 cm
+        self.assertAlmostEqual(proc.last_ground_plan["home_cm"][0], 38.0, delta=2.5)
+        self.assertAlmostEqual(proc.last_ground_plan["home_cm"][1], 4.5, delta=2.5)
+
+        # 3. Very close straight-on (aim_cm.x <= 26.6 cm) clamps home_bottom_y cleanly to frame_height (224).
+        yaw_zero_cdeg = int(round(math.degrees(-math.radians(47.3)) * 100.0))
+        blobs_near = _project_zone_blobs(42.0, 12.5, 0.0, label="red_zone", include_bb=True)
+        st_near = proc.process(
+            blobs_near, camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
+            carrying_casualty=True, mission_state=MISSION_APPROACH_HOME, start_zone=2,
+            yaw_cdeg=yaw_zero_cdeg, config_locked=True,
+        )
+        assert proc.last_ground_plan is not None
+        self.assertTrue(proc.last_ground_plan["zone_fit_ok"])
+        self.assertEqual(st_near.home_bottom_y, cfg.frame_height)
+
+        # 4. Graceful fallback (zone_fit_ok=False) when IMU is unlatched or tiny edge sliver (<55 px) without blackbar.
+        proc_no_imu = RescueVisionProcessor(cfg)
+        proc_no_imu.process(
+            blobs_obl, camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME, config_locked=False,
+        )
+        assert proc_no_imu.last_ground_plan is not None
+        self.assertFalse(proc_no_imu.last_ground_plan["zone_fit_ok"])
+
+        sliver = Blob("red_zone", 0, 35, 35, 50, 1750, from_yolo=True, score=0.80)
+        proc.process(
+            [sliver], camera_near_cmd=False, camera_settled=True, team=TEAM_RED, first_green_unlocked=True,
+            mission_state=MISSION_APPROACH_HOME, start_zone=2, yaw_cdeg=yaw_obl_cdeg, config_locked=True,
+        )
+        assert proc.last_ground_plan is not None
+        self.assertFalse(proc.last_ground_plan["zone_fit_ok"])
 
 
 if __name__ == "__main__":

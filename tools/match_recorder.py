@@ -90,17 +90,22 @@ TELEMETRY_20HZ_CSV_FIELDS: Tuple[str, ...] = (
     "stall_counter_ms",
     "yaw_deg",
     "pitch_target_us",
+    "battery_mv",
     "status_flags",
     "fault_flags",
     "vis_seq",
     "vis_view",
+    "target_type",
     "raw_home_err_mrad",
     "home_err_mrad",
     "home_bottom_y",
     "target_err_mrad",
     "target_bottom_y",
     "corral_g",
+    "corral_b",
+    "corral_o",
     "corral_c",
+    "corral_u",
     "plan_mode",
     "vis_flags",
 )
@@ -399,9 +404,10 @@ class MatchVideoRecorder:
         self._tel20hz_writer: Any = None
         self._tel20hz_rows: int = 0
         self._tel20hz_last_seq: int = 0
+        self._match_start_uptime_ms: Optional[int] = None
         self._events_dir: Optional[Path] = None
         self._events_saved: int = 0
-        self._event_dedup: Dict[str, int] = {}
+        self._event_dedup: Dict[Tuple[str, str], int] = {}
 
         self.start_monotonic: float = 0.0
         self.last_write_monotonic: float = 0.0
@@ -525,6 +531,15 @@ class MatchVideoRecorder:
         self._tel20hz_writer = None
         self._tel20hz_rows = 0
         self._tel20hz_last_seq = 0
+        self._match_start_uptime_ms = None
+        tel_start = (meta or {}).get("telemetry") or {}
+        try:
+            start_up = int(tel_start.get("uptime_ms") or 0)
+            start_el = int(tel_start.get("match_elapsed_ms") or 0)
+            if start_up > 0 and start_el >= 0 and start_up >= start_el:
+                self._match_start_uptime_ms = max(0, start_up - start_el)
+        except (TypeError, ValueError):
+            self._match_start_uptime_ms = None
         self._events_dir = events_dir
         self._events_saved = 0
         self._event_dedup = {}
@@ -636,6 +651,7 @@ class MatchVideoRecorder:
                 return 0
 
         written = 0
+        min_up = (self._match_start_uptime_ms - 250) if self._match_start_uptime_ms is not None else None
         for row in samples:
             if not isinstance(row, dict):
                 continue
@@ -644,6 +660,12 @@ class MatchVideoRecorder:
                 continue
             if seq > self._tel20hz_last_seq:
                 self._tel20hz_last_seq = seq
+            if min_up is not None and row.get("uptime_ms") is not None:
+                try:
+                    if int(row["uptime_ms"]) < min_up:
+                        continue
+                except (TypeError, ValueError):
+                    pass
             try:
                 self._tel20hz_writer.writerow(row)
                 written += 1
@@ -667,15 +689,24 @@ class MatchVideoRecorder:
         source: str = "device",
         event_seq: Optional[int] = None,
     ) -> Optional[Path]:
-        """Save a raw unboxed anomaly JPEG into ``<match>_events/`` with 1 s per-reason deduplication."""
+        """Save a raw unboxed anomaly JPEG into ``<match>_events/`` with per-source 1 s deduplication.
+
+        Device-side captures (``source="device"``) are never suppressed by an earlier PC fallback snapshot,
+        while redundant PC fallback snapshots are skipped if a device capture for the same reason already landed.
+        """
         if not self.is_recording or self._events_dir is None or not image_bytes:
             return None
         reason_tok = _sanitize_filename_token(reason, default="EVENT").lower()
+        source_tok = _sanitize_filename_token(source, default="device").lower()
         ms_val = max(0, int(match_elapsed_ms))
-        last_ms = self._event_dedup.get(reason_tok)
-        if last_ms is not None and abs(ms_val - last_ms) < 1000:
+        last_same = self._event_dedup.get((source_tok, reason_tok))
+        if last_same is not None and abs(ms_val - last_same) < 1000:
             return None
-        self._event_dedup[reason_tok] = ms_val
+        if source_tok != "device":
+            last_dev = self._event_dedup.get(("device", reason_tok))
+            if last_dev is not None and abs(ms_val - last_dev) < 1000:
+                return None
+        self._event_dedup[(source_tok, reason_tok)] = ms_val
 
         try:
             self._events_dir.mkdir(parents=True, exist_ok=True)
@@ -717,6 +748,7 @@ class MatchVideoRecorder:
         tel20hz_path = self._tel20hz_path
         tel20hz_fp = self._tel20hz_fp
         tel20hz_rows = self._tel20hz_rows
+        match_start_uptime_ms = self._match_start_uptime_ms
         events_dir = self._events_dir
         events_saved = self._events_saved
         jsonl_frames = self.jsonl_frames
@@ -735,6 +767,7 @@ class MatchVideoRecorder:
         self._tel20hz_writer = None
         self._tel20hz_rows = 0
         self._tel20hz_last_seq = 0
+        self._match_start_uptime_ms = None
         self._events_dir = None
         self._events_saved = 0
         self._event_dedup = {}
@@ -761,6 +794,7 @@ class MatchVideoRecorder:
         saved_jsonl: Optional[Path] = jsonl_path if (jsonl_path is not None and jsonl_path.exists()) else None
         saved_tel20hz: Optional[Path] = tel20hz_path if (tel20hz_rows > 0 and tel20hz_path is not None and tel20hz_path.exists()) else None
         saved_timeline: Optional[Path] = None
+        exported_timeline_count = 0
         saved_events_dir: Optional[Path] = events_dir if (events_saved > 0 and events_dir is not None and events_dir.exists()) else None
 
         if written == 0 and path is not None:
@@ -779,11 +813,33 @@ class MatchVideoRecorder:
             events_saved = 0
             jsonl_frames = 0
         elif path is not None and timeline_rows:
-            _, timeline_p, _, _ = _companion_paths(path)
-            try:
-                saved_timeline = export_step_timeline_csv(timeline_p, timeline_rows)
-            except OSError:
-                saved_timeline = None
+            filtered_timeline = list(timeline_rows)
+            if match_start_uptime_ms is not None:
+                min_up = match_start_uptime_ms - 250
+                kept_rows: List[Dict[str, Any]] = []
+                for r in filtered_timeline:
+                    if not isinstance(r, dict):
+                        continue
+                    raw_up = r.get("uptime_ms")
+                    if raw_up is not None:
+                        try:
+                            if int(raw_up) < min_up:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
+                    kept_rows.append(r)
+                filtered_timeline = kept_rows
+            if filtered_timeline:
+                _, timeline_p, _, _ = _companion_paths(path)
+                try:
+                    saved_timeline = export_step_timeline_csv(timeline_p, filtered_timeline)
+                except OSError:
+                    saved_timeline = None
+                exported_timeline_count = len(filtered_timeline) if saved_timeline is not None else 0
+            else:
+                exported_timeline_count = 0
+        else:
+            exported_timeline_count = 0
 
         pruned = prune_old_videos(self.video_dir, max_videos=self.max_videos)
         return {
@@ -791,7 +847,7 @@ class MatchVideoRecorder:
             "jsonl_path": saved_jsonl,
             "jsonl_frames": jsonl_frames,
             "timeline_path": saved_timeline,
-            "timeline_rows": len(timeline_rows) if (saved_timeline is not None and timeline_rows) else 0,
+            "timeline_rows": exported_timeline_count,
             "tel20hz_path": saved_tel20hz,
             "tel20hz_rows": tel20hz_rows,
             "events_dir": saved_events_dir,

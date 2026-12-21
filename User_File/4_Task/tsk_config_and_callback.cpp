@@ -52,8 +52,8 @@ bool init_finished = false;
 static const Enum_Motor_DJI_ID M2006_ID[2] = {Motor_DJI_ID_0x201, Motor_DJI_ID_0x202};
 // 车体前进时，右轮用负转速，左轮用正转速。
 static const float M2006_Direction[2] = {-1.0f, 1.0f};
-static const float M2006_Forward_Rpm = 75.0f; // 原装36:1减速箱输出轴转速（整体提速1.5倍）
-static const float M2006_Acceleration_Rpm_Per_S = 75.0f;
+static const float M2006_Forward_Rpm = 110.0f; // 原装36:1减速箱输出轴转速（第一档提速：约 0.30 m/s，实测原 75 rpm 仅用 38% 扭矩）
+static const float M2006_Acceleration_Rpm_Per_S = 110.0f;
 // C610驱动的扭矩输入为输出轴 Nm。1.2 Nm 约对应 6.7 A 电流指令（C610 额定 10 A 内）。
 static const float M2006_Torque_Limit = 1.2f;
 static const uint32_t M2006_Feedback_Timeout_Ms = 100U;
@@ -87,7 +87,7 @@ static const Struct_Chassis_Config Chassis_Drive_Config = {
     Drive_Wheel_Radius_M,
     Drive_Effective_Track_Width_M,
     M2006_Forward_Rpm * BASIC_MATH_RPM_TO_RADPS,
-    150.0f * BASIC_MATH_RPM_TO_RADPS,
+    220.0f * BASIC_MATH_RPM_TO_RADPS,
     M2006_Torque_Limit,
     0.78f,
     0.35f,
@@ -1008,6 +1008,7 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
         (pitch_tracking_prev || (Pitch_Servo.Is_Settled() && (Pitch_Servo.Get_Target_Us() == desired_pitch_us)));
     mission_in.forward_delta_m = ctx.forward_delta_m;
     mission_in.yaw_delta_rad = ctx.yaw_delta_rad;
+    mission_in.yaw_rate_rad_s = (snap.attitude_fresh && std::isfinite(snap.yaw_rate)) ? snap.yaw_rate : 0.0f;
     mission_in.heading_rad = snap.heading;
     mission_in.heading_valid = snap.attitude_fresh && std::isfinite(snap.heading);
     mission_in.motor_feedback_seq[0] = snap.fb_seq[0];

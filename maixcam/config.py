@@ -83,11 +83,11 @@ class RescueVisionConfig:
     ground_planner_enabled: bool = True
     ground_l_front_cm: float = 19.0
     ground_car_width_cm: float = 23.0
-    ground_standoff_cm: float = 32.0
+    ground_standoff_cm: float = 40.0
     ground_hazard_inflate_cm: float = 22.0
     ground_block_inflate_cm: float = 13.5
     ground_opponent_inflate_cm: float = 32.0
-    ground_lookahead_cm: float = 40.0
+    ground_lookahead_cm: float = 28.0
     ground_h_front_px_to_cm: List[List[float]] = field(
         default_factory=lambda: [list(row) for row in _DEFAULT_GROUND_H_FRONT_PX_TO_CM]
     )
@@ -97,7 +97,7 @@ class RescueVisionConfig:
 
     # NEAR-view calibrated ROIs (camera pitched down onto corral mouth & front pre-push zone).
     near_corral_roi: List[int] = field(default_factory=lambda: [88, 128, 144, 96])
-    near_sweep_roi: List[int] = field(default_factory=lambda: [232, 118, 64, 106])
+    near_sweep_roi: List[int] = field(default_factory=lambda: [224, 96, 72, 128])
     near_drop_roi: List[int] = field(default_factory=lambda: [40, 20, 240, 108])
 
     # Pure YOLO vision settings (MaixCAM SG2002 NPU, 320x224 INT8 7-class model recommended).

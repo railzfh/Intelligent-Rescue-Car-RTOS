@@ -735,10 +735,62 @@ def run_maixcam(config_path: Path | None = None) -> None:
                 config_locked=config_locked,
                 vx_mm_s=telemetry.vx_mm_s,
                 now_ms=uptime_ms,
+                build_plan_overlay=False,
+                pitch_target_us=telemetry.pitch_target_us,
+                drop_recovery_mode=telemetry.drop_recovery_mode,
             )
+
+            # 3. Transmit fresh VisionState immediately before debug JPEG/meta serialization
+            #    and touchscreen work to minimize end-to-end steering latency to MC02.
+            if now_s - last_vis_s >= 0.05:
+                last_vis_s = now_s
+                vis_pkt = encode_vision_state(tx_seq, vision_state)
+                serial.write(vis_pkt, now_s)
+                tx_seq = (tx_seq + 1) & 0xFF
+                if now_s - last_log_s >= 0.50:
+                    last_log_s = now_s
+                    vname = _VIEW_NAMES.get(vision_state.camera_view, str(vision_state.camera_view))
+                    tname = _TARGET_NAMES.get(vision_state.target_type, str(vision_state.target_type))
+                    print(
+                        f"[vis] {extractor.status_tag} {fps_ema:.1f}fps {serial.link_tag} | "
+                        f"view={vname} light={'ON' if fill_light.is_on else 'OFF'} "
+                        f"tgt={tname} err={vision_state.target_err_x_mrad}mrad "
+                        f"y2={vision_state.target_bottom_y} conf={vision_state.confidence} | "
+                        f"home={vision_state.home_err_x_mrad}mrad/y2={vision_state.home_bottom_y} | "
+                        f"corral G{vision_state.corral_green_cnt} B{vision_state.corral_black_cnt} "
+                        f"O{vision_state.corral_orange_cnt} C{vision_state.corral_cyan_cnt} "
+                        f"U{vision_state.corral_unknown_cnt} | flags=0x{vision_state.flags:04x} | "
+                        f"blobs={_format_blobs_brief(blobs)}",
+                        flush=True,
+                    )
+                    print(f"[tx] {vis_pkt.hex(' ')}", flush=True)
 
             if debug_server is not None:
                 debug_server.observe_vision_summary(vision_state, processor=processor)
+
+            # 4. Poll touchscreen (locked automatically once MC02 confirms launch) & transmit heartbeat/config.
+            tx, ty, pressed = ts.read()
+            touch_evt = ui.handle_touch(tx, ty, bool(pressed), telemetry)
+
+            if now_s - last_hb_s >= 0.20:
+                last_hb_s = now_s
+                ui_state = 1 if (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED) else 0
+                serial.write(encode_heartbeat(tx_seq, Heartbeat(uptime_ms, 1, ui_state, 0)), now_s)
+                tx_seq = (tx_seq + 1) & 0xFF
+
+            if not (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED):
+                if ui.config_dirty or (now_s - last_cfg_s >= 0.25):
+                    last_cfg_s = now_s
+                    ui.config_dirty = False
+                    serial.write(encode_set_config(tx_seq, ui.config), now_s)
+                    tx_seq = (tx_seq + 1) & 0xFF
+                bench_cmd = ui.pop_bench_cmd()
+                if bench_cmd is not None:
+                    serial.write(encode_bench_actuator(tx_seq, bench_cmd), now_s)
+                    tx_seq = (tx_seq + 1) & 0xFF
+
+            # 4b. Debug event snapshot & PC GUI frame publishing (after serial TX so JPEG encode never delays control).
+            if debug_server is not None:
                 debug_server.capture_event_snapshot_if_needed(
                     aligned_img,
                     telemetry=telemetry,
@@ -746,11 +798,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
                     processor=processor,
                     now_monotonic=now_s,
                 )
-
-            # 3. Poll touchscreen (locked automatically once MC02 confirms launch).
-            tx, ty, pressed = ts.read()
-            touch_evt = ui.handle_touch(tx, ty, bool(pressed), telemetry)
-
             if debug_server is not None and serialize_frame_meta is not None:
                 if debug_server.has_snapshot_waiters or (now_s - last_debug_meta_s) >= 0.20:
                     last_debug_meta_s = now_s
@@ -774,47 +821,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
                         tel_age_ms=tel_age_ms,
                     )
                     debug_server.publish_frame(aligned_img, debug_meta)
-
-            # 4. Transmit protocol frames at controlled rates (20 Hz vision, 5 Hz heartbeat/config).
-            if now_s - last_hb_s >= 0.20:
-                last_hb_s = now_s
-                ui_state = 1 if (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED) else 0
-                serial.write(encode_heartbeat(tx_seq, Heartbeat(uptime_ms, 1, ui_state, 0)), now_s)
-                tx_seq = (tx_seq + 1) & 0xFF
-
-            if not (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED):
-                if ui.config_dirty or (now_s - last_cfg_s >= 0.25):
-                    last_cfg_s = now_s
-                    ui.config_dirty = False
-                    serial.write(encode_set_config(tx_seq, ui.config), now_s)
-                    tx_seq = (tx_seq + 1) & 0xFF
-                bench_cmd = ui.pop_bench_cmd()
-                if bench_cmd is not None:
-                    serial.write(encode_bench_actuator(tx_seq, bench_cmd), now_s)
-                    tx_seq = (tx_seq + 1) & 0xFF
-
-            if now_s - last_vis_s >= 0.05:
-                last_vis_s = now_s
-                vis_pkt = encode_vision_state(tx_seq, vision_state)
-                serial.write(vis_pkt, now_s)
-                tx_seq = (tx_seq + 1) & 0xFF
-                if now_s - last_log_s >= 0.50:
-                    last_log_s = now_s
-                    vname = _VIEW_NAMES.get(vision_state.camera_view, str(vision_state.camera_view))
-                    tname = _TARGET_NAMES.get(vision_state.target_type, str(vision_state.target_type))
-                    print(
-                        f"[vis] {extractor.status_tag} {fps_ema:.1f}fps {serial.link_tag} | "
-                        f"view={vname} light={'ON' if fill_light.is_on else 'OFF'} "
-                        f"tgt={tname} err={vision_state.target_err_x_mrad}mrad "
-                        f"y2={vision_state.target_bottom_y} conf={vision_state.confidence} | "
-                        f"home={vision_state.home_err_x_mrad}mrad/y2={vision_state.home_bottom_y} | "
-                        f"corral G{vision_state.corral_green_cnt} B{vision_state.corral_black_cnt} "
-                        f"O{vision_state.corral_orange_cnt} C{vision_state.corral_cyan_cnt} "
-                        f"U{vision_state.corral_unknown_cnt} | flags=0x{vision_state.flags:04x} | "
-                        f"blobs={_format_blobs_brief(blobs)}",
-                        flush=True,
-                    )
-                    print(f"[tx] {vis_pkt.hex(' ')}", flush=True)
 
             # 5. Render camera feed + detections + calibrated ROIs + touchscreen UI.
             #    Throttle software resize/overlay redraws (10 Hz while match-locked, 20 Hz in setup)

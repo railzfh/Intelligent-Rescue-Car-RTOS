@@ -11,7 +11,7 @@ static constexpr float Chassis_Wheel_Stop_Rad_S = 0.12f;
 static constexpr float Chassis_Yaw_Stop_Rad_S = 0.15f;
 static constexpr float Chassis_Stall_Cmd_Min_Rad_S = 0.8f;
 static constexpr float Chassis_Yaw_Rate_Kp = 0.55f;
-static constexpr float Chassis_Yaw_Rate_Ki = 1.80f;
+static constexpr float Chassis_Yaw_Rate_Ki = 2.80f;
 static constexpr float Chassis_Yaw_Rate_Int_Limit = 0.90f;
 static constexpr uint16_t Chassis_Settle_Sample_Target = 30U;
 static constexpr uint32_t Chassis_Stop_Timeout_Ms = 2000U;
@@ -136,6 +136,10 @@ bool Class_Chassis_Drive::Set_Velocity(float linear_mps, float angular_rad_s,
     }
 
     Prepare_Active_Mode(measured_speed, CHASSIS_MODE_VELOCITY);
+    if (std::fabs(angular_rad_s) <= 1e-3f || (Cmd_Angular_Rad_S * angular_rad_s) < 0.0f)
+    {
+        Yaw_Rate_Int_Omega = 0.0f;
+    }
     Cmd_Linear_Mps = linear_mps;
     Cmd_Angular_Rad_S = angular_rad_s;
     Mode_Start_Ms = now_ms;
@@ -328,7 +332,7 @@ std::array<float, 2> Class_Chassis_Drive::Update(const std::array<float, 2> &ang
         {
             // Autonomous velocity mode uses BMI088 yaw-rate PI feedback to overcome tracked skid-steer slip.
             const float yaw_err = Cmd_Angular_Rad_S - yaw_rate_rad_s;
-            if (std::fabs(Cmd_Angular_Rad_S) <= 1e-3f || (Cmd_Angular_Rad_S * Yaw_Rate_Int_Omega) < 0.0f)
+            if (std::fabs(Cmd_Angular_Rad_S) <= 1e-3f)
             {
                 Yaw_Rate_Int_Omega = 0.0f;
             }
@@ -338,13 +342,21 @@ std::array<float, 2> Class_Chassis_Drive::Update(const std::array<float, 2> &ang
                 std::max(std::fabs(Cmd_Linear_Mps + half_track * candidate_omega),
                          std::fabs(Cmd_Linear_Mps - half_track * candidate_omega)) /
                 Config.wheel_radius_m;
+            const std::array<float, 2> candidate_wheels = Mix_Wheel_Speeds(Cmd_Linear_Mps, candidate_omega);
+            const float max_ramp_step = Config.wheel_ramp_rad_s2 * Chassis_Control_Period_S;
+            const bool ramp_limited =
+                (std::fabs(candidate_wheels[0] - Wheel_Target_Rad_S[0]) > max_ramp_step) ||
+                (std::fabs(candidate_wheels[1] - Wheel_Target_Rad_S[1]) > max_ramp_step);
             const bool saturated_same_dir =
-                (peak_raw_rad_s >= Config.max_wheel_rad_s) && (candidate_omega * yaw_err > 0.0f);
+                ((peak_raw_rad_s >= Config.max_wheel_rad_s) || ramp_limited) && (candidate_omega * yaw_err > 0.0f);
             if (std::fabs(Cmd_Angular_Rad_S) > 1e-3f && !saturated_same_dir)
             {
+                const float trim_limit = 0.45f * std::fabs(Cmd_Angular_Rad_S);
+                const float int_min = (Cmd_Angular_Rad_S >= 0.0f) ? -trim_limit : -Chassis_Yaw_Rate_Int_Limit;
+                const float int_max = (Cmd_Angular_Rad_S >= 0.0f) ? Chassis_Yaw_Rate_Int_Limit : trim_limit;
                 Yaw_Rate_Int_Omega = std::clamp(
                     Yaw_Rate_Int_Omega + Chassis_Yaw_Rate_Ki * yaw_err * Chassis_Control_Period_S,
-                    -Chassis_Yaw_Rate_Int_Limit, Chassis_Yaw_Rate_Int_Limit);
+                    int_min, int_max);
             }
             const float effective_omega = Cmd_Angular_Rad_S + Chassis_Yaw_Rate_Kp * yaw_err + Yaw_Rate_Int_Omega;
             desired_wheels = Mix_Wheel_Speeds(Cmd_Linear_Mps, effective_omega);
@@ -384,8 +396,8 @@ std::array<float, 2> Class_Chassis_Drive::Update(const std::array<float, 2> &ang
             const float step = std::clamp(signed_target - Forward_Profile_Rad_S, -max_step, max_step);
             Forward_Profile_Rad_S += step;
 
-            const float corr_limit = std::min(0.9f, 0.5f * std::fabs(Forward_Profile_Rad_S) + 0.15f);
-            const float correction = std::clamp(2.0f * heading_error + 0.4f * yaw_rate_rad_s,
+            const float corr_limit = std::min(1.8f, 0.65f * std::fabs(Forward_Profile_Rad_S) + 0.20f);
+            const float correction = std::clamp(3.2f * heading_error + 0.45f * yaw_rate_rad_s,
                                                 -corr_limit, corr_limit);
             // Positive heading_error means nose drifted left; always steer right (slow right, speed left).
             Wheel_Target_Rad_S[0] = std::clamp(Forward_Profile_Rad_S - correction,
